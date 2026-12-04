@@ -176,8 +176,11 @@ In `analyze` mode each regex literal gets a score from 0 to 100. A score of 80 o
 | Overlapping alternation | 80    | `(a\|ab)+`     | Exponential backtracking |
 | Greedy backtracking     | 75    | `(.*a)+`       | Polynomial backtracking  |
 | Multiple greedy         | 70    | `.*foo.*bar`   | Polynomial backtracking  |
+| Overlapping quantifiers | 60    | `\s+(.+)`     | Polynomial backtracking  |
 
-The last two rows are looked for only at the analysis level `polynomial`, which the `standard` preset uses; `strict` and `secure` use `catastrophic`. The analysis is a set of heuristics over the text of a pattern: it finds the common shapes of a backtracking pattern, not every one.
+The last three rows are looked for only at the analysis level `polynomial`, which the `standard` preset uses; `strict` and `secure` use `catastrophic`. The analysis is a set of heuristics over the text of a pattern: it finds the common shapes of a backtracking pattern, not every one.
+
+Overlapping quantifiers are two unbounded quantifiers in a row that can match a common character: `\s+` and `.+` both take a tab, so a long run of tabs that fails at the end is split between them in every possible way, in quadratic time. What stands between them may be optional (`\s+a?.+`), or required where both quantifiers can match it too: `\w+_\w+` is reported, since an input of `_` can be split the same way, so a required separator does not remove the warning unless one of the quantifiers cannot match it (`\w+-\w+` passes). The character sets are worked out from the pattern (classes, ranges, negation, `\s`, `\d`, `\w`, groups), and the whole pattern is read, in linear time. `\s+\S+` and `[ \t]+(\S.*)` pass. The pre-scanner reads each literal with its own flags: `i` folds case (`/[A-Z]+[a-z]+/i` is reported, `/[A-Z]+[a-z]+/` is not), `.` matches a line terminator only with `s`, and `u` or `v` make `\u{...}` and `\p{...}` escapes. `analyzeForReDoS` takes the flags as its third argument, or from a `RegExp`; called with a string and no flags, it does not know them, and reads the pattern both as written and as `i` would.
 
 ### Manual ReDoS Analysis
 
@@ -195,6 +198,11 @@ const result = analyzeForReDoS('(a+)+', 'catastrophic');
 //   vulnerabilityType: 'nested_quantifier',
 //   explanation: '...'
 // }
+
+// The flags the pattern runs with: '' for none (a JSON Schema `pattern`), or a RegExp and its own
+analyzeForReDoS('^[A-Z]+[a-z]+$', 'polynomial', '').vulnerable; // false
+analyzeForReDoS(/^[A-Z]+[a-z]+$/i, 'polynomial').vulnerable; // true: `i` folds case
+analyzeForReDoS('^[A-Z]+[a-z]+$', 'polynomial').vulnerable; // true: flags not known, read as `i` would too
 ```
 
 ## Unicode Security
