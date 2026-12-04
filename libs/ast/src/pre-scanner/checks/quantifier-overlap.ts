@@ -395,6 +395,20 @@ function scan(p: string, reading: Reading): boolean {
     if (i >= n) return 92;
     const c = p[i++];
     if (c in classEscapes) return classEscapes[c];
+    if (!unicode && c >= '0' && c <= '7') {
+      // Without `u`, a legacy octal escape (`\141` is `a`, `\01` U+0001): up to three digits, at most
+      // 0o377. Outside a class only `\0` reaches here; `\1`-`\9` are read as backreferences.
+      const from = i - 1;
+      let code = c.charCodeAt(0) - 48;
+      for (let k = c <= '3' ? 2 : 1; k > 0 && p[i] >= '0' && p[i] <= '7'; k--) code = code * 8 + p.charCodeAt(i++) - 48;
+      if (exact || i === from + 1) return code;
+      // The flags are not known: with `u` the same text is `\0` (or the digit) and the digits after it
+      const both = [0, 0, 0, 0, 0];
+      addTo(both, code, code);
+      addTo(both, c === '0' ? 0 : c.charCodeAt(0), c === '0' ? 0 : c.charCodeAt(0));
+      for (let k = from + 1; k < i; k++) addTo(both, p.charCodeAt(k), p.charCodeAt(k));
+      return both;
+    }
     if (c in CONTROL_ESCAPES) return CONTROL_ESCAPES[c];
     if (inClass && c === 'b') return 8;
     if ((c === 'p' || c === 'P') && (unicode || !exact)) {

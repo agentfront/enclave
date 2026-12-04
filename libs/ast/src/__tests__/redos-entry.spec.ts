@@ -196,6 +196,30 @@ describe('adjacent quantifiers that can match the same character', () => {
       expect(result('(?:\\s+.+){0,1}x').vulnerabilityType).toBe(OVERLAP.name);
     });
 
+    it('reads a legacy octal escape without `u`, and both readings where the flags are not known', () => {
+      // `\\141` is `a`, `\\01` is U+0001
+      expect(result('^[\\141]+[a]+$').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[\\141]+[4]+$').vulnerabilityType).toBeUndefined();
+      expect(result('[\\01]+[\\x01]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\01]+[\\x00]+').vulnerabilityType).toBeUndefined();
+      expect(result('[\\01]+1+').vulnerabilityType).toBeUndefined();
+      // Three digits up to 0o377; `\\477` is `\\47` and `7`
+      expect(result('[\\377]+[\\xff]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\477]+7+').vulnerabilityType).toBe(OVERLAP.name);
+      // Outside a class, `\\01` is U+0001 too
+      expect(result('[\\x01]+\\01+').vulnerabilityType).toBe(OVERLAP.name);
+      // `\\8` and `\\9` are the digits
+      expect(result('[\\8]+8+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\9]+9+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\8]+[\\x08]+').vulnerabilityType).toBeUndefined();
+      // With `u`, `\\0` is U+0000, as before
+      expect(result('[\\0]+[\\x00]+', 'u').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[\\141]+[a]+$', 'u').vulnerabilityType).toBeUndefined();
+      // Flags not known: the octal reading and the digits are both there
+      expect(analyzeForReDoS('^[\\141]+[a]+$', 'polynomial').vulnerabilityType).toBe(OVERLAP.name);
+      expect(analyzeForReDoS('^[\\141]+[4]+$', 'polynomial').vulnerabilityType).toBe(OVERLAP.name);
+    });
+
     it('names the quantifiers that make the overlap', () => {
       expect(result('(?:b+|a+)a(?:b+|a+)').explanation).toContain('a+ and a+');
     });
@@ -240,6 +264,7 @@ describe('adjacent quantifiers that can match the same character', () => {
     ['`v` classes without an end', '[[a'],
     ['brace counts', 'a{0,1}{1'],
     ['many required items', '\\w+abcdefghijklmnop-'],
+    ['octal escapes', '[\\141\\0123]+-'],
   ])('takes linear time on %s 100,000 characters long', (_name, unit) => {
     const pattern = unit.repeat(Math.ceil(100_000 / unit.length)).slice(0, 100_000);
     for (const flags of [undefined, '', 'isuv']) {
