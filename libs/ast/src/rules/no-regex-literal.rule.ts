@@ -121,9 +121,7 @@ export class NoRegexLiteralRule implements ValidationRule {
           // Get pattern from first argument if it's a string literal
           const patternArg = node.arguments[0];
           if (patternArg?.type === 'Literal' && typeof patternArg.value === 'string') {
-            const flagsArg = node.arguments[1];
-            const flags = flagsArg?.type === 'Literal' && typeof flagsArg.value === 'string' ? flagsArg.value : '';
-            this.checkRegex(node, patternArg.value, flags, context);
+            this.checkRegex(node, patternArg.value, constructorFlags(node.arguments[1]), context);
           } else if (patternArg?.type === 'TemplateLiteral') {
             // Template literal - can't analyze statically, block if blockAll is true
             if (this.options.blockAll) {
@@ -149,9 +147,7 @@ export class NoRegexLiteralRule implements ValidationRule {
         if (node.callee.type === 'Identifier' && node.callee.name === 'RegExp') {
           const patternArg = node.arguments[0];
           if (patternArg?.type === 'Literal' && typeof patternArg.value === 'string') {
-            const flagsArg = node.arguments[1];
-            const flags = flagsArg?.type === 'Literal' && typeof flagsArg.value === 'string' ? flagsArg.value : '';
-            this.checkRegex(node, patternArg.value, flags, context);
+            this.checkRegex(node, patternArg.value, constructorFlags(node.arguments[1]), context);
           } else if (patternArg?.type === 'TemplateLiteral') {
             if (this.options.blockAll) {
               context.report({
@@ -173,8 +169,10 @@ export class NoRegexLiteralRule implements ValidationRule {
     });
   }
 
-  private checkRegex(node: any, pattern: string, flags: string, context: ValidationContext): void {
+  /** `knownFlags` is undefined where the flags are not known (a `RegExp` constructor given them in a variable). */
+  private checkRegex(node: any, pattern: string, knownFlags: string | undefined, context: ValidationContext): void {
     const location = this.getLocation(node);
+    const flags = knownFlags ?? '';
 
     // Block all regex if configured
     if (this.options.blockAll) {
@@ -206,7 +204,7 @@ export class NoRegexLiteralRule implements ValidationRule {
 
     // Analyze for ReDoS if enabled
     if (this.options.analyzePatterns) {
-      const analysis = analyzeForReDoS(pattern, this.options.analysisLevel);
+      const analysis = analyzeForReDoS(pattern, this.options.analysisLevel, knownFlags);
 
       if (analysis.score >= this.options.blockThreshold) {
         context.report({
@@ -254,4 +252,10 @@ export class NoRegexLiteralRule implements ValidationRule {
         }
       : undefined;
   }
+}
+
+/** The flags a `RegExp` constructor gets: none without a second argument, undefined where it is not a string literal. */
+function constructorFlags(flagsArg: { type: string; value?: unknown } | undefined): string | undefined {
+  if (flagsArg === undefined) return '';
+  return flagsArg.type === 'Literal' && typeof flagsArg.value === 'string' ? flagsArg.value : undefined;
 }
