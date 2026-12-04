@@ -9,8 +9,10 @@
  * length whatever it is. Each atom gets an approximate character set: the ASCII characters exactly,
  * the characters above U+007F as two classes (white space, and the rest). Where the approximation is
  * unsure (a backreference, `\p{...}`), the set is larger, so an overlap is reported rather than
- * missed. The pattern is read as its flags define it (`i`, `s`, `u`, `v`); where they are not known,
- * it is read twice: as written, and as `i` reads it.
+ * missed. The pattern is read as its flags define it (`i`, `s`, `u`, `v`). Where they are not known,
+ * it is read in each way the flags can make it differ, each reading whole (an escape that is a range
+ * endpoint reads the same way at both ends): without `u` and with `v` (which reads `\141`, `\u{...}`
+ * and `\p{...}` differently), and each again as `i` reads it.
  *
  * @module pre-scanner/checks/quantifier-overlap
  */
@@ -23,6 +25,10 @@ const SPACE_ALL = 2; // all of it
 const OTHER_SOME = 4; // some other non-ASCII character
 const OTHER_ALL = 8; // all of them
 const UNMODELLED = 16; // not worked out (a Unicode property): its complement is not known either
+// U+017F and U+212A, which `i` with `u` folds to `s` and `k`: kept apart so `[^a-z]` with `iu` stays exact
+const FOLD_SOME = 32; // one of them (or both)
+const FOLD_ALL = 64; // both
+const NON_ASCII = SPACE_SOME | SPACE_ALL | OTHER_SOME | OTHER_ALL | FOLD_SOME | FOLD_ALL;
 
 /** The white space above U+007F that `\s` matches, as runs of code points. */
 const NON_ASCII_SPACE: ReadonlyArray<readonly [number, number]> = [
@@ -39,14 +45,8 @@ const NON_ASCII_SPACE: ReadonlyArray<readonly [number, number]> = [
 // Module constants rather than globals: the scan reads them for every atom
 const UNBOUNDED = Infinity;
 const EMPTY: CharSet = [0, 0, 0, 0, 0];
-const ANY_UNMODELLED: CharSet = [
-  ~0 >>> 0,
-  ~0 >>> 0,
-  ~0 >>> 0,
-  ~0 >>> 0,
-  SPACE_SOME | SPACE_ALL | OTHER_SOME | OTHER_ALL | UNMODELLED,
-];
-const ANY: CharSet = [~0 >>> 0, ~0 >>> 0, ~0 >>> 0, ~0 >>> 0, SPACE_SOME | SPACE_ALL | OTHER_SOME | OTHER_ALL];
+const ANY_UNMODELLED: CharSet = [~0 >>> 0, ~0 >>> 0, ~0 >>> 0, ~0 >>> 0, NON_ASCII | UNMODELLED];
+const ANY: CharSet = [~0 >>> 0, ~0 >>> 0, ~0 >>> 0, ~0 >>> 0, NON_ASCII];
 
 function addRange(set: number[], lo: number, hi: number): void {
   for (let w = lo >> 5; w < 4 && w <= hi >> 5; w++) {
@@ -57,13 +57,16 @@ function addRange(set: number[], lo: number, hi: number): void {
   }
   if (hi < 128) return;
   const from = lo > 128 ? lo : 128;
-  let onlySpace = false;
+  // Inside one run of white space, or one of the two folding characters, it has no other character
+  let noOther = (from === 0x17f && hi === 0x17f) || (from === 0x212a && hi === 0x212a);
+  if (from <= 0x17f && hi >= 0x17f) set[4] |= FOLD_SOME;
+  if (from <= 0x212a && hi >= 0x212a) set[4] |= from <= 0x17f ? FOLD_SOME | FOLD_ALL : FOLD_SOME;
   for (const [a, b] of NON_ASCII_SPACE) {
     if (from <= b && hi >= a) set[4] |= SPACE_SOME;
-    if (from >= a && hi <= b) onlySpace = true;
+    if (from >= a && hi <= b) noOther = true;
   }
   if (from <= 0xa0 && hi >= 0xfeff) set[4] |= SPACE_ALL;
-  if (!onlySpace) set[4] |= OTHER_SOME;
+  if (!noOther) set[4] |= OTHER_SOME;
   if (from === 128 && hi >= 0x10ffff) set[4] |= OTHER_ALL;
 }
 
@@ -83,12 +86,14 @@ function negate(s: CharSet): CharSet {
     (f & SPACE_ALL ? 0 : SPACE_SOME) |
       (f & SPACE_SOME ? 0 : SPACE_ALL) |
       (f & OTHER_ALL ? 0 : OTHER_SOME) |
-      (f & OTHER_SOME ? 0 : OTHER_ALL),
+      (f & OTHER_SOME ? 0 : OTHER_ALL) |
+      (f & FOLD_ALL ? 0 : FOLD_SOME) |
+      (f & FOLD_SOME ? 0 : FOLD_ALL),
   ];
 }
 
 function union(a: CharSet, b: CharSet): CharSet {
-  if (a === EMPTY) return b;
+  if (a === EMPTY || a === b) return b;
   if (b === EMPTY) return a;
   return [(a[0] | b[0]) >>> 0, (a[1] | b[1]) >>> 0, (a[2] | b[2]) >>> 0, (a[3] | b[3]) >>> 0, a[4] | b[4]];
 }
@@ -103,7 +108,7 @@ function intersects(a: CharSet, b: CharSet): boolean {
     (a[1] & b[1]) !== 0 ||
     (a[2] & b[2]) !== 0 ||
     (a[3] & b[3]) !== 0 ||
-    (a[4] & b[4] & (SPACE_SOME | OTHER_SOME)) !== 0
+    (a[4] & b[4] & (SPACE_SOME | OTHER_SOME | FOLD_SOME)) !== 0
   );
 }
 
@@ -112,7 +117,11 @@ const hasLetter = (set: CharSet): boolean => ((set[2] | set[3]) & 0x07fffffe) !=
 /** Adds the other case of each ASCII letter, as the `i` flag does. */
 function foldCase(set: number[], unicode: boolean): void {
   // With `u` (or `v`), `s` and `k` also match U+017F and U+212A
-  if (unicode && (set[2] | set[3]) & ((1 << 11) | (1 << 19))) set[4] |= OTHER_SOME;
+  if (unicode) {
+    const letters = set[2] | set[3];
+    if (letters & ((1 << 11) | (1 << 19))) set[4] |= FOLD_SOME;
+    if ((letters & (1 << 11)) !== 0 && (letters & (1 << 19)) !== 0) set[4] |= FOLD_ALL;
+  }
   for (let c = 65; c <= 90; c++) {
     const upper = (set[2] >>> (c & 31)) & 1;
     const lower = (set[3] >>> (c & 31)) & 1;
@@ -140,22 +149,28 @@ const CLASS_ESCAPES: Record<string, CharSet> = {
 };
 const CONTROL_ESCAPES: Record<string, number> = { t: 9, n: 10, v: 11, f: 12, r: 13, '0': 0 };
 /** With `i` and `u` (or `v`), `\w` also matches U+017F and U+212A, the other cases of `s` and `k`. */
-const WORD_IU: CharSet = [WORD[0], WORD[1], WORD[2], WORD[3], OTHER_SOME];
+const WORD_IU: CharSet = [WORD[0], WORD[1], WORD[2], WORD[3], FOLD_SOME | FOLD_ALL];
 const CLASS_ESCAPES_IU: Record<string, CharSet> = { ...CLASS_ESCAPES, w: WORD_IU, W: negate(WORD_IU) };
 
 /** How a scan reads the pattern. */
 interface Reading {
-  /** The flags are known: `\u{...}` and `\p{...}` are what `u` makes them, or literal letters without it */
-  exact: boolean;
   ignoreCase: boolean;
   dotAll: boolean;
-  /** `u` or `v`: code points rather than code units, Unicode case folding */
+  /**
+   * `u` or `v`: code points rather than code units, Unicode case folding, `\u{...}` and `\p{...}`
+   * escapes; without it a legacy octal escape (`\141`), and `\u{` and `\p{` are letters
+   */
   unicode: boolean;
   /** `v`: set operations and nested classes, which are not modelled (such a class matches anything) */
   sets: boolean;
 }
 
-const UNKNOWN: Reading = { exact: false, ignoreCase: false, dotAll: false, unicode: false, sets: false };
+/**
+ * The readings where the flags are not known (`.` without `s`, as before). `v` reads a class like `u`
+ * does, or as anything where it has set operations, so it stands for `u` too.
+ */
+const LEGACY: Reading = { ignoreCase: false, dotAll: false, unicode: false, sets: false };
+const UNICODE_SETS: Reading = { ignoreCase: false, dotAll: false, unicode: true, sets: true };
 
 /** An unbounded quantifier, kept in a tree of joins so that merging lists costs nothing. */
 type Quantified = { set: CharSet; start: number; end: number } | { left: Quantified; right: Quantified };
@@ -284,13 +299,18 @@ function witnesses(o: Overlap): [Leaf | null, Leaf | null] {
 export function findOverlappingQuantifiers(pattern: string, flags?: string): QuantifierOverlap | null {
   try {
     if (flags === undefined) {
-      // The flags are not known: the pattern is read as it is written, then as `i` reads it (where it
-      // has a letter for `i` to change)
-      if (scan(pattern, UNKNOWN)) scan(pattern, { ...UNKNOWN, ignoreCase: true });
+      // The flags are not known: each reading, then as `i` reads it. A reading is skipped where the
+      // pattern has nothing it reads differently: `i` without a letter, `u`/`v` without an escape or
+      // class syntax they change, `i` with `u` without `s`, `k`, `\w` or U+017F/U+212A.
+      const legacy = scan(pattern, LEGACY);
+      if (legacy.letters) scan(pattern, { ...LEGACY, ignoreCase: true });
+      if (legacy.unicodeDiffers) scan(pattern, UNICODE_SETS);
+      if (legacy.foldDiffers || (legacy.letters && legacy.unicodeDiffers)) {
+        scan(pattern, { ...UNICODE_SETS, ignoreCase: true });
+      }
     } else {
       const unicode = flags.includes('u') || flags.includes('v');
       scan(pattern, {
-        exact: true,
         ignoreCase: flags.includes('i'),
         dotAll: flags.includes('s'),
         unicode,
@@ -312,9 +332,16 @@ export function findOverlappingQuantifiers(pattern: string, flags?: string): Qua
 /** Adds an item to the sequence; returns the overlap it makes with the quantifiers before it, if any. */
 function addItem(seq: Sequence, item: Item): Overlap | null {
   let found: Overlap | null = null;
-  if (intersects(seq.tail.set, item.head.set)) found = new Overlap(seq.tail, item.head);
-  else if (seq.carried.list && matchesEach(seq.passed, seq.passedUnion, item.head.set)) {
-    found = new Overlap(seq.carried, item.head, { passed: seq.passed, passedUnion: seq.passedUnion });
+  // Only an item that starts with a quantifier can make an overlap with the quantifiers before it
+  if (item.head.list) {
+    if (intersects(seq.tail.set, item.head.set)) found = new Overlap(seq.tail, item.head);
+    else if (seq.carried.list && matchesEach(seq.passed, seq.passedUnion, item.head.set)) {
+      found = new Overlap(seq.carried, item.head, {
+        // A copy: the sequence adds to its own list in place
+        passed: seq.passed && [...seq.passed],
+        passedUnion: seq.passedUnion,
+      });
+    }
   }
   if (seq.nullable) {
     seq.head = join(seq.head, item.head);
@@ -332,7 +359,8 @@ function addItem(seq: Sequence, item: Item): Overlap | null {
     seq.carried = join(seq.carried, seq.tail);
     seq.passedUnion = union(seq.passedUnion, chars);
     if (seq.passed && !seq.passed.some((known) => sameSet(known, chars))) {
-      seq.passed = seq.passed.length < MAX_PASSED ? [...seq.passed, chars] : null;
+      if (seq.passed.length < MAX_PASSED) seq.passed.push(chars);
+      else seq.passed = null;
     }
   } else {
     seq.carried = NOWHERE;
@@ -367,12 +395,27 @@ function closeAlternative(frame: Frame): Item {
   return merged;
 }
 
-/** Throws Overlap where it finds one; returns whether a literal or a class had an ASCII letter. */
-function scan(p: string, reading: Reading): boolean {
-  const { exact, ignoreCase, dotAll, unicode, sets } = reading;
+/** What a scan saw that another reading of the pattern would read differently. */
+interface Seen {
+  /** An ASCII letter in a literal or a class (`i` changes it) */
+  letters: boolean;
+  /** An escape (`\0`-`\9` in a class, `\p`, `\u{`, `\q`), a surrogate, or `[`, `--`, `&&` in a class */
+  unicodeDiffers: boolean;
+  /** `s`, `k`, `\w`, `\W`, U+017F or U+212A, which `i` with `u` reads differently */
+  foldDiffers: boolean;
+}
+
+/** Throws Overlap where it finds one; returns what it saw. */
+function scan(p: string, reading: Reading): Seen {
+  const { ignoreCase, dotAll, unicode, sets } = reading;
   const classEscapes = ignoreCase && unicode ? CLASS_ESCAPES_IU : CLASS_ESCAPES;
   const n = p.length;
   let letters = false;
+  let unicodeDiffers = false;
+  let foldDiffers = false;
+  /** `s`, `S`, `k`, `K`, U+017F or U+212A in a set */
+  const folds = (set: CharSet): boolean =>
+    ((set[2] | set[3]) & ((1 << 11) | (1 << 19))) !== 0 || (set[4] & FOLD_SOME) !== 0;
   const frames: Frame[] = [{ start: 0, zeroWidth: false, alt: null, seq: newSequence(), pending: null }];
   let i = 0;
 
@@ -394,10 +437,21 @@ function scan(p: string, reading: Reading): boolean {
   const escape = (inClass: boolean): number | CharSet => {
     if (i >= n) return 92;
     const c = p[i++];
+    if (c === 'w' || c === 'W') foldDiffers = true;
     if (c in classEscapes) return classEscapes[c];
+    if ((c >= '0' && c <= '9') || c === 'p' || c === 'P' || c === 'q' || (c === 'u' && p[i] === '{')) {
+      unicodeDiffers = true;
+    }
+    if (!unicode && c >= '0' && c <= '7') {
+      // Without `u`, a legacy octal escape (`\141` is `a`, `\01` U+0001): up to three digits, at most
+      // 0o377. Outside a class only `\0` reaches here; `\1`-`\9` are read as backreferences.
+      let code = c.charCodeAt(0) - 48;
+      for (let k = c <= '3' ? 2 : 1; k > 0 && p[i] >= '0' && p[i] <= '7'; k--) code = code * 8 + p.charCodeAt(i++) - 48;
+      return code;
+    }
     if (c in CONTROL_ESCAPES) return CONTROL_ESCAPES[c];
     if (inClass && c === 'b') return 8;
-    if ((c === 'p' || c === 'P') && (unicode || !exact)) {
+    if ((c === 'p' || c === 'P') && unicode) {
       // A Unicode property: its characters are not known here
       const close = p[i] === '{' ? closing('}') : -1;
       if (close > 0) i = close + 1;
@@ -409,7 +463,7 @@ function scan(p: string, reading: Reading): boolean {
       i += c === 'x' ? 2 : 4;
       return fixed;
     }
-    if (c === 'u' && p[i] === '{' && (unicode || !exact)) {
+    if (c === 'u' && p[i] === '{' && unicode) {
       const close = closing('}');
       const code = close > 0 ? hex(i + 1, close - i - 1) : -1;
       if (code >= 0) {
@@ -423,6 +477,7 @@ function scan(p: string, reading: Reading): boolean {
   /** The character at `at`, a whole surrogate pair with `u`; moves i past it. */
   const literal = (at: number): number => {
     const code = unicode ? (p.codePointAt(at) ?? 0) : p.charCodeAt(at);
+    if (code >= 0xd800 && code <= 0xdfff) unicodeDiffers = true;
     i = at + (code > 0xffff ? 2 : 1);
     return code;
   };
@@ -439,6 +494,7 @@ function scan(p: string, reading: Reading): boolean {
     const set = [0, 0, 0, 0, 0];
     addTo(set, code, code);
     letters ||= hasLetter(set);
+    foldDiffers ||= folds(set);
     if (ignoreCase) foldCase(set, unicode);
     return set;
   };
@@ -477,6 +533,15 @@ function scan(p: string, reading: Reading): boolean {
       i++;
       return escape(true);
     };
+    // `v` reads `[`, `--`, `&&` and `\q` in a class differently: look for them in the text of the class
+    // before its atoms and ranges are read (a range takes `-` and its end), up to the `]` that ends it here
+    for (let k = i; k < n && p[k] !== ']'; k++) {
+      const c = p[k];
+      if (c === '[' || ((c === '-' || c === '&') && p[k + 1] === c) || (c === '\\' && p[k + 1] === 'q')) {
+        unicodeDiffers = true;
+      }
+      if (c === '\\') k++;
+    }
     while (i < n && p[i] !== ']') {
       const from = classAtom();
       if (p[i] === '-' && i + 1 < n && p[i + 1] !== ']') {
@@ -489,6 +554,7 @@ function scan(p: string, reading: Reading): boolean {
     }
     i++;
     letters ||= hasLetter(set);
+    foldDiffers ||= folds(set);
     if (ignoreCase) foldCase(set, unicode);
     // The complement of a set that is not known (`[^\p{ASCII}]`) is not known either
     if (negated && set[4] & UNMODELLED) return ANY_UNMODELLED;
@@ -624,5 +690,5 @@ function scan(p: string, reading: Reading): boolean {
     report(group.pending);
     report(addItem(frames[frames.length - 1].seq, group.item));
   }
-  return letters;
+  return { letters, unicodeDiffers, foldDiffers };
 }
