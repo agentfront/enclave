@@ -176,8 +176,11 @@ In `analyze` mode each regex literal gets a score from 0 to 100. A score of 80 o
 | Overlapping alternation | 80    | `(a\|ab)+`     | Exponential backtracking |
 | Greedy backtracking     | 75    | `(.*a)+`       | Polynomial backtracking  |
 | Multiple greedy         | 70    | `.*foo.*bar`   | Polynomial backtracking  |
+| Overlapping quantifiers | 60    | `\s+(.+)`     | Polynomial backtracking  |
 
-The last two rows are looked for only at the analysis level `polynomial`, which the `standard` preset uses; `strict` and `secure` use `catastrophic`. The analysis is a set of heuristics over the text of a pattern: it finds the common shapes of a backtracking pattern, not every one.
+The last three rows are looked for only at the analysis level `polynomial`, which the `standard` preset uses; `strict` and `secure` use `catastrophic`. The analysis is a set of heuristics over the text of a pattern: it finds the common shapes of a backtracking pattern, not every one.
+
+Overlapping quantifiers are two unbounded quantifiers in a row, with only optional items between them, that can match a common character: `\s+` and `.+` both take a tab, so a long run of tabs that fails at the end is split between them in every possible way, in quadratic time. The character sets are worked out from the pattern (classes, ranges, negation, `\s`, `\d`, `\w`, groups), and the whole pattern is read, in linear time. `\s+\S+` and `[ \t]+(\S.*)` pass. The flags are not part of a pattern, so a pattern is also read as `i` would read it: `[A-Z]+[a-z]+` is reported.
 
 ### Manual ReDoS Analysis
 

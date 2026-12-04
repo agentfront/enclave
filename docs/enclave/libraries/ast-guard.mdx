@@ -136,6 +136,7 @@ In `analyze` mode a regex literal with a score of 80 or more fails the scan, and
 | Overlapping alternation | 80    | `(a\|ab)+`     | Exponential backtracking |
 | Greedy backtracking     | 75    | `(.*a)+`       | Polynomial backtracking  |
 | Multiple greedy         | 70    | `.*foo.*bar`   | Polynomial backtracking  |
+| Overlapping quantifiers | 60    | `\s+(.+)`     | Polynomial backtracking  |
 
 ---
 

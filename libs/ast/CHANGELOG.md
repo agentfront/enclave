@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`analyzeForReDoS` finds adjacent quantifiers that can match the same character** (`overlapping_quantifiers`, at the level `polynomial`). `^Bearer\s+(.+)$` scored 0, yet `\s+` and `.+` both take a tab: a long run of tabs that fails at the end is split between them in every possible way, and the match takes quadratic time (15.6 s at 200,000 tabs). A pattern is reported where two unbounded quantifiers (`+`, `*`, `{n,}`, lazy or not) follow each other with only optional items between them, or required items that both can match, and their character sets share a character: `\s*.*`, `[^<(]+?\s*`, `(a|b)+.+`, `\w+_\w+`. `\s+\S+`, `[ \t]+(\S.*)`, `\d+-\d+` and `[a-z]+[0-9]+` pass. The character sets are worked out from the pattern (literals, `.`, `\s` `\d` `\w` and their negations, classes with ranges and negation, groups and alternatives); a pattern is also read as the flag `i` would read it, since its flags are not part of it. The analysis reads the whole pattern in linear time (a 100,000-character pattern in a few milliseconds), and adds no dependency to `@enclave-vm/ast/redos`.
+- **The score is 60**: a warning, not a refusal. The STANDARD pre-scanner and `NoRegexLiteralRule` with `analysisLevel: 'polynomial'` warn on such a literal (`PRESCANNER_REDOS`, `REGEX_REDOS_SUSPICIOUS`) and let the script through; `NoRegexMethodsRule` refuses a string pattern from its `blockThreshold` (80) only, so it lets one through as before. A pattern that matches a stronger type keeps that type's name (`.*a.*` stays `multiple_greedy`). At the level `catastrophic` (STRICT, SECURE, and AgentScript, which refuses regex literals) nothing changes.
+- **`overlapping_classes` is no longer reported.** It matched the text `[..]+[..]+` without looking at the classes, so `[a-z]+[0-9]+` scored 50 (`vulnerable: true`); a pair of classes that share a character is now `overlapping_quantifiers`, and one that does not is not reported. `REDOS_PATTERNS.OVERLAPPING_CLASSES` stays exported, deprecated.
+
 ## [2.21.0] - 2026-11-24
 
 ### Security

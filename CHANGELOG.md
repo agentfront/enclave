@@ -9,6 +9,7 @@ For detailed changes to individual packages, see their respective changelogs:
 
 ## [Unreleased]
 
+- `@enclave-vm/ast`: at the analysis level `polynomial`, `analyzeForReDoS` reports two unbounded quantifiers in a row that can match a common character (`overlapping_quantifiers`, score 60): `^Bearer\s+(.+)$` was rated safe, and a long run of tabs that fails at the end takes it quadratic time. The STANDARD pre-scanner warns on such a literal; the `catastrophic` level (STRICT, SECURE) is as it was. The check of `[..]+[..]+` that did not look at the classes is gone: `[a-z]+[0-9]+` is no longer reported. `libs/ast/CHANGELOG.md` has the details.
 - `@enclave-vm/core`: new run option `replayedCalls` for a host that resumes a run by replaying its recorded tool calls. Those calls skip the rate limit and the suspicious-sequence detectors and stay in their history at their original times, so a replay is not refused for its speed and the live calls after it are judged against what the first run did. `ENCLAVE_RUN_FEATURES` tells a host at run time that the option is there. The companion option `replayedCallsResumeAtMs` keeps the time between the last replayed call and the call the run resumes at, and `result.refusedCall` tells the host, without reading error text, that the enclave refused a tool call itself. `libs/core/CHANGELOG.md` has the details.
 
 ## [2.21.0] - 2026-11-24
