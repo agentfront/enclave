@@ -557,7 +557,8 @@ export class NoRegexMethodsRule implements ValidationRule {
       });
       return true;
     }
-    const result = analyzeForReDoS(pattern, analysis.analysisLevel);
+    // The string is compiled with no flags (`matchAll` adds `g`, which changes nothing here)
+    const result = analyzeForReDoS(pattern, analysis.analysisLevel, '');
     if (result.score >= analysis.blockThreshold) {
       context.report({
         code: 'REGEX_REDOS_VULNERABLE',
