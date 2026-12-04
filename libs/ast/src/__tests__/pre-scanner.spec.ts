@@ -194,6 +194,40 @@ describe('PreScanner', () => {
         expect(result.success).toBe(true);
       });
     });
+
+    describe('adjacent quantifiers that can match the same character', () => {
+      const code = 'const header = /^Bearer\\s+(.+)$/;';
+      const redosIssues = (preset: 'standard' | 'secure' | 'strict') =>
+        new PreScanner({ preset }).scan(code).issues.filter((issue) => issue.code === 'PRESCANNER_REDOS');
+
+      it('warns at the polynomial level (STANDARD) and lets the script through', () => {
+        const scanner = new PreScanner({ preset: 'standard' });
+        expect(scanner.scan(code).success).toBe(true);
+        expect(redosIssues('standard')).toEqual([
+          expect.objectContaining({
+            severity: 'warning',
+            data: expect.objectContaining({ type: 'overlapping_quantifiers' }),
+          }),
+        ]);
+      });
+
+      it('is not looked for at the catastrophic level (STRICT, SECURE)', () => {
+        expect(redosIssues('secure')).toEqual([]);
+        expect(redosIssues('strict')).toEqual([]);
+      });
+
+      it.each([
+        ['/^[A-Z]+[a-z]+$/', 0],
+        ['/^[A-Z]+[a-z]+$/i', 1],
+        ['/^.*\\n\\s*$/', 0],
+        ['/^.*\\n\\s*$/s', 1],
+      ])('reads %s with its own flags', (literal, warnings) => {
+        const issues = new PreScanner({ preset: 'standard' })
+          .scan(`const pattern = ${literal};`)
+          .issues.filter((issue) => issue.code === 'PRESCANNER_REDOS');
+        expect(issues).toHaveLength(warnings);
+      });
+    });
   });
 
   describe('Stats Collection', () => {
