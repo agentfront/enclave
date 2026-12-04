@@ -28,7 +28,8 @@ export const REDOS_PATTERNS = {
   STAR_IN_REPETITION: { name: 'star_in_repetition', baseScore: 85 },
   /**
    * Overlapping character classes: [a-z]+[a-z]+
-   * @deprecated No longer reported: `OVERLAPPING_QUANTIFIERS` covers it, for classes that really share a character.
+   * @deprecated No longer reported: `OVERLAPPING_QUANTIFIERS` covers it, for classes that share a character (above
+   * U+007F, characters are kept in two buckets, so two classes there may be reported without sharing one).
    */
   OVERLAPPING_CLASSES: { name: 'overlapping_classes', baseScore: 50 },
   /**

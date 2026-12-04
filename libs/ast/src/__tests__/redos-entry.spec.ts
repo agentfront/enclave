@@ -158,6 +158,49 @@ describe('adjacent quantifiers that can match the same character', () => {
     });
   });
 
+  describe('cases from the review', () => {
+    const result = (pattern: string, flags = '') => analyzeForReDoS(pattern, 'polynomial', flags);
+
+    it('keeps a negated class that holds an unmodelled escape unknown, not empty', () => {
+      // `\\p{ASCII}` is read as any character: its complement is not known, so it is not empty
+      expect(result('[^\\p{ASCII}]+[^\\x00-\\x7f]+', 'u').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[^\\p{L}]+\\s+', 'u').vulnerabilityType).toBe(OVERLAP.name);
+      // A negated class that is known stays exact
+      expect(result('[^\\s\\S]+.+').vulnerabilityType).toBeUndefined();
+    });
+
+    it('reads a brace count of any length, and one too large for a number as unbounded', () => {
+      const zeros = '0'.repeat(40);
+      expect(result(`\\s{${zeros}1,}.+`)).toMatchObject({ vulnerabilityType: OVERLAP.name });
+      expect(result(`\\s+.{${zeros}1,}`).vulnerabilityType).toBe(OVERLAP.name);
+      expect(result(`\\s{0,${'9'.repeat(400)}}.+`).vulnerabilityType).toBe(OVERLAP.name);
+      // A count of zero, however it is written, matches nothing
+      expect(result(`a+a{${zeros}}a+`).vulnerabilityType).toBe(OVERLAP.name);
+      expect(result(`a{${zeros}}a+`).vulnerabilityType).toBeUndefined();
+      expect(result('\\s{1,99}.+').vulnerabilityType).toBeUndefined();
+    });
+
+    it('checks each required item against both quantifiers', () => {
+      // `[bc]+` cannot match the required `a`, so the input cannot be split between the two
+      expect(result('^[ab]+ab[bc]+$').vulnerabilityType).toBeUndefined();
+      expect(result('^[ab]+a[ab]+$').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('\\w+ab\\w+').vulnerabilityType).toBe(OVERLAP.name);
+    });
+
+    it('drops a group repeated zero times', () => {
+      expect(result('^(?:a+){0}a+$').vulnerabilityType).toBeUndefined();
+      expect(result('^(?:a+){0,0}a+$').vulnerabilityType).toBeUndefined();
+      expect(result('(?:\\s+.+){0}x').vulnerabilityType).toBeUndefined();
+      // Once is enough for both
+      expect(result('^(?:a+){0,1}a+$').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('(?:\\s+.+){0,1}x').vulnerabilityType).toBe(OVERLAP.name);
+    });
+
+    it('names the quantifiers that make the overlap', () => {
+      expect(result('(?:b+|a+)a(?:b+|a+)').explanation).toContain('a+ and a+');
+    });
+  });
+
   it('is looked for at the polynomial level only', () => {
     expect(analyzeForReDoS('^Bearer\\s+(.+)$', 'catastrophic')).toMatchObject({ vulnerable: false, score: 0 });
   });
@@ -195,6 +238,8 @@ describe('adjacent quantifiers that can match the same character', () => {
     ['openings without an end', '\\p{'],
     ['named groups without an end', '(?<'],
     ['`v` classes without an end', '[[a'],
+    ['brace counts', 'a{0,1}{1'],
+    ['many required items', '\\w+abcdefghijklmnop-'],
   ])('takes linear time on %s 100,000 characters long', (_name, unit) => {
     const pattern = unit.repeat(Math.ceil(100_000 / unit.length)).slice(0, 100_000);
     for (const flags of [undefined, '', 'isuv']) {

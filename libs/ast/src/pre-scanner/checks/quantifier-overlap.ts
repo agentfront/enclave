@@ -22,6 +22,7 @@ const SPACE_SOME = 1; // some non-ASCII white space (U+00A0, U+2028, U+FEFF, ...
 const SPACE_ALL = 2; // all of it
 const OTHER_SOME = 4; // some other non-ASCII character
 const OTHER_ALL = 8; // all of them
+const UNMODELLED = 16; // not worked out (a Unicode property): its complement is not known either
 
 /** The white space above U+007F that `\s` matches, as runs of code points. */
 const NON_ASCII_SPACE: ReadonlyArray<readonly [number, number]> = [
@@ -38,6 +39,13 @@ const NON_ASCII_SPACE: ReadonlyArray<readonly [number, number]> = [
 // Module constants rather than globals: the scan reads them for every atom
 const UNBOUNDED = Infinity;
 const EMPTY: CharSet = [0, 0, 0, 0, 0];
+const ANY_UNMODELLED: CharSet = [
+  ~0 >>> 0,
+  ~0 >>> 0,
+  ~0 >>> 0,
+  ~0 >>> 0,
+  SPACE_SOME | SPACE_ALL | OTHER_SOME | OTHER_ALL | UNMODELLED,
+];
 const ANY: CharSet = [~0 >>> 0, ~0 >>> 0, ~0 >>> 0, ~0 >>> 0, SPACE_SOME | SPACE_ALL | OTHER_SOME | OTHER_ALL];
 
 function addRange(set: number[], lo: number, hi: number): void {
@@ -174,15 +182,20 @@ interface Item {
 }
 const ZERO_WIDTH: Item = { nullable: true, first: EMPTY, last: EMPTY, head: NOWHERE, tail: NOWHERE };
 
+/** How many required items a sequence keeps one by one; past that it keeps their union (more reports). */
+const MAX_PASSED = 8;
+
 /**
- * The alternative being read. Its tail is the quantifiers live at this point. Those that went past a
- * required item they can match themselves (`\w+` past the `_` of `\w+_\w+`) are in `carried`: they
- * meet a later quantifier only where it can match one of those required characters (`passed`) too,
- * since the input that splits between the two is made of them.
+ * The alternative being read. Its tail is the quantifiers live at this point. Those that went past
+ * required items they can match themselves (`\w+` past the `_` of `\w+_\w+`) are in `carried`: they meet
+ * a later quantifier only where it can match each of those items too (`passed`, the characters of each
+ * that the quantifiers before it can match), since the input that splits between the two is made of
+ * them. Past MAX_PASSED distinct items, `passed` is null and only their union (`passedUnion`) is kept.
  */
 interface Sequence extends Item {
   carried: Reach;
-  passed: CharSet;
+  passed: CharSet[] | null;
+  passedUnion: CharSet;
 }
 
 interface Frame {
@@ -191,6 +204,8 @@ interface Frame {
   /** The alternatives already closed by `|`. */
   alt: Item | null;
   seq: Sequence;
+  /** An overlap found inside the group, reported once its quantifier shows it can run at all */
+  pending: Overlap | null;
 }
 
 const newSequence = (): Sequence => ({
@@ -200,13 +215,20 @@ const newSequence = (): Sequence => ({
   head: NOWHERE,
   tail: NOWHERE,
   carried: NOWHERE,
-  passed: EMPTY,
+  passed: [],
+  passedUnion: EMPTY,
 });
 
-/** The quantifiers live at the end of what the sequence has read so far. */
-function live(seq: Sequence): Reach {
+/** Whether `set` can match each of the required items (their union, past MAX_PASSED). */
+function matchesEach(passed: CharSet[] | null, passedUnion: CharSet, set: CharSet): boolean {
+  return passed ? passed.every((item) => intersects(item, set)) : intersects(passedUnion, set);
+}
+
+/** The quantifiers live at the end of a sequence, for the items after it (outside its group). */
+function exportedTail(seq: Sequence): Reach {
   if (!seq.carried.list) return seq.tail;
-  return join(seq.tail, { set: intersect(seq.carried.set, seq.passed), list: seq.carried.list });
+  // One set stands for the carried quantifiers here: the characters of any of the items (more reports)
+  return join(seq.tail, { set: intersect(seq.carried.set, seq.passedUnion), list: seq.carried.list });
 }
 
 /** The two quantifiers found, as their text in the pattern. */
@@ -215,30 +237,48 @@ export interface QuantifierOverlap {
   second: string;
 }
 
+/** The required items between two quantifiers, each of which both match (see Sequence) */
+interface Passed {
+  passed: CharSet[] | null;
+  passedUnion: CharSet;
+}
+
 class Overlap extends Error {
   constructor(
     readonly earlier: Reach,
     readonly later: Reach,
+    /** Null where nothing is required between them, and they share a character */
+    readonly through: Passed | null = null,
   ) {
     super('overlap');
   }
 }
 
-function findQuantifier(
-  list: Quantified | null,
-  against: CharSet,
-): { set: CharSet; start: number; end: number } | null {
+type Leaf = { set: CharSet; start: number; end: number };
+
+function findQuantifier(list: Quantified | null, accepts: (set: CharSet) => boolean): Leaf | null {
   const stack: Quantified[] = list ? [list] : [];
   for (let node = stack.pop(); node; node = stack.pop()) {
     if ('left' in node) stack.push(node.right, node.left);
-    else if (intersects(node.set, against)) return node;
+    else if (accepts(node.set)) return node;
   }
   return null;
 }
 
+/** The two quantifiers that justify an overlap: they share a character, or both match each required item. */
+function witnesses(o: Overlap): [Leaf | null, Leaf | null] {
+  const { through } = o;
+  if (!through) {
+    const a = findQuantifier(o.earlier.list, (set) => intersects(set, o.later.set));
+    return [a, a && findQuantifier(o.later.list, (set) => intersects(set, a.set))];
+  }
+  const each = (set: CharSet) => matchesEach(through.passed, through.passedUnion, set);
+  return [findQuantifier(o.earlier.list, each), findQuantifier(o.later.list, each)];
+}
+
 /**
  * Finds two unbounded quantifiers (`+`, `*`, `{n,}`, lazy or not) that follow each other, with only
- * items that can match the empty string, or that the first quantifier can match itself, between them,
+ * items that can match the empty string, or that both quantifiers can match themselves, between them,
  * and that can match a common character. Returns null when there are none.
  */
 export function findOverlappingQuantifiers(pattern: string, flags?: string): QuantifierOverlap | null {
@@ -260,9 +300,8 @@ export function findOverlappingQuantifiers(pattern: string, flags?: string): Qua
     return null;
   } catch (error) {
     if (!(error instanceof Overlap)) throw error;
-    const a = findQuantifier(error.earlier.list, error.later.set);
-    const b = a && findQuantifier(error.later.list, a.set);
-    const text = (q: { start: number; end: number } | null) => {
+    const [a, b] = witnesses(error);
+    const text = (q: Leaf | null) => {
       const s = q ? pattern.slice(q.start, q.end) : '?';
       return s.length > 40 ? `${s.slice(0, 37)}...` : s;
     };
@@ -270,9 +309,13 @@ export function findOverlappingQuantifiers(pattern: string, flags?: string): Qua
   }
 }
 
-function addItem(seq: Sequence, item: Item): void {
-  const before = live(seq);
-  if (intersects(before.set, item.head.set)) throw new Overlap(before, item.head);
+/** Adds an item to the sequence; returns the overlap it makes with the quantifiers before it, if any. */
+function addItem(seq: Sequence, item: Item): Overlap | null {
+  let found: Overlap | null = null;
+  if (intersects(seq.tail.set, item.head.set)) found = new Overlap(seq.tail, item.head);
+  else if (seq.carried.list && matchesEach(seq.passed, seq.passedUnion, item.head.set)) {
+    found = new Overlap(seq.carried, item.head, { passed: seq.passed, passedUnion: seq.passedUnion });
+  }
   if (seq.nullable) {
     seq.head = join(seq.head, item.head);
     seq.first = union(seq.first, item.first);
@@ -280,26 +323,36 @@ function addItem(seq: Sequence, item: Item): void {
   if (item.nullable) {
     seq.tail = join(seq.tail, item.tail);
     seq.last = union(seq.last, item.last);
-    return;
+    return found;
   }
   const reach = union(seq.tail.set, seq.carried.set);
   if (intersects(reach, item.first) && intersects(reach, item.last)) {
     // A required item that the live quantifiers can match themselves leaves them live
+    const chars = intersect(reach, union(item.first, item.last));
     seq.carried = join(seq.carried, seq.tail);
-    seq.passed = union(seq.passed, intersect(reach, union(item.first, item.last)));
+    seq.passedUnion = union(seq.passedUnion, chars);
+    if (seq.passed && !seq.passed.some((known) => sameSet(known, chars))) {
+      seq.passed = seq.passed.length < MAX_PASSED ? [...seq.passed, chars] : null;
+    }
   } else {
     seq.carried = NOWHERE;
-    seq.passed = EMPTY;
+    seq.passed = [];
+    seq.passedUnion = EMPTY;
   }
   seq.tail = item.tail;
   seq.last = item.last;
   seq.nullable = false;
+  return found;
+}
+
+function sameSet(a: CharSet, b: CharSet): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4];
 }
 
 /** Ends the alternative being read; returns the group's alternatives so far, as one item. */
 function closeAlternative(frame: Frame): Item {
   const { alt, seq } = frame;
-  const tail = live(seq);
+  const tail = exportedTail(seq);
   const merged: Item = alt
     ? {
         nullable: alt.nullable || seq.nullable,
@@ -320,7 +373,7 @@ function scan(p: string, reading: Reading): boolean {
   const classEscapes = ignoreCase && unicode ? CLASS_ESCAPES_IU : CLASS_ESCAPES;
   const n = p.length;
   let letters = false;
-  const frames: Frame[] = [{ start: 0, zeroWidth: false, alt: null, seq: newSequence() }];
+  const frames: Frame[] = [{ start: 0, zeroWidth: false, alt: null, seq: newSequence(), pending: null }];
   let i = 0;
 
   const hex = (from: number, count: number): number => {
@@ -348,7 +401,7 @@ function scan(p: string, reading: Reading): boolean {
       // A Unicode property: its characters are not known here
       const close = p[i] === '{' ? closing('}') : -1;
       if (close > 0) i = close + 1;
-      return ANY;
+      return ANY_UNMODELLED;
     }
     if (c === 'c' && /[a-zA-Z]/.test(p[i] ?? '')) return p.charCodeAt(i++) & 31;
     const fixed = c === 'x' ? hex(i, 2) : c === 'u' ? hex(i, 4) : -1;
@@ -411,7 +464,7 @@ function scan(p: string, reading: Reading): boolean {
   };
 
   const bracketClass = (): CharSet => {
-    if (sets && setOperationClass()) return ANY;
+    if (sets && setOperationClass()) return ANY_UNMODELLED;
     const negated = p[i] === '^';
     if (negated) i++;
     const set = [0, 0, 0, 0, 0];
@@ -437,6 +490,8 @@ function scan(p: string, reading: Reading): boolean {
     i++;
     letters ||= hasLetter(set);
     if (ignoreCase) foldCase(set, unicode);
+    // The complement of a set that is not known (`[^\p{ASCII}]`) is not known either
+    if (negated && set[4] & UNMODELLED) return ANY_UNMODELLED;
     return negated ? negate(set) : set;
   };
 
@@ -450,21 +505,48 @@ function scan(p: string, reading: Reading): boolean {
       min = c === '+' ? 1 : 0;
       max = c === '?' ? 1 : UNBOUNDED;
     } else if (c === '{') {
-      const m = /^\{(\d+)(,(\d*))?\}/.exec(p.slice(i, i + 32));
-      if (!m) return null;
-      i += m[0].length;
-      min = Number(m[1]);
-      max = m[2] === undefined ? min : m[3] === '' ? UNBOUNDED : Number(m[3]);
+      // Digits as long as they run (a count too large for a number is unbounded); not a quantifier
+      // without `}`, and then the brace is a literal
+      let k = i + 1;
+      const digits = (): number => {
+        const from = k;
+        while (p[k] >= '0' && p[k] <= '9') k++;
+        return k > from ? Number(p.slice(from, k)) : -1;
+      };
+      min = digits();
+      if (min < 0) return null;
+      max = min;
+      if (p[k] === ',') {
+        k++;
+        max = digits();
+        if (max < 0) max = UNBOUNDED;
+      }
+      if (p[k] !== '}') return null;
+      i = k + 1;
     } else return null;
     if (p[i] === '?') i++;
     return { min, max };
   };
 
-  const finish = (item: Item, start: number): void => {
+  /** An overlap is thrown at the top level; inside a group it waits for the group's quantifier. */
+  const report = (found: Overlap | null): void => {
+    if (!found) return;
+    if (frames.length === 1) throw found;
+    const top = frames[frames.length - 1];
+    top.pending ??= found;
+  };
+
+  const finish = (item: Item, start: number, pending: Overlap | null = null): void => {
     const q = quantifier();
+    if (q && q.max === 0) {
+      // Repeated zero times, it matches nothing: neither its quantifiers nor what it found count
+      report(addItem(frames[frames.length - 1].seq, ZERO_WIDTH));
+      return;
+    }
+    report(pending);
     if (q) {
       // A repeated part also follows itself: its tail meets its own head
-      if (q.max >= 2 && intersects(item.tail.set, item.head.set)) throw new Overlap(item.tail, item.head);
+      if (q.max >= 2 && intersects(item.tail.set, item.head.set)) report(new Overlap(item.tail, item.head));
       const nullable = item.nullable || q.min === 0;
       if (q.max === UNBOUNDED) {
         const self = { start, end: i };
@@ -477,14 +559,14 @@ function scan(p: string, reading: Reading): boolean {
         };
       } else item = { ...item, nullable };
     }
-    addItem(frames[frames.length - 1].seq, item);
+    report(addItem(frames[frames.length - 1].seq, item));
   };
 
-  const closeGroup = (): { item: Item; start: number } => {
+  const closeGroup = (): { item: Item; start: number; pending: Overlap | null } => {
     const frame = frames[frames.length - 1];
     frames.length--;
     const item = closeAlternative(frame);
-    return { item: frame.zeroWidth ? ZERO_WIDTH : item, start: frame.start };
+    return { item: frame.zeroWidth ? ZERO_WIDTH : item, start: frame.start, pending: frame.pending };
   };
 
   while (i < n) {
@@ -504,16 +586,16 @@ function scan(p: string, reading: Reading): boolean {
           if (p[i] === ':') i++;
         }
       }
-      frames.push({ start, zeroWidth, alt: null, seq: newSequence() });
+      frames.push({ start, zeroWidth, alt: null, seq: newSequence(), pending: null });
     } else if (c === ')') {
       if (frames.length > 1) {
         const group = closeGroup();
-        finish(group.item, group.start);
+        finish(group.item, group.start, group.pending);
       }
     } else if (c === '|') {
       closeAlternative(frames[frames.length - 1]);
     } else if (c === '^' || c === '$') {
-      addItem(frames[frames.length - 1].seq, ZERO_WIDTH);
+      report(addItem(frames[frames.length - 1].seq, ZERO_WIDTH));
     } else {
       let set: CharSet;
       let nullable = false;
@@ -521,7 +603,7 @@ function scan(p: string, reading: Reading): boolean {
       else if (c === '[') set = bracketClass();
       else if (c === '\\' && (p[i] === 'b' || p[i] === 'B')) {
         i++;
-        addItem(frames[frames.length - 1].seq, ZERO_WIDTH);
+        report(addItem(frames[frames.length - 1].seq, ZERO_WIDTH));
         continue;
       } else if (c === '\\' && ((p[i] >= '1' && p[i] <= '9') || (p[i] === 'k' && p[i + 1] === '<'))) {
         // A backreference: any text the group took, possibly none
@@ -537,6 +619,10 @@ function scan(p: string, reading: Reading): boolean {
     }
   }
   // A group left open (an invalid pattern) is closed where the pattern ends
-  while (frames.length > 1) addItem(frames[frames.length - 2].seq, closeGroup().item);
+  while (frames.length > 1) {
+    const group = closeGroup();
+    report(group.pending);
+    report(addItem(frames[frames.length - 1].seq, group.item));
+  }
   return letters;
 }
