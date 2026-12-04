@@ -189,6 +189,21 @@ describe('NoRegexLiteralRule with analysisLevel: polynomial', () => {
     expect(await ruleIssues(validator, source)).toEqual([]);
   });
 
+  it.each([
+    ['a literal without `i`', 'const name = /^[A-Z]+[a-z]+$/;', []],
+    ['a literal with `i`', 'const name = /^[A-Z]+[a-z]+$/i;', ['warning:REGEX_REDOS_SUSPICIOUS']],
+    ['a constructor without flags', "const name = new RegExp('^[A-Z]+[a-z]+$');", []],
+    ['a constructor with `i`', "const name = new RegExp('^[A-Z]+[a-z]+$', 'i');", ['warning:REGEX_REDOS_SUSPICIOUS']],
+    // Flags held in a variable are not known: the pattern is read as `i` would read it as well
+    [
+      'a constructor with flags it cannot read',
+      "let flags; const name = new RegExp('^[A-Z]+[a-z]+$', flags);",
+      ['warning:REGEX_REDOS_SUSPICIOUS'],
+    ],
+  ])('reads %s with its flags', async (_name, source, expected) => {
+    expect(await ruleIssues(validator, source)).toEqual(expected);
+  });
+
   it('leaves the catastrophic level as it was', async () => {
     const catastrophic = new JSAstValidator([new NoRegexLiteralRule({ analysisLevel: 'catastrophic' })]);
     expect(await ruleIssues(catastrophic, 'const bearer = /^Bearer\\s+(.+)$/;')).toEqual([]);

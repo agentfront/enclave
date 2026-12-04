@@ -91,8 +91,71 @@ describe('adjacent quantifiers that can match the same character', () => {
     expect(result.vulnerable).toBe(false);
   });
 
-  it('reads the pattern as the `i` flag would as well: the flags are not part of it', () => {
+  it('reads the pattern as the `i` flag would as well where the flags are not given', () => {
     expect(analyzeForReDoS('^[A-Z]+[a-z]+$', 'polynomial').vulnerabilityType).toBe(OVERLAP.name);
+  });
+
+  describe('with the flags given', () => {
+    const type = (pattern: string | RegExp, flags?: string) =>
+      analyzeForReDoS(pattern, 'polynomial', flags).vulnerabilityType;
+
+    it('folds case only with `i`', () => {
+      expect(type('^[A-Z]+[a-z]+$', '')).toBeUndefined();
+      expect(type('^[A-Z]+[a-z]+$', 'g')).toBeUndefined();
+      expect(type('^[A-Z]+[a-z]+$', 'i')).toBe(OVERLAP.name);
+      expect(type('^[A-Z]+[a-z]+$')).toBe(OVERLAP.name);
+    });
+
+    it('takes the flags of a RegExp, unless they are given', () => {
+      expect(type(/^[A-Z]+[a-z]+$/)).toBeUndefined();
+      expect(type(/^[A-Z]+[a-z]+$/i)).toBe(OVERLAP.name);
+      expect(type(/^[A-Z]+[a-z]+$/i, '')).toBeUndefined();
+      expect(analyzeForReDoS(/^Bearer\s+(.+)$/, 'polynomial').pattern).toBe('^Bearer\\s+(.+)$');
+    });
+
+    it.each([
+      ['.+\\n+', '.+', '\\n+'],
+      ['\\n*.*', '\\n*', '.*'],
+      ['^.*\\n\\s*$', '.*', '\\s*'],
+      ['[^x]*.+', '[^x]*', '.+'],
+    ])('lets `.` match a line terminator only with `s`: %s', (pattern, first, second) => {
+      if (pattern !== '[^x]*.+') expect(type(pattern, '')).toBeUndefined();
+      const result = analyzeForReDoS(pattern, 'polynomial', 's');
+      expect(result.vulnerabilityType).toBe(OVERLAP.name);
+      expect(result.explanation).toContain(`${first} and ${second}`);
+    });
+
+    it('reads `\\u{...}` and `\\p{...}` as escapes only with `u` or `v`', () => {
+      // Without `u`, `\\u{2}` is `uu` and `\\p{L}` the text `p{L}`
+      expect(type('\\u{61}+a+', '')).toBeUndefined();
+      expect(type('\\u{61}+a+', 'u')).toBe(OVERLAP.name);
+      expect(type('\\p{L}+\\s+', '')).toBeUndefined();
+      // A Unicode property is not modelled: it may match anything
+      expect(type('\\p{L}+\\s+', 'u')).toBe(OVERLAP.name);
+    });
+
+    it('folds U+017F and U+212A to `s` and `k` with `i` and `u` only', () => {
+      expect(type('\\u017f+s+', 'iu')).toBe(OVERLAP.name);
+      expect(type('\\u017f+s+', 'i')).toBeUndefined();
+      expect(type('\\w+\\u212a+', 'iu')).toBe(OVERLAP.name);
+      expect(type('\\w+\\u212a+', 'i')).toBeUndefined();
+    });
+
+    it('reads a surrogate pair as one character with `u`', () => {
+      expect(type('\u{1F600}+\u{1F600}+', 'u')).toBe(OVERLAP.name);
+      expect(type('\u{1F600}+x+', 'u')).toBeUndefined();
+    });
+
+    it('takes a `v` class with set operations for one that may match anything', () => {
+      expect(type('[\\w--\\d]+\\d+', 'v')).toBe(OVERLAP.name);
+      expect(type('[[a-z]]+[0-9]+', 'v')).toBe(OVERLAP.name);
+      expect(type('[a-z]+[0-9]+', 'v')).toBeUndefined();
+    });
+
+    it('reads a JSON Schema pattern (no flags) as written', () => {
+      expect(type('^Bearer\\s+(.+)$', '')).toBe(OVERLAP.name);
+      expect(type('^Bearer[ \\t]+(\\S.*)$', '')).toBeUndefined();
+    });
   });
 
   it('is looked for at the polynomial level only', () => {
@@ -131,16 +194,19 @@ describe('adjacent quantifiers that can match the same character', () => {
     ['groups nested deeply', '('],
     ['openings without an end', '\\p{'],
     ['named groups without an end', '(?<'],
+    ['`v` classes without an end', '[[a'],
   ])('takes linear time on %s 100,000 characters long', (_name, unit) => {
     const pattern = unit.repeat(Math.ceil(100_000 / unit.length)).slice(0, 100_000);
-    analyzeForReDoS(pattern, 'polynomial');
-    // The best of three runs: a quadratic analysis takes seconds here, not milliseconds
-    let best = Infinity;
-    for (let run = 0; run < 3; run++) {
-      const start = performance.now();
-      analyzeForReDoS(pattern, 'polynomial');
-      best = Math.min(best, performance.now() - start);
+    for (const flags of [undefined, '', 'isuv']) {
+      analyzeForReDoS(pattern, 'polynomial', flags);
+      // The best of three runs: a quadratic analysis takes seconds here, not milliseconds
+      let best = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const start = performance.now();
+        analyzeForReDoS(pattern, 'polynomial', flags);
+        best = Math.min(best, performance.now() - start);
+      }
+      expect(best).toBeLessThan(50);
     }
-    expect(best).toBeLessThan(50);
   });
 });

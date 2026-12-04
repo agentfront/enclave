@@ -122,6 +122,10 @@ import { analyzeForReDoS } from '@enclave-vm/ast/redos';
 // Analyze a pattern for ReDoS vulnerabilities
 const result = analyzeForReDoS('(a+)+', 'catastrophic');
 // { pattern: '(a+)+', vulnerable: true, score: 90, vulnerabilityType: 'nested_quantifier', ... }
+
+// The third argument is the flags the pattern runs with ('' for none); a RegExp brings its own.
+// Without them, the pattern is read both as written and as `i` would read it.
+analyzeForReDoS('^Bearer\\s+(.+)$', 'polynomial', '').vulnerabilityType; // 'overlapping_quantifiers'
 ```
 
 ### ReDoS Detection Patterns

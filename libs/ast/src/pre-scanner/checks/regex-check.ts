@@ -154,7 +154,7 @@ export function detectRegexLiterals(source: string, config: PreScannerConfig, st
     }
 
     // Analyze for ReDoS (in 'analyze' mode)
-    const analysis = analyzeForReDoS(regex.pattern, config.regexAnalysisLevel ?? 'catastrophic');
+    const analysis = analyzeForReDoS(regex.pattern, config.regexAnalysisLevel ?? 'catastrophic', regex.flags);
 
     // Record the detected regex
     state.addRegex({
@@ -701,8 +701,21 @@ const REDOS_DETECTION_PATTERNS = {
  * Analyze a regex pattern for ReDoS vulnerabilities.
  * Uses static analysis to detect dangerous patterns.
  * Input is safely bounded to prevent the analyzer itself from being vulnerable.
+ *
+ * @param input - The pattern: its source text, or a `RegExp` (whose `flags` are used when `flags` is not given)
+ * @param level - `catastrophic` for exponential shapes only; `polynomial` also for quadratic ones
+ * @param flags - The flags the pattern runs with (`'i'`, `'su'`, `''` for none, as a JSON Schema `pattern`).
+ *   They decide what the pattern matches: case folding with `i`, line terminators for `.` with `s`, code
+ *   points and `\p{...}` with `u` or `v`. Left out for a string, the flags are not known, and the pattern
+ *   is read both as it is written and as `i` reads it.
  */
-export function analyzeForReDoS(pattern: string, level: 'catastrophic' | 'polynomial'): ReDoSAnalysisResult {
+export function analyzeForReDoS(
+  input: string | RegExp,
+  level: 'catastrophic' | 'polynomial',
+  flags?: string,
+): ReDoSAnalysisResult {
+  const pattern = typeof input === 'string' ? input : input.source;
+  const patternFlags = flags ?? (typeof input === 'string' ? undefined : input.flags);
   let maxScore = 0;
   let detectedType: string | undefined;
   let explanation: string | undefined;
@@ -794,7 +807,7 @@ export function analyzeForReDoS(pattern: string, level: 'catastrophic' | 'polyno
     // Adjacent quantifiers that can match the same character: \s+.+ (also [a-z]+[a-z]+). This one
     // reads the whole pattern, in linear time, not the first MAX_SAFE_PATTERN_LENGTH characters.
     const score = REDOS_PATTERNS.OVERLAPPING_QUANTIFIERS.baseScore;
-    const overlap = score > maxScore ? findOverlappingQuantifiers(pattern) : null;
+    const overlap = score > maxScore ? findOverlappingQuantifiers(pattern, patternFlags) : null;
     if (overlap) {
       maxScore = score;
       detectedType = REDOS_PATTERNS.OVERLAPPING_QUANTIFIERS.name;

@@ -215,6 +215,18 @@ describe('PreScanner', () => {
         expect(redosIssues('secure')).toEqual([]);
         expect(redosIssues('strict')).toEqual([]);
       });
+
+      it.each([
+        ['/^[A-Z]+[a-z]+$/', 0],
+        ['/^[A-Z]+[a-z]+$/i', 1],
+        ['/^.*\\n\\s*$/', 0],
+        ['/^.*\\n\\s*$/s', 1],
+      ])('reads %s with its own flags', (literal, warnings) => {
+        const issues = new PreScanner({ preset: 'standard' })
+          .scan(`const pattern = ${literal};`)
+          .issues.filter((issue) => issue.code === 'PRESCANNER_REDOS');
+        expect(issues).toHaveLength(warnings);
+      });
     });
   });
 
