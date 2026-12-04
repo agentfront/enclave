@@ -8,6 +8,7 @@
 import type { PreScannerConfig } from '../config';
 import type { ScanState } from '../scan-state';
 import { PRESCANNER_ERROR_CODES } from '../errors';
+import { findOverlappingQuantifiers } from './quantifier-overlap';
 
 /**
  * ReDoS pattern types and their vulnerability scores
@@ -25,8 +26,18 @@ export const REDOS_PATTERNS = {
   REPETITION_IN_STAR: { name: 'repetition_in_star', baseScore: 85 },
   /** Star inside repetition: (a+){2,} */
   STAR_IN_REPETITION: { name: 'star_in_repetition', baseScore: 85 },
-  /** Overlapping character classes: [a-z]+[a-z]+ */
+  /**
+   * Overlapping character classes: [a-z]+[a-z]+
+   * @deprecated No longer reported: `OVERLAPPING_QUANTIFIERS` covers it, for classes that really share a character.
+   */
   OVERLAPPING_CLASSES: { name: 'overlapping_classes', baseScore: 50 },
+  /**
+   * Adjacent quantifiers that can match the same character: \s+.+, [^<(]+?\s*, \w+_\w+.
+   * Quadratic, like the other polynomial types: above OVERLAPPING_CLASSES because the shared character
+   * is checked, below MULTIPLE_GREEDY so that `.*x.*` keeps its name, and below BLOCK so that the
+   * pre-scanner warns on it at the `polynomial` level (STANDARD) instead of refusing the script.
+   */
+  OVERLAPPING_QUANTIFIERS: { name: 'overlapping_quantifiers', baseScore: 60 },
 } as const;
 
 /**
@@ -684,8 +695,6 @@ const REDOS_DETECTION_PATTERNS = {
   multipleGreedy2: /\.\+[^.]{0,50}\.\+/,
   // Greedy backtracking: (.*a)+
   greedyBacktracking: /\(\.\*[^)]{1,50}\)[+*]|\(\.\+[^)]{1,50}\)[+*]/,
-  // Overlapping character classes
-  overlappingClasses: /\[[^\]]{1,50}\][+*]\[[^\]]{1,50}\][+*]/,
 } as const;
 
 /**
@@ -782,15 +791,16 @@ export function analyzeForReDoS(pattern: string, level: 'catastrophic' | 'polyno
       }
     }
 
-    // Overlapping character classes: [a-z]+[a-z]+
-    if (safePatternTest(pattern, REDOS_DETECTION_PATTERNS.overlappingClasses)) {
-      // Check if classes overlap (simplified)
-      const score = REDOS_PATTERNS.OVERLAPPING_CLASSES.baseScore;
-      if (score > maxScore) {
-        maxScore = score;
-        detectedType = REDOS_PATTERNS.OVERLAPPING_CLASSES.name;
-        explanation = 'Overlapping character classes may cause backtracking';
-      }
+    // Adjacent quantifiers that can match the same character: \s+.+ (also [a-z]+[a-z]+). This one
+    // reads the whole pattern, in linear time, not the first MAX_SAFE_PATTERN_LENGTH characters.
+    const score = REDOS_PATTERNS.OVERLAPPING_QUANTIFIERS.baseScore;
+    const overlap = score > maxScore ? findOverlappingQuantifiers(pattern) : null;
+    if (overlap) {
+      maxScore = score;
+      detectedType = REDOS_PATTERNS.OVERLAPPING_QUANTIFIERS.name;
+      explanation =
+        `Adjacent quantifiers ${overlap.first} and ${overlap.second} can match the same character, ` +
+        'so an input of that character can be split between them in many ways: polynomial backtracking';
     }
   }
 

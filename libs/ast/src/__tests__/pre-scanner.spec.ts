@@ -194,6 +194,28 @@ describe('PreScanner', () => {
         expect(result.success).toBe(true);
       });
     });
+
+    describe('adjacent quantifiers that can match the same character', () => {
+      const code = 'const header = /^Bearer\\s+(.+)$/;';
+      const redosIssues = (preset: 'standard' | 'secure' | 'strict') =>
+        new PreScanner({ preset }).scan(code).issues.filter((issue) => issue.code === 'PRESCANNER_REDOS');
+
+      it('warns at the polynomial level (STANDARD) and lets the script through', () => {
+        const scanner = new PreScanner({ preset: 'standard' });
+        expect(scanner.scan(code).success).toBe(true);
+        expect(redosIssues('standard')).toEqual([
+          expect.objectContaining({
+            severity: 'warning',
+            data: expect.objectContaining({ type: 'overlapping_quantifiers' }),
+          }),
+        ]);
+      });
+
+      it('is not looked for at the catastrophic level (STRICT, SECURE)', () => {
+        expect(redosIssues('secure')).toEqual([]);
+        expect(redosIssues('strict')).toEqual([]);
+      });
+    });
   });
 
   describe('Stats Collection', () => {

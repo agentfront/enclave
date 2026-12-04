@@ -4,12 +4,15 @@
  *   `JSON.parse(...)` / `JSON.stringify(...)`, called directly;
  * - `NoRegexMethodsRule` with `allowStringArguments: false`: `match`, `matchAll` and `search` take
  *   no pattern, literal or not;
- * - `NoRegexMethodsRule` with `requireDirectCall`: those three are only ever called, directly.
+ * - `NoRegexMethodsRule` with `requireDirectCall`: those three are only ever called, directly;
+ * - `NoRegexLiteralRule` with `analysisLevel: 'polynomial'`: a literal with adjacent quantifiers that
+ *   can match the same character is reported as suspicious.
  */
 
 import { JSAstValidator } from '../validator';
 import { NoJsonCallbacksRule } from '../rules/no-json-callbacks.rule';
 import { NoRegexMethodsRule } from '../rules/no-regex-methods.rule';
+import { NoRegexLiteralRule } from '../rules/no-regex-literal.rule';
 import { ValidationSeverity } from '../interfaces';
 
 async function issues(validator: JSAstValidator, source: string) {
@@ -162,5 +165,32 @@ describe('NoRegexMethodsRule with requireDirectCall', () => {
     ]);
 
     expect(await issues(withNamespace, 'const find = docs.search;')).toEqual([]);
+  });
+});
+
+describe('NoRegexLiteralRule with analysisLevel: polynomial', () => {
+  const validator = new JSAstValidator([new NoRegexLiteralRule({ analysisLevel: 'polynomial' })]);
+  // The rule's own issues: the validator's pre-scanner (STANDARD, also polynomial) reports the literal too
+  const ruleIssues = async (rules: JSAstValidator, source: string) =>
+    (await issues(rules, source)).filter((issue) => !issue.endsWith(':PRESCANNER_REDOS'));
+
+  it.each([
+    ['an Authorization header', 'const bearer = /^Bearer\\s+(.+)$/;'],
+    ['a markdown heading', 'const heading = /^(#{1,6})\\s+(.*)$/;'],
+    ['an author string', 'const author = /([^<(]+?)\\s*(<[^>]*>)?\\s*(\\([^)]*\\))?/;'],
+  ])('warns on %s whose quantifiers overlap', async (_name, source) => {
+    expect(await ruleIssues(validator, source)).toEqual(['warning:REGEX_REDOS_SUSPICIOUS']);
+  });
+
+  it.each([
+    ['an Authorization header', 'const bearer = /^Bearer[ \\t]+(\\S.*)$/;'],
+    ['a markdown heading', 'const heading = /^(#{1,6})[ \\t]+(\\S.*)?$/;'],
+  ])('accepts the linear rewrite of %s', async (_name, source) => {
+    expect(await ruleIssues(validator, source)).toEqual([]);
+  });
+
+  it('leaves the catastrophic level as it was', async () => {
+    const catastrophic = new JSAstValidator([new NoRegexLiteralRule({ analysisLevel: 'catastrophic' })]);
+    expect(await ruleIssues(catastrophic, 'const bearer = /^Bearer\\s+(.+)$/;')).toEqual([]);
   });
 });
