@@ -220,6 +220,32 @@ describe('adjacent quantifiers that can match the same character', () => {
       expect(analyzeForReDoS('^[\\141]+[4]+$', 'polynomial').vulnerabilityType).toBe(OVERLAP.name);
     });
 
+    it('keeps each reading whole where the flags are not known, so a range reads the same at both ends', () => {
+      const unknown = (pattern: string) => analyzeForReDoS(pattern, 'polynomial').vulnerabilityType;
+      // `\\141-z` is `a-z` without `u`
+      expect(unknown('[\\141-z]+[m]+')).toBe(OVERLAP.name);
+      expect(result('[\\141-z]+[m]+')).toMatchObject({ vulnerabilityType: OVERLAP.name });
+      // Only the octal reading (`a-b`) meets `a`; only the digit reading (`1`, `4`, `1-1`, `4`, `2`) meets `4`
+      expect(result('[\\141-\\142]+[a]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\141-\\142]+[4]+').vulnerabilityType).toBeUndefined();
+      expect(unknown('[\\141-\\142]+[a]+')).toBe(OVERLAP.name);
+      expect(unknown('[\\141-\\142]+[4]+')).toBe(OVERLAP.name);
+      // `\\061-\\071` is the digits 1 to 9 as octal codes
+      expect(result('[\\061-\\071]+[5]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(unknown('[\\061-\\071]+[5]+')).toBe(OVERLAP.name);
+      // `\\u{61}-z` is `a-z` with `u`, and `u`, `{`, `6`, `1`, `}-z` without
+      expect(unknown('[\\u{61}-z]+m+')).toBe(OVERLAP.name);
+      expect(result('[\\u{61}-z]+m+').vulnerabilityType).toBeUndefined();
+      expect(unknown('[\\u{61}-z]+u+')).toBe(OVERLAP.name);
+      // `i` with `u`: U+017F is `s`
+      expect(unknown('\\u017f+s+')).toBe(OVERLAP.name);
+      // and `[^a-z]` matches neither U+017F nor U+212A, which `[a-z]` does
+      expect(unknown('[^a-z]+[a-z]+')).toBeUndefined();
+      expect(result('[^a-z]+[a-z]+', 'iu').vulnerabilityType).toBeUndefined();
+      expect(result('\\W+\\u212a+', 'iu').vulnerabilityType).toBeUndefined();
+      expect(result('\\W+\\u212a+', 'u').vulnerabilityType).toBe(OVERLAP.name);
+    });
+
     it('names the quantifiers that make the overlap', () => {
       expect(result('(?:b+|a+)a(?:b+|a+)').explanation).toContain('a+ and a+');
     });
