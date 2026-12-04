@@ -196,6 +196,74 @@ describe('adjacent quantifiers that can match the same character', () => {
       expect(result('(?:\\s+.+){0,1}x').vulnerabilityType).toBe(OVERLAP.name);
     });
 
+    it('reads a legacy octal escape without `u`, and both readings where the flags are not known', () => {
+      // `\\141` is `a`, `\\01` is U+0001
+      expect(result('^[\\141]+[a]+$').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[\\141]+[4]+$').vulnerabilityType).toBeUndefined();
+      expect(result('[\\01]+[\\x01]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\01]+[\\x00]+').vulnerabilityType).toBeUndefined();
+      expect(result('[\\01]+1+').vulnerabilityType).toBeUndefined();
+      // Three digits up to 0o377; `\\477` is `\\47` and `7`
+      expect(result('[\\377]+[\\xff]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\477]+7+').vulnerabilityType).toBe(OVERLAP.name);
+      // Outside a class, `\\01` is U+0001 too
+      expect(result('[\\x01]+\\01+').vulnerabilityType).toBe(OVERLAP.name);
+      // `\\8` and `\\9` are the digits
+      expect(result('[\\8]+8+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\9]+9+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\8]+[\\x08]+').vulnerabilityType).toBeUndefined();
+      // With `u`, `\\0` is U+0000, as before
+      expect(result('[\\0]+[\\x00]+', 'u').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[\\141]+[a]+$', 'u').vulnerabilityType).toBeUndefined();
+      // Flags not known: the octal reading and the digits are both there
+      expect(analyzeForReDoS('^[\\141]+[a]+$', 'polynomial').vulnerabilityType).toBe(OVERLAP.name);
+      expect(analyzeForReDoS('^[\\141]+[4]+$', 'polynomial').vulnerabilityType).toBe(OVERLAP.name);
+    });
+
+    it('keeps each reading whole where the flags are not known, so a range reads the same at both ends', () => {
+      const unknown = (pattern: string) => analyzeForReDoS(pattern, 'polynomial').vulnerabilityType;
+      // `\\141-z` is `a-z` without `u`
+      expect(unknown('[\\141-z]+[m]+')).toBe(OVERLAP.name);
+      expect(result('[\\141-z]+[m]+')).toMatchObject({ vulnerabilityType: OVERLAP.name });
+      // Only the octal reading (`a-b`) meets `a`; only the digit reading (`1`, `4`, `1-1`, `4`, `2`) meets `4`
+      expect(result('[\\141-\\142]+[a]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('[\\141-\\142]+[4]+').vulnerabilityType).toBeUndefined();
+      expect(unknown('[\\141-\\142]+[a]+')).toBe(OVERLAP.name);
+      expect(unknown('[\\141-\\142]+[4]+')).toBe(OVERLAP.name);
+      // `\\061-\\071` is the digits 1 to 9 as octal codes
+      expect(result('[\\061-\\071]+[5]+').vulnerabilityType).toBe(OVERLAP.name);
+      expect(unknown('[\\061-\\071]+[5]+')).toBe(OVERLAP.name);
+      // `\\u{61}-z` is `a-z` with `u`, and `u`, `{`, `6`, `1`, `}-z` without
+      expect(unknown('[\\u{61}-z]+m+')).toBe(OVERLAP.name);
+      expect(result('[\\u{61}-z]+m+').vulnerabilityType).toBeUndefined();
+      expect(unknown('[\\u{61}-z]+u+')).toBe(OVERLAP.name);
+      // `i` with `u`: U+017F is `s`
+      expect(unknown('\\u017f+s+')).toBe(OVERLAP.name);
+      // and `[^a-z]` matches neither U+017F nor U+212A, which `[a-z]` does
+      expect(unknown('[^a-z]+[a-z]+')).toBeUndefined();
+      expect(result('[^a-z]+[a-z]+', 'iu').vulnerabilityType).toBeUndefined();
+      expect(result('\\W+\\u212a+', 'iu').vulnerabilityType).toBeUndefined();
+      expect(result('\\W+\\u212a+', 'u').vulnerabilityType).toBe(OVERLAP.name);
+    });
+
+    it('reads a class with `v` set operations as `v` would where the flags are not known', () => {
+      const unknown = (pattern: string) => analyzeForReDoS(pattern, 'polynomial').vulnerabilityType;
+      // With `v`, `[0--9]` is `0` without `9` (just `0`), so `[^0--9]` takes `.`. Without `v` the pattern
+      // is not valid (the range `0--` is out of order); read as a range, `[^0--9]` leaves `.` out
+      expect(unknown('^[^0--9]+[.]+$')).toBe(OVERLAP.name);
+      expect(result('^[^0--9]+[.]+$', 'v').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[^0--9]+[.]+$').vulnerabilityType).toBeUndefined();
+      // With `v`, `[0&&9]` is empty, so `[^0&&9]` takes `&`; without, it is `0`, `&`, `9`
+      expect(unknown('^[^0&&9]+[&]+$')).toBe(OVERLAP.name);
+      expect(result('^[^0&&9]+[&]+$', 'v').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[^0&&9]+[&]+$').vulnerabilityType).toBeUndefined();
+      // `\\q{...}`
+      expect(unknown('^[^\\q{x}]+x+$')).toBe(OVERLAP.name);
+      // Ordinary classes are read as before
+      expect(unknown('^[0-9]+[a-z]+$')).toBeUndefined();
+      expect(unknown('^[^0-9]+[5]+$')).toBeUndefined();
+    });
+
     it('names the quantifiers that make the overlap', () => {
       expect(result('(?:b+|a+)a(?:b+|a+)').explanation).toContain('a+ and a+');
     });
@@ -240,6 +308,7 @@ describe('adjacent quantifiers that can match the same character', () => {
     ['`v` classes without an end', '[[a'],
     ['brace counts', 'a{0,1}{1'],
     ['many required items', '\\w+abcdefghijklmnop-'],
+    ['octal escapes', '[\\141\\0123]+-'],
   ])('takes linear time on %s 100,000 characters long', (_name, unit) => {
     const pattern = unit.repeat(Math.ceil(100_000 / unit.length)).slice(0, 100_000);
     for (const flags of [undefined, '', 'isuv']) {
