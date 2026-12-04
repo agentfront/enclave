@@ -725,7 +725,7 @@ Configured limits are clamped to the absolute maximums in `MANDATORY_LIMITS`.
 
 ## ReDoS Analysis Without the Parser
 
-To check regular expressions for catastrophic backtracking without validating JavaScript, import the analyzer from `@enclave-vm/ast/redos`. It loads none of the parser (`acorn`, `acorn-walk`, `astring`) that the package root loads, and is about 20 KB (under 4 KB minified and gzipped).
+To check regular expressions for catastrophic backtracking without validating JavaScript, import the analyzer from `@enclave-vm/ast/redos`. It loads none of the parser (`acorn`, `acorn-walk`, `astring`) that the package root loads, and is about 24 KB (under 5 KB minified and gzipped).
 
 ```ts
 import { analyzeForReDoS, REDOS_THRESHOLDS } from '@enclave-vm/ast/redos';
