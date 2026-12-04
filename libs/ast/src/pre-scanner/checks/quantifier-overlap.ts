@@ -533,8 +533,16 @@ function scan(p: string, reading: Reading): Seen {
       i++;
       return escape(true);
     };
+    // `v` reads `[`, `--`, `&&` and `\q` in a class differently: look for them in the text of the class
+    // before its atoms and ranges are read (a range takes `-` and its end), up to the `]` that ends it here
+    for (let k = i; k < n && p[k] !== ']'; k++) {
+      const c = p[k];
+      if (c === '[' || ((c === '-' || c === '&') && p[k + 1] === c) || (c === '\\' && p[k + 1] === 'q')) {
+        unicodeDiffers = true;
+      }
+      if (c === '\\') k++;
+    }
     while (i < n && p[i] !== ']') {
-      if (p[i] === '[' || ((p[i] === '-' || p[i] === '&') && p[i + 1] === p[i])) unicodeDiffers = true;
       const from = classAtom();
       if (p[i] === '-' && i + 1 < n && p[i + 1] !== ']') {
         i++;

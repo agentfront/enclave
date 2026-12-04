@@ -246,6 +246,24 @@ describe('adjacent quantifiers that can match the same character', () => {
       expect(result('\\W+\\u212a+', 'u').vulnerabilityType).toBe(OVERLAP.name);
     });
 
+    it('reads a class with `v` set operations as `v` would where the flags are not known', () => {
+      const unknown = (pattern: string) => analyzeForReDoS(pattern, 'polynomial').vulnerabilityType;
+      // With `v`, `[0--9]` is `0` without `9` (just `0`), so `[^0--9]` takes `.`. Without `v` the pattern
+      // is not valid (the range `0--` is out of order); read as a range, `[^0--9]` leaves `.` out
+      expect(unknown('^[^0--9]+[.]+$')).toBe(OVERLAP.name);
+      expect(result('^[^0--9]+[.]+$', 'v').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[^0--9]+[.]+$').vulnerabilityType).toBeUndefined();
+      // With `v`, `[0&&9]` is empty, so `[^0&&9]` takes `&`; without, it is `0`, `&`, `9`
+      expect(unknown('^[^0&&9]+[&]+$')).toBe(OVERLAP.name);
+      expect(result('^[^0&&9]+[&]+$', 'v').vulnerabilityType).toBe(OVERLAP.name);
+      expect(result('^[^0&&9]+[&]+$').vulnerabilityType).toBeUndefined();
+      // `\\q{...}`
+      expect(unknown('^[^\\q{x}]+x+$')).toBe(OVERLAP.name);
+      // Ordinary classes are read as before
+      expect(unknown('^[0-9]+[a-z]+$')).toBeUndefined();
+      expect(unknown('^[^0-9]+[5]+$')).toBeUndefined();
+    });
+
     it('names the quantifiers that make the overlap', () => {
       expect(result('(?:b+|a+)a(?:b+|a+)').explanation).toContain('a+ and a+');
     });
