@@ -109,7 +109,7 @@ const enclave = new Enclave({
 });
 ```
 
-Without a `sandboxAdapter`, `run()` fails with a message naming `InterpreterAdapter`; the `babel` preset throws at construction. Two checks of `globals` are weaker than in Node.js: a `Proxy` cannot be detected, and a Promise, generator or Map/Set iterator is recognised by its prototype chain.
+Without a `sandboxAdapter`, `run()` fails with a message naming `InterpreterAdapter`, before the script is scored or reviewed; the `babel` preset throws at construction. Two checks of `globals` are weaker than in Node.js: a `Proxy` cannot be detected, and a Promise, generator or Map/Set iterator is recognised by its prototype chain. The declarations compile without `@types/node`: the sidecar's bytes are `Buffer` only where the Node.js types are loaded.
 
 ### Statement Events
 

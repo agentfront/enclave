@@ -274,7 +274,7 @@ import { Enclave, InterpreterAdapter } from '@enclave-vm/core';
 const enclave = new Enclave({ sandboxAdapter: new InterpreterAdapter() });
 ```
 
-The enclave still validates and transforms every script before calling `execute`, but isolation is then the adapter's job: it receives the `ExecutionContext` (limits, tool handler, stats, abort signal) and must enforce it. The caller owns the adapter: `enclave.dispose()` does not dispose it, so one adapter can serve several enclaves. In a browser, `@enclave-vm/browser` is usually the better fit.
+The enclave still validates and transforms every script before calling `execute`, but isolation is then the adapter's job: it receives the `ExecutionContext` (limits, tool handler, stats, abort signal) and must enforce it. The caller owns the adapter: `enclave.dispose()` does not dispose it, so one adapter can serve several enclaves. In a browser, `@enclave-vm/browser` is usually the better fit; to run `Enclave` itself there, use [the browser entry](#the-browser-entry).
 
 ### The Interpreter Adapter
 
@@ -305,6 +305,32 @@ It differs from the VM adapters in what isolates a script. There is one realm: t
 | `maxAllocationBytes` | `67108864` | What a script may allocate, as the interpreter estimates it; the execution's `memoryLimit` applies when it is lower |
 
 The interpreter can also report each statement a script runs, which the VM adapters cannot without instrumenting the code: pass `onStatement` (and `maxStatementEvents`, default 10,000) to `run()`. Each event is `{ line, column, type, step }`, the statement's place in the script as written, its ESTree type and the steps taken so far, with no value of the script. A hook that throws ends the run with `STATEMENT_HOOK_FAILED`. See [Statement events](/api-reference/enclave-vm#statement-events).
+
+### The Browser Entry
+
+`@enclave-vm/core/browser` is `Enclave` built for a browser. It exports `Enclave`, `runAgentScript`, the reference sidecar (`ReferenceSidecar`, `REFERENCE_CONFIGS` and their errors), `scoringReviewer`, `SECURITY_LEVEL_CONFIGS` and everything of `@enclave-vm/core/worker` (`InterpreterAdapter`, `PortableEnclave`, the review helpers). It imports no Node.js built-in: the build of the entry fails on one.
+
+```ts
+import { Enclave, InterpreterAdapter } from '@enclave-vm/core/browser';
+
+const enclave = new Enclave({
+  sandboxAdapter: new InterpreterAdapter(),
+  allowFunctionsInGlobals: true,
+  globals: { getTool: (name: string) => ({ name }) },
+  toolHandler: async (name, args) => ({ name, args }),
+});
+
+const result = await enclave.run("return await callTool('users:list', {});");
+enclave.dispose();
+```
+
+Validation, host functions in `globals`, tool calls, the reference sidecar, console and review hooks work as in Node.js. What differs:
+
+- **`sandboxAdapter: new InterpreterAdapter()` is required.** The entry leaves out `node:vm`, so the double VM, `adapter: 'vm'` and `adapter: 'worker_threads'` are not available. A run without a `sandboxAdapter` returns an `EXECUTION_ERROR` whose message names `InterpreterAdapter`, before the script is scored or reviewed: no scorer and no review hook sees a script that cannot run.
+- **No Babel.** The `babel` preset throws at construction.
+- **No `async_hooks`.** Host callbacks and the script run in plain calls; a browser has no `AsyncLocalStorage` to keep apart.
+- **Two checks of `globals` are weaker.** No browser API tells a `Proxy` from its target, so a `Proxy` in `globals` is not refused, and its traps run when the enclave validates `globals` at construction. A Promise, generator or Map/Set iterator is recognised by its prototype chain, so an object that only inherits `Promise.prototype` is refused as a Promise. Pass plain data, or objects whose code you trust.
+- **Sidecar bytes.** `ReferenceSidecar` takes and returns `SidecarBytes` and decodes with a `SidecarEncoding`: Node.js's `Buffer` and `BufferEncoding` when the Node.js types are loaded, otherwise a `Uint8Array` that decodes itself and the encodings it supports. The declarations of the entry compile without `@types/node`.
 
 ## Security Options
 
