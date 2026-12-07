@@ -286,7 +286,7 @@ It differs from the VM adapters in what isolates a script. There is one realm: t
 - Calls are awaited as they are made: a function of the script cannot run in the background.
 - Built-ins that would call a function of the script themselves are refused where the interpreter cannot wait for it (`JSON.parse` with a reviver, `Array.from` with a mapping function, `replace` with a function).
 - Regular expressions, classes, generators and labels are not available.
-- Custom `globals` must be JSON data; they are given to the script as frozen copies.
+- Custom `globals` must be JSON data, given to the script as frozen copies. With `allowFunctionsInGlobals: true` a function at the top level of `globals` is allowed too: the script calls it as a host function.
 - A built-in method works on the kind of value it belongs to: an array method on an array, a string method on a string (`[].join.call({ length: 3 })` is refused). `call`, `apply` and `bind` are resolved to the function they invoke, so a limit holds however a call is written.
 - One call cannot make more than a script may hold: an array of at most 1,000,000 items (`concat`, `flat`, `push`, `split`), a text of at most 16,000,000 chars when an array is joined or converted to text (`join`, `'' + array`, a template literal, an array given to a built-in that expects text), 1,000,000 chars from `repeat`, `padStart`, `padEnd` and from the replacements of `replace` / `replaceAll`. `JSON.stringify` counts its indentation, and what `JSON.parse` builds is charged to `maxAllocationBytes` before it is built.
 - The timeout ends a script that computes as well as one that waits. The interpreter reads the clock every few hundred steps and before every built-in call, and the execution fails with `EXECUTION_TIMEOUT`.
@@ -328,9 +328,10 @@ Validation, host functions in `globals`, tool calls, the reference sidecar, cons
 
 - **`sandboxAdapter: new InterpreterAdapter()` is required.** The entry leaves out `node:vm`, so the double VM, `adapter: 'vm'` and `adapter: 'worker_threads'` are not available. A run without a `sandboxAdapter` returns an `EXECUTION_ERROR` whose message names `InterpreterAdapter`, before the script is scored or reviewed: no scorer and no review hook sees a script that cannot run.
 - **No Babel.** The `babel` preset throws at construction.
+- **The sidecar needs a secure context.** It names what it stores with `crypto.randomUUID`, which a browser provides only over HTTPS or on localhost. Without it, constructing an `Enclave` with `sidecar` enabled throws, before any tool can run.
 - **No `async_hooks`.** Host callbacks and the script run in plain calls; a browser has no `AsyncLocalStorage` to keep apart.
 - **Two checks of `globals` are weaker.** No browser API tells a `Proxy` from its target, so a `Proxy` in `globals` is not refused, and its traps run when the enclave validates `globals` at construction. A Promise, generator or Map/Set iterator is recognised by its prototype chain, so an object that only inherits `Promise.prototype` is refused as a Promise. Pass plain data, or objects whose code you trust.
-- **Sidecar bytes.** `ReferenceSidecar` takes and returns `SidecarBytes` and decodes with a `SidecarEncoding`: Node.js's `Buffer` and `BufferEncoding` when the Node.js types are loaded, otherwise a `Uint8Array` that decodes itself and the encodings it supports. The declarations of the entry compile without `@types/node`.
+- **Sidecar bytes.** `ReferenceSidecar` takes and returns `SidecarBytes` and decodes with a `SidecarEncoding`: Node.js's `Buffer` and `BufferEncoding` when the Node.js types are loaded, otherwise a `Uint8Array` that decodes itself and the encodings it supports. `retrieveString` decodes every one of these encodings, `base64url` included. The declarations of the entry compile without `@types/node`.
 
 ## Security Options
 
