@@ -42,6 +42,12 @@
       "import": "./dist/esm/worker.mjs",
       "require": "./dist/worker.js",
       "default": "./dist/worker.js"
+    },
+    "./browser": {
+      "development": "./src/browser.ts",
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/esm/browser.mjs",
+      "default": "./dist/esm/browser.mjs"
     }
   },
   "dependencies": {

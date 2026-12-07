@@ -21,7 +21,7 @@
  * @packageDocumentation
  */
 
-import { types } from 'util';
+import { types } from './value-brands';
 import { isBuiltinPrototype } from './global-function-gate';
 
 /**

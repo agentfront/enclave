@@ -74,7 +74,7 @@ import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks } from './deadline-guard';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
-import { assertNodeVmAvailable } from './node-vm';
+import { createNativeSandboxAdapter } from './native-adapters';
 import { normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
 import { refuseDynamicImport } from './dynamic-import';
@@ -1245,64 +1245,13 @@ export class Enclave {
    * Create the sandbox adapter this enclave is configured for (see {@link getAdapter}, which
    * keeps it)
    */
-  private async createAdapter(): Promise<SandboxAdapter> {
-    if (this.doubleVmConfig.enabled || this.config.adapter === 'vm') {
-      assertNodeVmAvailable();
-    }
-
-    // Worker threads compose with the double VM: the pool runs each script in a worker, and
-    // inside the worker in the sandbox this enclave is configured for (the double VM by default,
-    // a single VM when it is disabled). The worker adds a heap limit and a hard stop; it is not a
-    // sandbox by itself.
-    if (this.config.adapter === 'worker_threads') {
-      const [{ WorkerPoolAdapter }, { wrapWithDoubleVm }] = await Promise.all([
-        import('./adapters/worker-pool/index.js'),
-        import('./double-vm/index.js'),
-      ]);
-      const pool = new WorkerPoolAdapter(this.config.workerPoolConfig, this.securityLevel, this.doubleVmConfig);
-      try {
-        await pool.initialize();
-      } catch (error) {
-        // The pool is not kept, so dispose() of this enclave would never reach it
-        pool.dispose();
-        throw error;
-      }
-      // With the double VM disabled this logs the same security warning as for the in-process
-      // single VM, and returns the pool unchanged.
-      return this.doubleVmConfig.enabled ? pool : wrapWithDoubleVm(pool, this.doubleVmConfig, this.securityLevel);
-    }
-
-    // If double VM is enabled, use the double VM wrapper directly
-    // The double VM wrapper creates its own VM structure
-    if (this.doubleVmConfig.enabled) {
-      const { wrapWithDoubleVm } = await import('./double-vm/index.js');
-      // Pass undefined as base adapter since DoubleVmWrapper creates its own VMs
-      return wrapWithDoubleVm(undefined, this.doubleVmConfig, this.securityLevel);
-    }
-
-    // Double VM disabled - use base adapter with security warning
-    // (warning is logged by wrapWithDoubleVm when enabled=false)
-    const { wrapWithDoubleVm } = await import('./double-vm/index.js');
-
-    let baseAdapter: SandboxAdapter;
-
-    // Lazy-load adapter based on configuration
-    switch (this.config.adapter) {
-      case 'vm': {
-        const { VmAdapter } = await import('./adapters/vm-adapter.js');
-        baseAdapter = new VmAdapter(this.securityLevel);
-        break;
-      }
-
-      case 'isolated-vm':
-        throw new Error('isolated-vm adapter not yet implemented');
-
-      default:
-        throw new Error(`Unknown adapter: ${this.config.adapter}`);
-    }
-
-    // This will log a security warning and return the base adapter unchanged
-    return wrapWithDoubleVm(baseAdapter, this.doubleVmConfig, this.securityLevel);
+  private createAdapter(): Promise<SandboxAdapter> {
+    return createNativeSandboxAdapter({
+      adapter: this.config.adapter,
+      workerPoolConfig: this.config.workerPoolConfig,
+      securityLevel: this.securityLevel,
+      doubleVmConfig: this.doubleVmConfig,
+    });
   }
 
   /**

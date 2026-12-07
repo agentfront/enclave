@@ -42,7 +42,7 @@
  * @packageDocumentation
  */
 
-import { types } from 'util';
+import { types } from './value-brands';
 
 // Captured at load: the wrapper runs long after scripts have run, and must not depend on
 // anything that could have been replaced in the meantime.

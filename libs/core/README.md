@@ -94,6 +94,23 @@ try {
 }
 ```
 
+### Browser Entry
+
+`@enclave-vm/core/browser` is `Enclave` for a browser: no Node.js built-in is imported, and Babel and the `node:vm` adapters are left out. Pass `sandboxAdapter: new InterpreterAdapter()`; validation, host functions in `globals`, tool calls, the reference sidecar, console and review hooks work as in Node.js. The entry also exports everything of `@enclave-vm/core/worker`.
+
+```typescript
+import { Enclave, InterpreterAdapter } from '@enclave-vm/core/browser';
+
+const enclave = new Enclave({
+  sandboxAdapter: new InterpreterAdapter(),
+  allowFunctionsInGlobals: true,
+  globals: { getTool: (name: string) => ({ name }) },
+  toolHandler: async (name, args) => ({ name, args }),
+});
+```
+
+Without a `sandboxAdapter`, `run()` fails with a message naming `InterpreterAdapter`; the `babel` preset throws at construction. Two checks of `globals` are weaker than in Node.js: a `Proxy` cannot be detected, and a Promise, generator or Map/Set iterator is recognised by its prototype chain.
+
 ### Statement Events
 
 The interpreter can report each statement a script runs, for tracing and debugging. Pass `onStatement` to `run()` of `PortableEnclave` / `AgentScriptRunner`, or of an `Enclave` whose `sandboxAdapter` is an `InterpreterAdapter`:
