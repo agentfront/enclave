@@ -491,6 +491,13 @@ export class Enclave {
 
     // Build reference config if sidecar is enabled
     this.referenceConfig = buildReferenceConfig(this.securityLevel, options.sidecar);
+    // The sidecar names what it stores with crypto.randomUUID. Without it (a browser page that is
+    // not a secure context) a large tool result could not be stored after the tool had already run.
+    if (this.referenceConfig && typeof globalThis.crypto?.randomUUID !== 'function') {
+      throw new Error(
+        'The reference sidecar needs crypto.randomUUID, which a browser provides only in a secure context (HTTPS or localhost)',
+      );
+    }
 
     // Initialize scoring gate if configured
     if (options.scoringGate && options.scoringGate.scorer !== 'disabled') {

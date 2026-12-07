@@ -159,4 +159,37 @@ test.describe('@enclave-vm/core/browser: Enclave with InterpreterAdapter', () =>
     expect(outcome.message).toContain('new InterpreterAdapter()');
     expect(outcome.reviewed).toEqual([]);
   });
+
+  test('decodes a sidecar value as base64url', async ({ page }) => {
+    const encoded = await page.evaluate(() => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const core = (window as any).EnclaveCore;
+      const sidecar = new core.ReferenceSidecar(core.REFERENCE_CONFIGS.STRICT);
+      try {
+        return sidecar.retrieveString(sidecar.store('\u00ff\u00fe?>', 'extraction'), 'base64url');
+      } finally {
+        sidecar.dispose();
+      }
+    });
+
+    expect(encoded).toBe(Buffer.from('\u00ff\u00fe?>').toString('base64url'));
+  });
+
+  test('refuses a sidecar at construction where crypto.randomUUID is missing', async ({ page }) => {
+    const message = await page.evaluate(() => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const core = (window as any).EnclaveCore;
+      Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+      try {
+        new core.Enclave({ sandboxAdapter: new core.InterpreterAdapter(), sidecar: { enabled: true } });
+        return 'constructed';
+      } catch (error) {
+        return (error as Error).message;
+      } finally {
+        delete (crypto as unknown as Record<string, unknown>)['randomUUID'];
+      }
+    });
+
+    expect(message).toContain('needs crypto.randomUUID');
+  });
 });

@@ -135,6 +135,29 @@ describe('the browser entry, dist/esm/browser.mjs bundled for a browser with eve
     }
   });
 
+  it('decodes a stored value as base64url, which the bundled Buffer does not know', () => {
+    const sidecar = new entry.ReferenceSidecar(entry.REFERENCE_CONFIGS.STRICT);
+    for (const text of ['', 'f', 'fo', 'foo', '\u00ff\u00fe?>', 'h\u00e9llo \u{1F600}']) {
+      const id = sidecar.store(text, 'extraction');
+
+      expect(sidecar.retrieveString(id, 'base64url')).toBe(Buffer.from(text).toString('base64url'));
+    }
+    sidecar.dispose();
+  });
+
+  it('refuses a sidecar at construction where crypto.randomUUID is missing', () => {
+    const crypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true });
+    try {
+      expect(
+        () => new entry.Enclave({ sandboxAdapter: new entry.InterpreterAdapter(), sidecar: { enabled: true } }),
+      ).toThrow('needs crypto.randomUUID');
+      expect(() => new entry.Enclave({ sandboxAdapter: new entry.InterpreterAdapter() }).dispose()).not.toThrow();
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', crypto as PropertyDescriptor);
+    }
+  });
+
   it('refuses the babel preset at construction', () => {
     expect(() => new entry.Enclave({ preset: 'babel', sandboxAdapter: new entry.InterpreterAdapter() })).toThrow(
       'The babel preset needs the Node.js entry',
@@ -183,6 +206,21 @@ describe('the declarations of the browser entry, dist/browser.d.ts', () => {
       .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
   }
 
+  // Type-level checks: each line fails to compile when the signature is wrong.
+  const TYPE_CHECKS = `
+    import { ReferenceSidecar, REFERENCE_CONFIGS, type SidecarBytes, type SidecarEncoding } from '@enclave-vm/core/browser';
+    type IsAny<T> = 0 extends 1 & T ? true : false;
+    type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+    type NodeEncodings = 'ascii' | 'utf8' | 'utf-8' | 'utf16le' | 'utf-16le' | 'ucs2' | 'ucs-2' | 'base64' | 'base64url' | 'latin1' | 'binary' | 'hex';
+    const sidecar = new ReferenceSidecar(REFERENCE_CONFIGS.STRICT);
+    const bytesNotAny: IsAny<SidecarBytes> = false;
+    const encodingsMatchNode: Same<SidecarEncoding, NodeEncodings> = true;
+    // @ts-expect-error a number is not data the sidecar stores
+    sidecar.store(42, 'extraction');
+    // @ts-expect-error a missing reference is undefined
+    sidecar.retrieve('id').length;
+    export { bytesNotAny, encodingsMatchNode };`;
+
   it('compile for a browser project without the Node.js types', () => {
     const diagnostics = compile(
       `import { Enclave, InterpreterAdapter, ReferenceSidecar, REFERENCE_CONFIGS } from '@enclave-vm/core/browser';
@@ -194,8 +232,25 @@ describe('the declarations of the browser entry, dist/browser.d.ts', () => {
       const text: string | undefined = sidecar.retrieveString(id, 'base64');
       // @ts-expect-error not an encoding
       sidecar.retrieveString(id, 'nope');
-      export { enclave, bytes, hex, text };`,
+      const base64url: string | undefined = sidecar.retrieveString(id, 'base64url');
+      export { enclave, bytes, hex, text, base64url };`,
       [],
+    );
+
+    expect(diagnostics).toEqual([]);
+  });
+
+  it('hold the type-level checks without the Node.js types', () => {
+    expect(compile(TYPE_CHECKS, [])).toEqual([]);
+  });
+
+  it('hold the type-level checks with the Node.js types, where the sidecar bytes are Buffer', () => {
+    const diagnostics = compile(
+      `${TYPE_CHECKS}
+      const isBuffer: Same<SidecarBytes, Buffer> = true;
+      const isBufferEncoding: Same<SidecarEncoding, BufferEncoding> = true;
+      export { isBuffer, isBufferEncoding };`,
+      ['node'],
     );
 
     expect(diagnostics).toEqual([]);

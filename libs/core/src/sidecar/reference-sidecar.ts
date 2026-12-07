@@ -16,25 +16,41 @@ import {
   getMaxTotalResolvedSize,
 } from './reference-config';
 
+/** The encodings the `buffer` package's `Buffer` of the browser entry decodes itself. */
+type BrowserBufferEncoding =
+  | 'hex'
+  | 'utf8'
+  | 'utf-8'
+  | 'ascii'
+  | 'latin1'
+  | 'binary'
+  | 'base64'
+  | 'ucs2'
+  | 'ucs-2'
+  | 'utf16le'
+  | 'utf-16le';
+
 /**
  * The bytes the sidecar takes and returns, as the consumer's types see them: Node.js's `Buffer`
  * when the Node.js types are loaded, otherwise a `Uint8Array` that decodes itself (what the
  * `buffer` package's `Buffer` of the browser entry is). With this the declarations of
  * `@enclave-vm/core/browser` compile without `@types/node`, and Node.js signatures are unchanged.
+ * (`BufferConstructor` declares no `prototype`: the type is read from `Buffer.isBuffer`.)
  */
-export type SidecarBytes = typeof globalThis extends { Buffer: { prototype: infer NodeBuffer } }
+export type SidecarBytes = typeof globalThis extends { Buffer: { isBuffer(value: unknown): value is infer NodeBuffer } }
   ? NodeBuffer
-  : Uint8Array & { toString(encoding?: SidecarEncoding): string };
+  : Uint8Array & { toString(encoding?: BrowserBufferEncoding): string };
 
 /**
  * A text encoding for {@link ReferenceSidecar.retrieveString}: Node.js's `BufferEncoding` when the
- * Node.js types are loaded, otherwise the encodings the browser entry's `Buffer` decodes.
+ * Node.js types are loaded, otherwise the same encodings by name. `retrieveString` decodes
+ * `base64url` itself, so every one of them works in the browser entry as well.
  */
 export type SidecarEncoding = typeof globalThis extends {
   Buffer: { isEncoding(encoding: string): encoding is infer NodeEncoding extends string };
 }
   ? NodeEncoding
-  : 'hex' | 'utf8' | 'utf-8' | 'ascii' | 'latin1' | 'binary' | 'base64' | 'ucs2' | 'ucs-2' | 'utf16le' | 'utf-16le';
+  : BrowserBufferEncoding | 'base64url';
 
 /**
  * Source of a stored reference
@@ -292,7 +308,13 @@ export class ReferenceSidecar {
    */
   retrieveString(refId: string, encoding: SidecarEncoding = 'utf-8'): string | undefined {
     const data = this.retrieve(refId);
-    return data?.toString(encoding);
+    if (data === undefined) return undefined;
+    if (encoding !== 'base64url') return data.toString(encoding);
+    // The browser entry's Buffer has no base64url: it is base64 with URL-safe letters and no padding.
+    const base64 = data.toString('base64');
+    let end = base64.length;
+    while (end > 0 && base64[end - 1] === '=') end--;
+    return base64.slice(0, end).replaceAll('+', '-').replaceAll('/', '_');
   }
 
   /**
