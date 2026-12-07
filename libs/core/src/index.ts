@@ -181,6 +181,8 @@ export {
   ReferenceSource,
   ReferenceMetadata,
   ReferenceEntry,
+  SidecarBytes,
+  SidecarEncoding,
   SidecarLimitError,
   ReferenceNotFoundError,
   // Resolver

@@ -131,4 +131,32 @@ test.describe('@enclave-vm/core/browser: Enclave with InterpreterAdapter', () =>
 
     expect(message).toContain('new InterpreterAdapter()');
   });
+
+  test('sends a script without a sandboxAdapter to no reviewer', async ({ page }) => {
+    const outcome = await page.evaluate(async () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const core = (window as any).EnclaveCore;
+      const reviewed: string[] = [];
+      const enclave = new core.Enclave({
+        review: {
+          pre: (input: { phase: string }) => {
+            reviewed.push(input.phase);
+            return { decision: 'allow' };
+          },
+          post: (input: { phase: string }) => {
+            reviewed.push(input.phase);
+            return { action: 'pass' };
+          },
+        },
+      });
+      try {
+        return { message: (await enclave.run('return 1;')).error?.message, reviewed };
+      } finally {
+        enclave.dispose();
+      }
+    });
+
+    expect(outcome.message).toContain('new InterpreterAdapter()');
+    expect(outcome.reviewed).toEqual([]);
+  });
 });

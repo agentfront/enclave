@@ -9,6 +9,9 @@ export interface NativeSandboxAdapterOptions {
   doubleVmConfig: DoubleVmConfig;
 }
 
+/** Why an Enclave without a `sandboxAdapter` cannot run here (see native-adapters.browser.ts); in Node.js it can. */
+export const NATIVE_SANDBOX_UNAVAILABLE: string | undefined = undefined;
+
 /** The node:vm sandbox an Enclave without a `sandboxAdapter` runs in (see native-adapters.browser.ts). */
 export async function createNativeSandboxAdapter({
   adapter,

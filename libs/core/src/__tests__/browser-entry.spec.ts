@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { createHash } from 'node:crypto';
 import { build, type Metafile } from 'esbuild';
+import * as ts from 'typescript';
 
 import type * as BrowserEntry from '../browser';
 import { types as browserTypes } from '../value-brands.browser';
@@ -12,7 +13,8 @@ import { separateAsyncContexts } from '../async-context.browser';
 
 const { refuseNodeBuiltins } = require('../../browser-build.cjs');
 
-const DIST_BROWSER_ENTRY = join(__dirname, '..', '..', 'dist', 'esm', 'browser.mjs');
+const LIBRARY_ROOT = join(__dirname, '..', '..');
+const DIST_BROWSER_ENTRY = join(LIBRARY_ROOT, 'dist', 'esm', 'browser.mjs');
 const DOCUMENT = 'd'.repeat(4096);
 
 describe('the browser entry, dist/esm/browser.mjs bundled for a browser with every dependency', () => {
@@ -109,10 +111,109 @@ describe('the browser entry, dist/esm/browser.mjs bundled for a browser with eve
     }
   });
 
+  it('sends a script that cannot run to no reviewer', async () => {
+    const reviewed: string[] = [];
+    const enclave = new entry.Enclave({
+      review: {
+        pre: (input) => {
+          reviewed.push(input.phase);
+          return { decision: 'allow' };
+        },
+        post: (input) => {
+          reviewed.push(input.phase);
+          return { action: 'pass' };
+        },
+      },
+    });
+    try {
+      const result = await enclave.run('return 1;');
+
+      expect(result.error?.message).toContain('new InterpreterAdapter()');
+      expect(reviewed).toEqual([]);
+    } finally {
+      enclave.dispose();
+    }
+  });
+
   it('refuses the babel preset at construction', () => {
     expect(() => new entry.Enclave({ preset: 'babel', sandboxAdapter: new entry.InterpreterAdapter() })).toThrow(
       'The babel preset needs the Node.js entry',
     );
+  });
+});
+
+describe('the package export @enclave-vm/core/browser', () => {
+  // A bundler that sets the `development` condition would otherwise get src/browser.ts, whose
+  // relative imports are the Node.js modules: only the browser build swaps in the .browser.ts files.
+  it('resolves to the browser build under every condition', () => {
+    const conditions: Record<string, string> = require('../../package.json').exports['./browser'];
+
+    expect(Object.keys(conditions)).not.toContain('development');
+    expect(Object.values(conditions).filter((target) => !target.startsWith('./dist/'))).toEqual([]);
+  });
+});
+
+describe('the declarations of the browser entry, dist/browser.d.ts', () => {
+  const consumerFile = join(LIBRARY_ROOT, 'browser-consumer.ts');
+
+  function compile(source: string, types: string[]): string[] {
+    const options: ts.CompilerOptions = {
+      strict: true,
+      noEmit: true,
+      skipLibCheck: false,
+      types,
+      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Node10,
+      baseUrl: LIBRARY_ROOT,
+      paths: {
+        '@enclave-vm/core/browser': ['dist/browser.d.ts'],
+        '@enclave-vm/types': ['../types/dist/index.d.ts'],
+        '@enclave-vm/ast': ['../ast/dist/index.d.ts'],
+      },
+    };
+    const host = ts.createCompilerHost(options);
+    const { getSourceFile, fileExists } = host;
+    host.getSourceFile = (file, language, ...rest) =>
+      file === consumerFile ? ts.createSourceFile(file, source, language) : getSourceFile(file, language, ...rest);
+    host.fileExists = (file) => file === consumerFile || fileExists(file);
+    return ts
+      .getPreEmitDiagnostics(ts.createProgram([consumerFile], options, host))
+      .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
+  }
+
+  it('compile for a browser project without the Node.js types', () => {
+    const diagnostics = compile(
+      `import { Enclave, InterpreterAdapter, ReferenceSidecar, REFERENCE_CONFIGS } from '@enclave-vm/core/browser';
+      const enclave = new Enclave({ sandboxAdapter: new InterpreterAdapter() });
+      const sidecar = new ReferenceSidecar(REFERENCE_CONFIGS.STRICT);
+      const id = sidecar.store(new TextEncoder().encode('text'), 'extraction');
+      const bytes: Uint8Array | undefined = sidecar.retrieve(id);
+      const hex: string | undefined = sidecar.retrieve(id)?.toString('hex');
+      const text: string | undefined = sidecar.retrieveString(id, 'base64');
+      // @ts-expect-error not an encoding
+      sidecar.retrieveString(id, 'nope');
+      export { enclave, bytes, hex, text };`,
+      [],
+    );
+
+    expect(diagnostics).toEqual([]);
+  });
+
+  it('keep Buffer and BufferEncoding in the sidecar signatures for a Node.js project', () => {
+    const diagnostics = compile(
+      `import { ReferenceSidecar, REFERENCE_CONFIGS } from '@enclave-vm/core/browser';
+      const sidecar = new ReferenceSidecar(REFERENCE_CONFIGS.STRICT);
+      const id = sidecar.store(Buffer.from('text'), 'extraction');
+      const bytes: Buffer | undefined = sidecar.retrieve(id);
+      const encoding: BufferEncoding = 'base64url';
+      const text: string | undefined = sidecar.retrieveString(id, encoding);
+      export { bytes, text };`,
+      ['node'],
+    );
+
+    expect(diagnostics).toEqual([]);
   });
 });
 

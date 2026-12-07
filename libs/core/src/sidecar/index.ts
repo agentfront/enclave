@@ -26,6 +26,8 @@ export {
   ReferenceSource,
   ReferenceMetadata,
   ReferenceEntry,
+  SidecarBytes,
+  SidecarEncoding,
   SidecarLimitError,
   ReferenceNotFoundError,
 } from './reference-sidecar';

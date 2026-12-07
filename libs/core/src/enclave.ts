@@ -74,7 +74,7 @@ import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks } from './deadline-guard';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
-import { createNativeSandboxAdapter } from './native-adapters';
+import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native-adapters';
 import { normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
 import { refuseDynamicImport } from './dynamic-import';
@@ -652,6 +652,15 @@ export class Enclave {
     let endExecution: (() => void) | undefined;
 
     try {
+      // Without a sandbox to run in, the script goes nowhere: not to a scorer, not to a reviewer.
+      if (NATIVE_SANDBOX_UNAVAILABLE !== undefined && !this.sandboxAdapter) {
+        return {
+          success: false,
+          error: { name: 'Error', message: NATIVE_SANDBOX_UNAVAILABLE, code: 'EXECUTION_ERROR' },
+          stats: { ...stats, duration: Date.now() - startTime, endTime: Date.now() },
+        };
+      }
+
       // Step 0: the size of the script, before anything parses it.
       if (typeof code !== 'string' || code.length > MAX_SCRIPT_LENGTH) {
         return {

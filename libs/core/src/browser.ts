@@ -33,4 +33,4 @@ export {
   REFERENCE_CONFIGS,
   isReferenceId,
 } from './sidecar';
-export type { ReferenceConfig, ReferenceSource, ReferenceMetadata } from './sidecar';
+export type { ReferenceConfig, ReferenceSource, ReferenceMetadata, SidecarBytes, SidecarEncoding } from './sidecar';

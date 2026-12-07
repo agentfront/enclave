@@ -17,6 +17,26 @@ import {
 } from './reference-config';
 
 /**
+ * The bytes the sidecar takes and returns, as the consumer's types see them: Node.js's `Buffer`
+ * when the Node.js types are loaded, otherwise a `Uint8Array` that decodes itself (what the
+ * `buffer` package's `Buffer` of the browser entry is). With this the declarations of
+ * `@enclave-vm/core/browser` compile without `@types/node`, and Node.js signatures are unchanged.
+ */
+export type SidecarBytes = typeof globalThis extends { Buffer: { prototype: infer NodeBuffer } }
+  ? NodeBuffer
+  : Uint8Array & { toString(encoding?: SidecarEncoding): string };
+
+/**
+ * A text encoding for {@link ReferenceSidecar.retrieveString}: Node.js's `BufferEncoding` when the
+ * Node.js types are loaded, otherwise the encodings the browser entry's `Buffer` decodes.
+ */
+export type SidecarEncoding = typeof globalThis extends {
+  Buffer: { isEncoding(encoding: string): encoding is infer NodeEncoding extends string };
+}
+  ? NodeEncoding
+  : 'hex' | 'utf8' | 'utf-8' | 'ascii' | 'latin1' | 'binary' | 'base64' | 'ucs2' | 'ucs-2' | 'utf16le' | 'utf-16le';
+
+/**
  * Source of a stored reference
  */
 export type ReferenceSource = 'extraction' | 'tool-result';
@@ -131,7 +151,11 @@ export class ReferenceSidecar {
    * @returns The reference ID (format: __REF_uuid__)
    * @throws SidecarLimitError if limits are exceeded
    */
-  store(data: string | Buffer, source: ReferenceSource, options?: { mimeType?: string; origin?: string }): string {
+  store(
+    data: string | SidecarBytes,
+    source: ReferenceSource,
+    options?: { mimeType?: string; origin?: string },
+  ): string {
     // Convert string to Buffer
     const buffer = typeof data === 'string' ? Buffer.from(data, 'utf-8') : data;
     this.checkLimits(buffer.length);
@@ -249,7 +273,7 @@ export class ReferenceSidecar {
    * @param refId - The reference ID to look up
    * @returns The stored data or undefined if not found
    */
-  retrieve(refId: string): Buffer | undefined {
+  retrieve(refId: string): SidecarBytes | undefined {
     if (this.disposed) {
       return undefined;
     }
@@ -266,7 +290,7 @@ export class ReferenceSidecar {
    * @param encoding - String encoding (default: utf-8)
    * @returns The stored data as a string or undefined
    */
-  retrieveString(refId: string, encoding: BufferEncoding = 'utf-8'): string | undefined {
+  retrieveString(refId: string, encoding: SidecarEncoding = 'utf-8'): string | undefined {
     const data = this.retrieve(refId);
     return data?.toString(encoding);
   }
