@@ -145,6 +145,18 @@ describe('the browser entry, dist/esm/browser.mjs bundled for a browser with eve
     sidecar.dispose();
   });
 
+  it('returns bytes that decode themselves for a plain Uint8Array it stored', () => {
+    const sidecar = new entry.ReferenceSidecar(entry.REFERENCE_CONFIGS.STRICT);
+    const input = new TextEncoder().encode('hi');
+    // This spec has the Node.js types, where store takes a Buffer; a browser project passes the array as it is.
+    const bytes = sidecar.retrieve(sidecar.store(input as Buffer, 'extraction'));
+
+    expect(input.toString()).toBe('104,105');
+    expect(bytes?.toString('hex')).toBe('6869');
+    expect(bytes?.readUInt8(0)).toBe(104);
+    sidecar.dispose();
+  });
+
   it('refuses a sidecar at construction where crypto.randomUUID is missing', () => {
     const crypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
     Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true });
@@ -208,18 +220,21 @@ describe('the declarations of the browser entry, dist/browser.d.ts', () => {
 
   // Type-level checks: each line fails to compile when the signature is wrong.
   const TYPE_CHECKS = `
-    import { ReferenceSidecar, REFERENCE_CONFIGS, type SidecarBytes, type SidecarEncoding } from '@enclave-vm/core/browser';
+    import { ReferenceSidecar, REFERENCE_CONFIGS, type SidecarBytes, type SidecarEncoding, type SidecarInput } from '@enclave-vm/core/browser';
     type IsAny<T> = 0 extends 1 & T ? true : false;
     type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
     type NodeEncodings = 'ascii' | 'utf8' | 'utf-8' | 'utf16le' | 'utf-16le' | 'ucs2' | 'ucs-2' | 'base64' | 'base64url' | 'latin1' | 'binary' | 'hex';
     const sidecar = new ReferenceSidecar(REFERENCE_CONFIGS.STRICT);
     const bytesNotAny: IsAny<SidecarBytes> = false;
+    const inputNotAny: IsAny<SidecarInput> = false;
+    // @ts-expect-error a plain Uint8Array is input, not bytes that decode themselves
+    const plain: SidecarBytes = new Uint8Array(1);
     const encodingsMatchNode: Same<SidecarEncoding, NodeEncodings> = true;
     // @ts-expect-error a number is not data the sidecar stores
     sidecar.store(42, 'extraction');
     // @ts-expect-error a missing reference is undefined
     sidecar.retrieve('id').length;
-    export { bytesNotAny, encodingsMatchNode };`;
+    export { bytesNotAny, inputNotAny, plain, encodingsMatchNode };`;
 
   it('compile for a browser project without the Node.js types', () => {
     const diagnostics = compile(
@@ -229,6 +244,8 @@ describe('the declarations of the browser entry, dist/browser.d.ts', () => {
       const id = sidecar.store(new TextEncoder().encode('text'), 'extraction');
       const bytes: Uint8Array | undefined = sidecar.retrieve(id);
       const hex: string | undefined = sidecar.retrieve(id)?.toString('hex');
+      const plainInput: Uint8Array = new Uint8Array([104, 105]);
+      sidecar.store(plainInput, 'extraction');
       const text: string | undefined = sidecar.retrieveString(id, 'base64');
       // @ts-expect-error not an encoding
       sidecar.retrieveString(id, 'nope');
@@ -249,7 +266,8 @@ describe('the declarations of the browser entry, dist/browser.d.ts', () => {
       `${TYPE_CHECKS}
       const isBuffer: Same<SidecarBytes, Buffer> = true;
       const isBufferEncoding: Same<SidecarEncoding, BufferEncoding> = true;
-      export { isBuffer, isBufferEncoding };`,
+      const inputIsBuffer: Same<SidecarInput, Buffer> = true;
+      export { isBuffer, isBufferEncoding, inputIsBuffer };`,
       ['node'],
     );
 

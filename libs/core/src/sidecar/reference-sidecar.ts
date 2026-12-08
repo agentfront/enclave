@@ -31,15 +31,24 @@ type BrowserBufferEncoding =
   | 'utf-16le';
 
 /**
- * The bytes the sidecar takes and returns, as the consumer's types see them: Node.js's `Buffer`
- * when the Node.js types are loaded, otherwise a `Uint8Array` that decodes itself (what the
- * `buffer` package's `Buffer` of the browser entry is). With this the declarations of
- * `@enclave-vm/core/browser` compile without `@types/node`, and Node.js signatures are unchanged.
+ * The bytes the sidecar returns, as the consumer's types see them: Node.js's `Buffer` when the
+ * Node.js types are loaded, otherwise the `buffer` package's `Buffer` of the browser entry, a
+ * `Uint8Array` that decodes itself (`toString(encoding)`). A plain `Uint8Array` is not one: its
+ * `toString` lists the numbers. With this the declarations of `@enclave-vm/core/browser` compile
+ * without `@types/node`, and Node.js signatures are unchanged.
  * (`BufferConstructor` declares no `prototype`: the type is read from `Buffer.isBuffer`.)
  */
 export type SidecarBytes = typeof globalThis extends { Buffer: { isBuffer(value: unknown): value is infer NodeBuffer } }
   ? NodeBuffer
-  : Uint8Array & { toString(encoding?: BrowserBufferEncoding): string };
+  : Uint8Array & { toString(encoding?: BrowserBufferEncoding): string; readUInt8(offset?: number): number };
+
+/**
+ * The bytes {@link ReferenceSidecar.store} takes: Node.js's `Buffer` when the Node.js types are
+ * loaded, otherwise any `Uint8Array` (the sidecar keeps a copy as its own `Buffer`).
+ */
+export type SidecarInput = typeof globalThis extends { Buffer: { isBuffer(value: unknown): value is infer NodeBuffer } }
+  ? NodeBuffer
+  : Uint8Array;
 
 /**
  * A text encoding for {@link ReferenceSidecar.retrieveString}: Node.js's `BufferEncoding` when the
@@ -168,7 +177,7 @@ export class ReferenceSidecar {
    * @throws SidecarLimitError if limits are exceeded
    */
   store(
-    data: string | SidecarBytes,
+    data: string | SidecarInput,
     source: ReferenceSource,
     options?: { mimeType?: string; origin?: string },
   ): string {

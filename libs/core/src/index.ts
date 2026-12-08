@@ -182,6 +182,7 @@ export {
   ReferenceMetadata,
   ReferenceEntry,
   SidecarBytes,
+  SidecarInput,
   SidecarEncoding,
   SidecarLimitError,
   ReferenceNotFoundError,
