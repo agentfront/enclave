@@ -9,7 +9,7 @@
 
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
-import { createHash } from 'crypto';
+import { sha256Hex } from './code-hash';
 import type { NormalizedToolNamespace } from '@enclave-vm/ast';
 import {
   DYNAMIC_TOOL_NAME,
@@ -571,7 +571,7 @@ export class FeatureExtractor {
    * decision, so two texts may share a decision only if they are the same text.
    */
   private hashCode(code: string): string {
-    return createHash('sha256').update(code).digest('hex');
+    return sha256Hex(code);
   }
 
   /**

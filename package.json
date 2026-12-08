@@ -31,6 +31,7 @@
   "private": true,
   "devDependencies": {
     "@eslint/js": "^9.39.2",
+    "@noble/hashes": "^1.8.0",
     "@nx/esbuild": "22.7.12",
     "@nx/eslint": "22.7.12",
     "@nx/eslint-plugin": "22.7.12",
@@ -53,6 +54,7 @@
     "@types/react": "^19.2.10",
     "@types/react-dom": "^19.2.3",
     "@types/supertest": "^6.0.3",
+    "buffer": "^6.0.3",
     "esbuild": "^0.27.2",
     "eslint": "^9.39.2",
     "eslint-config-prettier": "^10.1.8",
@@ -85,7 +87,7 @@
   "resolutions": {
     "qs": "^6.16.1",
     "node-forge": "^1.4.0",
-    "glob": "^14.0.2",
+    "glob": "^14.0.8",
     "jws": "^3.2.3",
     "mdast-util-to-hast": "^13.2.1",
     "handlebars": "^4.7.10",
@@ -103,13 +105,16 @@
     "webpack-dev-server": "^5.2.6",
     "minimatch@npm:10.1.1": "10.2.5",
     "minimatch@npm:3.1.2": "3.1.5",
-    "@typescript-eslint/typescript-estree/minimatch": "^11.0.1",
+    "@typescript-eslint/typescript-estree/minimatch": "^11.0.11",
     "picomatch@npm:4.0.2": "4.0.4",
     "@isaacs/brace-expansion": "^5.0.1",
     "nx/brace-expansion": "^5.0.9",
     "nx/smol-toml": "^1.7.1",
     "serve/ajv": "^8.18.0",
     "serve/compression": "^1.8.2",
-    "sockjs/uuid": "^11.1.1"
+    "sockjs/uuid": "^11.1.1",
+    "websocket-driver": "^0.8.3",
+    "node-gyp@npm:latest": "patch:node-gyp@npm%3A13.1.0#~/.yarn/patches/node-gyp-npm-13.1.0-f9d5b0b5a3.patch",
+    "node-gyp/tar": "^8.0.5"
   }
 }

@@ -7,6 +7,7 @@
  */
 
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,5 +29,18 @@ await build({
   },
   sourcemap: false,
   minify: false,
+  logLevel: 'info',
+});
+
+// The browser entry of @enclave-vm/core, built as it is published: its build fails on any Node.js built-in.
+const { browserBuildOptions } = createRequire(import.meta.url)(path.resolve(root, 'libs/core/browser-build.cjs'));
+await build({
+  ...browserBuildOptions(),
+  outfile: path.resolve(__dirname, 'fixtures/enclave-core-browser-bundle.mjs'),
+  external: [],
+  alias: {
+    '@enclave-vm/ast': path.resolve(root, 'libs/ast/src/index.ts'),
+    '@enclave-vm/types': path.resolve(root, 'libs/types/src/index.ts'),
+  },
   logLevel: 'info',
 });
