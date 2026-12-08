@@ -74,7 +74,7 @@ import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks } from './deadline-guard';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
-import { assertNodeVmAvailable } from './node-vm';
+import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native-adapters';
 import { normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
 import { refuseDynamicImport } from './dynamic-import';
@@ -491,6 +491,13 @@ export class Enclave {
 
     // Build reference config if sidecar is enabled
     this.referenceConfig = buildReferenceConfig(this.securityLevel, options.sidecar);
+    // The sidecar names what it stores with crypto.randomUUID. Without it (a browser page that is
+    // not a secure context) a large tool result could not be stored after the tool had already run.
+    if (this.referenceConfig && typeof globalThis.crypto?.randomUUID !== 'function') {
+      throw new Error(
+        'The reference sidecar needs crypto.randomUUID, which a browser provides only in a secure context (HTTPS or localhost)',
+      );
+    }
 
     // Initialize scoring gate if configured
     if (options.scoringGate && options.scoringGate.scorer !== 'disabled') {
@@ -652,6 +659,15 @@ export class Enclave {
     let endExecution: (() => void) | undefined;
 
     try {
+      // Without a sandbox to run in, the script goes nowhere: not to a scorer, not to a reviewer.
+      if (NATIVE_SANDBOX_UNAVAILABLE !== undefined && !this.sandboxAdapter) {
+        return {
+          success: false,
+          error: { name: 'Error', message: NATIVE_SANDBOX_UNAVAILABLE, code: 'EXECUTION_ERROR' },
+          stats: { ...stats, duration: Date.now() - startTime, endTime: Date.now() },
+        };
+      }
+
       // Step 0: the size of the script, before anything parses it.
       if (typeof code !== 'string' || code.length > MAX_SCRIPT_LENGTH) {
         return {
@@ -1245,64 +1261,13 @@ export class Enclave {
    * Create the sandbox adapter this enclave is configured for (see {@link getAdapter}, which
    * keeps it)
    */
-  private async createAdapter(): Promise<SandboxAdapter> {
-    if (this.doubleVmConfig.enabled || this.config.adapter === 'vm') {
-      assertNodeVmAvailable();
-    }
-
-    // Worker threads compose with the double VM: the pool runs each script in a worker, and
-    // inside the worker in the sandbox this enclave is configured for (the double VM by default,
-    // a single VM when it is disabled). The worker adds a heap limit and a hard stop; it is not a
-    // sandbox by itself.
-    if (this.config.adapter === 'worker_threads') {
-      const [{ WorkerPoolAdapter }, { wrapWithDoubleVm }] = await Promise.all([
-        import('./adapters/worker-pool/index.js'),
-        import('./double-vm/index.js'),
-      ]);
-      const pool = new WorkerPoolAdapter(this.config.workerPoolConfig, this.securityLevel, this.doubleVmConfig);
-      try {
-        await pool.initialize();
-      } catch (error) {
-        // The pool is not kept, so dispose() of this enclave would never reach it
-        pool.dispose();
-        throw error;
-      }
-      // With the double VM disabled this logs the same security warning as for the in-process
-      // single VM, and returns the pool unchanged.
-      return this.doubleVmConfig.enabled ? pool : wrapWithDoubleVm(pool, this.doubleVmConfig, this.securityLevel);
-    }
-
-    // If double VM is enabled, use the double VM wrapper directly
-    // The double VM wrapper creates its own VM structure
-    if (this.doubleVmConfig.enabled) {
-      const { wrapWithDoubleVm } = await import('./double-vm/index.js');
-      // Pass undefined as base adapter since DoubleVmWrapper creates its own VMs
-      return wrapWithDoubleVm(undefined, this.doubleVmConfig, this.securityLevel);
-    }
-
-    // Double VM disabled - use base adapter with security warning
-    // (warning is logged by wrapWithDoubleVm when enabled=false)
-    const { wrapWithDoubleVm } = await import('./double-vm/index.js');
-
-    let baseAdapter: SandboxAdapter;
-
-    // Lazy-load adapter based on configuration
-    switch (this.config.adapter) {
-      case 'vm': {
-        const { VmAdapter } = await import('./adapters/vm-adapter.js');
-        baseAdapter = new VmAdapter(this.securityLevel);
-        break;
-      }
-
-      case 'isolated-vm':
-        throw new Error('isolated-vm adapter not yet implemented');
-
-      default:
-        throw new Error(`Unknown adapter: ${this.config.adapter}`);
-    }
-
-    // This will log a security warning and return the base adapter unchanged
-    return wrapWithDoubleVm(baseAdapter, this.doubleVmConfig, this.securityLevel);
+  private createAdapter(): Promise<SandboxAdapter> {
+    return createNativeSandboxAdapter({
+      adapter: this.config.adapter,
+      workerPoolConfig: this.config.workerPoolConfig,
+      securityLevel: this.securityLevel,
+      doubleVmConfig: this.doubleVmConfig,
+    });
   }
 
   /**

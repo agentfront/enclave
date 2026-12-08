@@ -31,6 +31,7 @@
   "private": true,
   "devDependencies": {
     "@eslint/js": "^9.39.2",
+    "@noble/hashes": "^1.8.0",
     "@nx/esbuild": "22.7.12",
     "@nx/eslint": "22.7.12",
     "@nx/eslint-plugin": "22.7.12",
@@ -53,6 +54,7 @@
     "@types/react": "^19.2.10",
     "@types/react-dom": "^19.2.3",
     "@types/supertest": "^6.0.3",
+    "buffer": "^6.0.3",
     "esbuild": "^0.27.2",
     "eslint": "^9.39.2",
     "eslint-config-prettier": "^10.1.8",
