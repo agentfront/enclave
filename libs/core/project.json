@@ -136,9 +136,18 @@
         }
       }
     },
+    "build-esm-browser": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build-esm-worker"],
+      "inputs": ["production", "^production"],
+      "outputs": ["{projectRoot}/dist/esm/browser.mjs"],
+      "options": {
+        "command": "node libs/core/browser-build.cjs"
+      }
+    },
     "build": {
       "executor": "nx:run-commands",
-      "dependsOn": ["build-cjs", "build-esm", "build-esm-worker"],
+      "dependsOn": ["build-cjs", "build-esm", "build-esm-worker", "build-esm-browser"],
       "options": {
         "command": "node scripts/strip-dist-from-pkg.js libs/core/dist/package.json"
       }

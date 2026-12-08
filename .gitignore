@@ -103,6 +103,7 @@ perf-results.json
 test-results/
 playwright-report/
 libs/browser/e2e/fixtures/enclave-browser-bundle.mjs
+libs/browser/e2e/fixtures/enclave-core-browser-bundle.mjs
 
 # Yarn (berry / yarn 4) — ignore caches/state, KEEP patches/releases/plugins/sdks
 .yarn/*
