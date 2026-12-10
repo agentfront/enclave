@@ -163,3 +163,41 @@ describe('a forwarded method returns the same results however it is called', () 
     expect(values).toEqual({ mapSeen: ['a:1', 'b:2'], setSeen: [3, 4] });
   });
 });
+
+describe('a function passed to a forwarded method keeps its identity', () => {
+  const forms: Array<[string, (method: string, args: string) => string]> = [
+    ['directly', (method, args) => `arr.${method}(${args})`],
+    ['through call', (method, args) => `arr.${method}.call(arr, ${args})`],
+    ['through apply', (method, args) => `arr.${method}.apply(arr, [${args}])`],
+  ];
+
+  it.each(forms)('stored and searched %s', async (_name, form) => {
+    const found = await run(`
+      const arr = await callTool('list', {});
+      const f = () => 1;
+      ${form('push', 'f')};
+      return {
+        includes: ${form('includes', 'f')},
+        indexOf: ${form('indexOf', 'f')},
+        lastIndexOf: ${form('lastIndexOf', 'f')},
+        read: arr[2] === f,
+        find: ${form('find', '(value) => value === f')} === f,
+      };
+    `);
+    expect(found).toEqual({ includes: true, indexOf: 2, lastIndexOf: 2, read: true, find: true });
+  });
+
+  it('a callback passed more than once still receives the held values', async () => {
+    const seen = await run(`
+      const arr = await callTool('list', {});
+      const checks = [];
+      const cb = (value, index, all) => { checks.push(all === arr && value === arr[index]); return value; };
+      arr.map(cb);
+      arr.map.call(arr, cb);
+      arr.push.call(arr, cb);
+      arr.forEach.apply(arr, [cb]);
+      return { count: checks.length, all: checks.every((ok) => ok), stored: arr.includes(cb) };
+    `);
+    expect(seen).toEqual({ count: 7, all: true, stored: true });
+  });
+});

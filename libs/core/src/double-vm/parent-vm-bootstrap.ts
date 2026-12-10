@@ -1917,11 +1917,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * method (forEach, map, sort, reduce, then, ...) calls a script callback with the elements and
    * with the collection itself: each callback is replaced by one that receives them through
    * toScriptValue. The callback keeps its receiver, and what it returns goes back unchanged.
+   * One guard per function, so a function stored by one call is found by the next (push, includes).
    */
   function guardCallbacksForRealm(args) {
     var guardedArgs = [];
     for (var i = 0; i < args.length; i++) {
-      guardedArgs[i] = typeof args[i] === 'function' ? guardCallbackForRealm(args[i]) : args[i];
+      guardedArgs[i] = typeof args[i] === 'function' ? guardScriptFunction(args[i]) : args[i];
     }
     return guardedArgs;
   }
@@ -2152,6 +2153,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // returned stands for a value of the script: that value is what the script gets back.
     if (guardedHostArguments.has(obj)) {
       return guardedHostArguments.get(obj);
+    }
+
+    // A guard of a function of the script (see guardScriptFunction) stands for that function.
+    if (guardedScriptFunctions.has(obj)) {
+      return guardedScriptFunctions.get(obj);
     }
 
     // Check cache
