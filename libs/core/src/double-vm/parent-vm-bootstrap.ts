@@ -1570,11 +1570,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Forwarder -> the method it calls, so 'length' and 'name' still describe the method.
   const forwardedMethods = new WeakMap();
 
-  // Forwarders for the built-in methods of PARENT-realm objects (an array Object.keys built, a
-  // promise of this realm). What such a method passes to a script callback is a raw object of
-  // this realm, so their callbacks are guarded (see guardCallbacksForRealm).
-  const parentRealmMethods = new WeakSet();
-
   // Every proxy createSecureProxy made. (The proxy caches cannot answer "is this a membrane
   // proxy": they are keyed by the wrapped originals as well.)
   const membraneProxies = new WeakSet();
@@ -1585,9 +1580,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   /**
    * A function that calls 'method' on 'holder', as 'method.bind(holder)' would, but as a closure
    * of this realm rather than a bound function that keeps the realm of 'method'.
+   * With 'guardCallbacks' (a parent-realm method) it guards its callbacks however it is called.
    */
-  function createMethodForwarder(method, holder) {
-    var forwarder = (...args) => __ag_ReflectApply(method, holder, args);
+  function createMethodForwarder(method, holder, guardCallbacks) {
+    var forwarder = guardCallbacks
+      ? (...args) => __ag_ReflectApply(method, holder, guardCallbacksForRealm(args))
+      : (...args) => __ag_ReflectApply(method, holder, args);
     forwardedMethods.set(forwarder, method);
     return forwarder;
   }
@@ -1915,15 +1913,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   }
 
   /**
-   * Arguments for a built-in method of a parent-realm object (see parentRealmMethods). Such a
+   * Arguments for a built-in method of a parent-realm object (see createMethodForwarder). Such a
    * method (forEach, map, sort, reduce, then, ...) calls a script callback with the elements and
    * with the collection itself: each callback is replaced by one that receives them through
    * toScriptValue. The callback keeps its receiver, and what it returns goes back unchanged.
+   * One guard per function, so a function stored by one call is found by the next (push, includes).
    */
   function guardCallbacksForRealm(args) {
     var guardedArgs = [];
     for (var i = 0; i < args.length; i++) {
-      guardedArgs[i] = typeof args[i] === 'function' ? guardCallbackForRealm(args[i]) : args[i];
+      guardedArgs[i] = typeof args[i] === 'function' ? guardScriptFunction(args[i]) : args[i];
     }
     return guardedArgs;
   }
@@ -2156,6 +2155,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return guardedHostArguments.get(obj);
     }
 
+    // A guard of a function of the script (see guardScriptFunction) stands for that function.
+    if (guardedScriptFunctions.has(obj)) {
+      return guardedScriptFunctions.get(obj);
+    }
+
     // Check cache
     var cache = host ? hostProxyCache : proxyCache;
     if (cache.has(obj)) {
@@ -2284,11 +2288,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           if (refusedMethod) {
             return refusedMethod;
           }
-          var method = createMethodForwarder(value, obj);
+          var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
           if (hostBuiltin) {
             ungatedHostFunctions.add(method);
-          } else if (foreign && typeof obj === 'object') {
-            parentRealmMethods.add(method);
           }
           return createSecureProxy(method, depth + 1, host);
         }
@@ -2531,7 +2533,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       apply: function(_target, thisArg, args) {
         if (!host) {
           return createSecureProxy(
-            __ag_ReflectApply(obj, thisArg, parentRealmMethods.has(obj) ? guardCallbacksForRealm(args) : args),
+            __ag_ReflectApply(obj, thisArg, args),
             0,
             false
           );
