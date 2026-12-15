@@ -74,4 +74,36 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
       expect(result.value).toEqual(['x', 'y', 'x', 'y', 'x']);
     });
   });
+  describe('replace and replaceAll', () => {
+    it('return the same text as before', async () => {
+      const result = await run(`
+        const t = 'a-b-c';
+        return [t.replace('-', '+'), t.replaceAll('-', '[$&]'), t.replace('b', '$$'), t.replaceAll('-', (m) => m + m), t.replace('x', 'y'), t.replaceAll('', '.')];
+      `);
+      expect(result.error).toBeUndefined();
+      const t = 'a-b-c';
+      expect(result.value).toEqual([
+        t.replace('-', '+'),
+        t.replaceAll('-', '[$&]'),
+        t.replace('b', '$$'),
+        t.replaceAll('-', (m) => m + m),
+        t.replace('x', 'y'),
+        t.replaceAll('', '.'),
+      ]);
+    });
+
+    it('count the text a replacement adds toward memoryLimit', async () => {
+      const { added, length } = await usage(`'ab'.repeat(50000)`, `s.replaceAll('a', 'xyz')`);
+      expect(length).toBe(200000);
+      expect(added).toBeGreaterThanOrEqual(100000 * 2);
+    });
+
+    it('refuse a replacement whose text would be larger than the memory limit', async () => {
+      await refused(`const s = 'x'.repeat(100000); return s.replace(s, '$&'.repeat(200)).length;`);
+    });
+
+    it('refuse replacement results that add up past the memory limit', async () => {
+      await refused(`const big = 'y'.repeat(10000); return 'x'.repeat(1000).replaceAll('x', () => big).length;`);
+    });
+  });
 });

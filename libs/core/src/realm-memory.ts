@@ -145,12 +145,21 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
   /** Rule 2: that many elements were added. */
   function charge(elements) {
     if (!limited || !(elements > 0)) return;
-    pending += elements * BYTES;
+    chargeBytes(elements * BYTES);
+  }
+
+  function chargeBytes(amount) {
+    pending += amount;
     if (pending >= BATCH) {
       var bytes = pending;
       pending = 0;
       track(bytes);
     }
+  }
+
+  /** The chars a new text has beyond the text it was made from. */
+  function chargeGrowth(result, before) {
+    if (limited && typeof result === 'string' && result.length > before) chargeBytes((result.length - before) * 2);
   }
 
   function lengthOf(value) {
@@ -1048,6 +1057,132 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         return pieces;
       };
     });
+
+    // replace, replaceAll: the text they add is charged; a replacement that could pass the limit is written in a pass that counts it
+    var stringIndexOf = stringProto.indexOf;
+    var stringSlice = stringProto.slice;
+    var stringCharCodeAt = stringProto.charCodeAt;
+    var replaceSymbol = Symbol.replace;
+    var regExpReplace = typeof RegExp === 'function' ? RegExp.prototype[replaceSymbol] : undefined;
+
+    function dollarsIn(template) {
+      var count = 0;
+      for (var at = apply(stringIndexOf, template, ['$']); at !== -1; at = apply(stringIndexOf, template, ['$', at + 1])) count++;
+      return count;
+    }
+
+    // GetSubstitution of the language for one match, stopped as soon as the text would pass the limit
+    function substitute(matched, position, text, captures, groups, template, used, label) {
+      var piece = '';
+      var length = template.length;
+      var tail = position + matched.length;
+      for (var i = 0; i < length; i++) {
+        var code = apply(stringCharCodeAt, template, [i]);
+        var add;
+        if (code !== 36 || i + 1 >= length) add = template[i];
+        else {
+          var next = apply(stringCharCodeAt, template, [i + 1]);
+          if (next === 36) {
+            add = '$';
+            i++;
+          } else if (next === 38) {
+            add = matched;
+            i++;
+          } else if (next === 96) {
+            add = apply(stringSlice, text, [0, position]);
+            i++;
+          } else if (next === 39) {
+            add = tail >= text.length ? '' : apply(stringSlice, text, [tail]);
+            i++;
+          } else if (next >= 48 && next <= 57) {
+            var digits = 1;
+            var index = next - 48;
+            var after = i + 2 < length ? apply(stringCharCodeAt, template, [i + 2]) : -1;
+            if (after >= 48 && after <= 57) {
+              digits = 2;
+              index = index * 10 + (after - 48);
+            }
+            // A two-digit reference past the captures is one digit and a literal digit
+            if (digits === 2 && index > captures.length) {
+              digits = 1;
+              index = next - 48;
+            }
+            if (index >= 1 && index <= captures.length) add = captures[index - 1] === undefined ? '' : captures[index - 1];
+            else add = apply(stringSlice, template, [i, i + 1 + digits]);
+            i += digits;
+          } else if (next === 60) {
+            var close = groups === undefined ? -1 : apply(stringIndexOf, template, ['>', i]);
+            if (close === -1) {
+              add = '$<';
+              i++;
+            } else {
+              var capture = groups[apply(stringSlice, template, [i + 2, close])];
+              add = capture === undefined ? '' : toText(capture);
+              i = close;
+            }
+          } else add = '$';
+        }
+        checkText(used + piece.length + add.length, label);
+        piece += add;
+      }
+      return piece;
+    }
+
+    function replacing(name, all) {
+      patch(stringProto, name, function (previous) {
+        return function (searchValue, replaceValue) {
+          if (this === null || this === undefined) return apply(previous, this, arguments);
+          var text = toText(this);
+          var label = 'String.' + name;
+          var added = 0;
+          var result;
+          if (typeof replaceValue === 'function') {
+            // What the function returns is converted once and counted as it comes
+            result = apply(previous, text, [searchValue, function () {
+              var piece = toText(apply(replaceValue, undefined, arguments));
+              added += piece.length;
+              checkText(text.length + added, label);
+              return piece;
+            }]);
+            chargeGrowth(result, text.length);
+            return result;
+          }
+          var template = toText(replaceValue);
+          var searchIsText = searchValue === null || (typeof searchValue !== 'object' && typeof searchValue !== 'function');
+          var matches = text.length + 1;
+          if (searchIsText) {
+            var searchLength = toText(searchValue).length;
+            if (!all) matches = 1;
+            else if (searchLength > 0) matches = (text.length - (text.length % searchLength)) / searchLength;
+          }
+          // Each match writes the template, and each $ in it at most the whole text
+          var most = text.length + matches * (template.length + dollarsIn(template) * text.length);
+          var builtIn = searchIsText || (regExpReplace !== undefined && most * 2 > memoryLimit && searchValue[replaceSymbol] === regExpReplace);
+          if (most * 2 <= memoryLimit || !builtIn) {
+            result = apply(previous, text, [searchValue, template]);
+            chargeGrowth(result, text.length);
+            return result;
+          }
+          result = apply(previous, text, [searchValue, function () {
+            var count = arguments.length;
+            var groups;
+            if (typeof arguments[count - 1] !== 'string') {
+              groups = arguments[count - 1];
+              count--;
+            }
+            var captures = [];
+            for (var c = 1; c < count - 2; c++) captures[c - 1] = arguments[c];
+            var piece = substitute(arguments[0], arguments[count - 2], text, captures, groups, template, text.length + added, label);
+            added += piece.length;
+            return piece;
+          }]);
+          chargeGrowth(result, text.length);
+          return result;
+        };
+      });
+    }
+    replacing('replace', false);
+    replacing('replaceAll', true);
   }
 
   // An array literal with spreads: [a, ...b, ...c] is compiled to
