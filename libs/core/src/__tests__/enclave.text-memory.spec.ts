@@ -1,0 +1,77 @@
+/**
+ * Text methods whose result can be larger than their input, in the double VM and the single VM: results as before, and what they make counted toward memoryLimit.
+ */
+
+import { Enclave } from '../enclave';
+import type { CreateEnclaveOptions } from '../types';
+
+const MODES: Array<[string, boolean]> = [
+  ['double VM', true],
+  ['single VM', false],
+];
+
+describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
+  let warn: jest.SpyInstance;
+  beforeAll(() => {
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+  afterAll(() => warn.mockRestore());
+
+  async function run(code: string, options: Partial<CreateEnclaveOptions> = {}) {
+    const enclave = new Enclave({ timeout: 5000, doubleVm: { enabled: doubleVm }, ...options });
+    try {
+      return await enclave.run(code);
+    } finally {
+      enclave.dispose();
+    }
+  }
+
+  /** memoryUsage of a run that makes the input alone, and of one that also calls the method */
+  async function usage(input: string, call: string, memoryLimit = 8 * 1024 * 1024) {
+    const base = await run(`const s = ${input}; return s.length;`, { memoryLimit });
+    const used = await run(`const s = ${input}; const r = ${call}; return r.length;`, { memoryLimit });
+    expect(base.error).toBeUndefined();
+    expect(used.error).toBeUndefined();
+    return { added: (used.stats.memoryUsage ?? 0) - (base.stats.memoryUsage ?? 0), length: used.value as number };
+  }
+
+  async function refused(code: string) {
+    const result = await run(code, { memoryLimit: 1024 * 1024 });
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toMatch(/^Memory limit exceeded|would exceed memory limit/);
+    return result;
+  }
+
+  describe('split', () => {
+    it('returns the same pieces as before', async () => {
+      const result = await run(`
+        return ['a,b,,c'.split(','), 'abc'.split(''), 'a,b,c'.split(',', 2), 'abc'.split(), ''.split(','), 'a,b'.split(',', 0), 'a,b'.split(',', -1)];
+      `);
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual([
+        'a,b,,c'.split(','),
+        'abc'.split(''),
+        'a,b,c'.split(',', 2),
+        ['abc'],
+        ''.split(','),
+        'a,b'.split(',', 0),
+        'a,b'.split(',', -1),
+      ]);
+    });
+
+    it('counts the elements it makes toward memoryLimit', async () => {
+      const { added, length } = await usage(`'ab'.repeat(50000)`, `s.split('')`);
+      expect(length).toBe(100000);
+      expect(added).toBeGreaterThanOrEqual(100000 * 8);
+    });
+
+    it('refuses an array larger than the memory limit holds', async () => {
+      await refused(`const s = 'xy'.repeat(100000); return s.split('').length;`);
+    });
+
+    it('keeps a limit the script gives', async () => {
+      const result = await run(`const s = 'xy'.repeat(100000); return s.split('', 5);`, { memoryLimit: 1024 * 1024 });
+      expect(result.value).toEqual(['x', 'y', 'x', 'y', 'x']);
+    });
+  });
+});
