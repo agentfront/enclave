@@ -106,4 +106,25 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
       await refused(`const big = 'y'.repeat(10000); return 'x'.repeat(1000).replaceAll('x', () => big).length;`);
     });
   });
+  describe('encodeURI and encodeURIComponent', () => {
+    it('return the same text as before', async () => {
+      const sample = "caf\u00e9 \u4e2d \ud83d\ude00 ;/?:@&=+$,# -_.!~*'()";
+      const result = await run(`
+        const t = ${JSON.stringify(sample)};
+        return [encodeURI(t), encodeURIComponent(t), decodeURIComponent(encodeURIComponent(t)) === t];
+      `);
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual([encodeURI(sample), encodeURIComponent(sample), true]);
+    });
+
+    it('count the chars they add toward memoryLimit', async () => {
+      const { added, length } = await usage(`'\u4e2d'.repeat(50000)`, `encodeURIComponent(s)`);
+      expect(length).toBe(450000);
+      expect(added).toBeGreaterThanOrEqual(400000 * 2);
+    });
+
+    it('refuse text larger than the memory limit', async () => {
+      await refused(`return encodeURI('\u4e2d'.repeat(100000)).length;`);
+    });
+  });
 });

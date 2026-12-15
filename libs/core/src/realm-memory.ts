@@ -1183,6 +1183,55 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     }
     replacing('replace', false);
     replacing('replaceAll', true);
+
+    // encodeURI, encodeURIComponent, escape: several chars for one; a text that could pass the limit is counted first, and what is added is charged
+    var KEPT_BY_COMPONENT = "-_.!~*'()";
+    var KEPT_BY_URI = KEPT_BY_COMPONENT + ';/?:@&=+$,#';
+    var KEPT_BY_ESCAPE = '@*_+-./';
+    function keeps(code, extra) {
+      if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) return true;
+      for (var k = 0; k < extra.length; k++) {
+        if (apply(stringCharCodeAt, extra, [k]) === code) return true;
+      }
+      return false;
+    }
+    function encodedLength(text, extra) {
+      var length = 0;
+      for (var i = 0; i < text.length; i++) {
+        var code = apply(stringCharCodeAt, text, [i]);
+        var next = i + 1 < text.length ? apply(stringCharCodeAt, text, [i + 1]) : 0;
+        if (code < 0x80) length += keeps(code, extra) ? 1 : 3;
+        else if (code < 0x800) length += 6;
+        else if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+          length += 12;
+          i++;
+        } else length += 9;
+      }
+      return length;
+    }
+    function escapedLength(text) {
+      var length = 0;
+      for (var i = 0; i < text.length; i++) {
+        var code = apply(stringCharCodeAt, text, [i]);
+        length += code < 0x80 && keeps(code, KEPT_BY_ESCAPE) ? 1 : code < 0x100 ? 3 : 6;
+      }
+      return length;
+    }
+    function encoding(name, most, measure) {
+      if (typeof globalThis[name] !== 'function') return;
+      patch(globalThis, name, function (previous) {
+        return function (value) {
+          var text = toText(value);
+          if (text.length * most * 2 > memoryLimit) checkText(measure(text), name);
+          var result = apply(previous, undefined, [text]);
+          chargeGrowth(result, text.length);
+          return result;
+        };
+      });
+    }
+    encoding('encodeURI', 9, function (text) { return encodedLength(text, KEPT_BY_URI); });
+    encoding('encodeURIComponent', 9, function (text) { return encodedLength(text, KEPT_BY_COMPONENT); });
+    encoding('escape', 6, escapedLength);
   }
 
   // An array literal with spreads: [a, ...b, ...c] is compiled to
