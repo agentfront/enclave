@@ -220,7 +220,7 @@ The constructor checks its options and throws a `TypeError` for a value outside 
 
 `memoryLimit` (default 1 MB; `0` switches it off) is the enclave's own accounting of the operations that make data grow. It is not a limit of the engine's heap.
 
-- **Text**: concatenation (`a + b`, and `x += y`, which is charged like `x + y`) and the methods that multiply their input (`repeat`, `padStart`, `padEnd`, `join`).
+- **Text**: concatenation (`a + b`, and `x += y`, which is charged like `x + y`), the methods that multiply their input (`repeat`, `padStart`, `padEnd`, `join`), and the text `JSON.stringify` writes. One call of `JSON.stringify` writes at most 32 MB (16,777,216 chars), also with a higher limit or none; it checks the deadline as it writes.
 - **Arrays**: no single array is larger than the limit holds, at 8 bytes per element, and what an operation adds is charged: `push`, `unshift`, `splice`, `fill`, the elements `concat`, `flat`, `flatMap` and a spread literal add, and what `Array.from` makes out of something that is not an array.
 - **Sets and Maps**: every new entry of a script's `Set` or `Map` is charged (16 bytes) before it is added, in both VMs and in the interpreter.
 - **Not counted by the VM adapter**: a copy is free, so a script can hold many arrays that are each within the limit; object literals are not counted.

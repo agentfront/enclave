@@ -23,6 +23,7 @@ import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock'
 import { booleanLiteral, numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
+import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCall } from '../replayed-calls';
 
@@ -3545,6 +3546,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       patchScript.runInContext(innerContext);
     }
   })();
+
+  // JSON.stringify writes its text within the memory budget (see ../realm-json)
+  new vm.Script(${JSON.stringify(realmJsonSource(memoryLimit))}, {
+    filename: 'inner-json.js'
+  }).runInContext(innerContext);
 
   // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
