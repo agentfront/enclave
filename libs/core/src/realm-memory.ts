@@ -168,6 +168,11 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     return number < 0 ? -((-number) - ((-number) % 1)) : number - (number % 1);
   }
 
+  /** ToUint32 */
+  function toUint32(value) {
+    return (+value) >>> 0;
+  }
+
   /** ToLength */
   function toLength(value) {
     var integer = toInteger(value);
@@ -1028,6 +1033,21 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         });
       })(padding[p]);
     }
+
+    // split: the built-in is given a limit of at most one element more than an array may hold, and what it makes is charged
+    patch(stringProto, 'split', function (previous) {
+      return function split(separator, limit) {
+        if (this === null || this === undefined) return apply(previous, this, arguments);
+        var wanted = limit === undefined ? 4294967295 : toUint32(limit);
+        var most = (memoryLimit - (memoryLimit % BYTES)) / BYTES;
+        var pieces = apply(previous, this, [separator, wanted > most ? most + 1 : wanted]);
+        if (isArray(pieces)) {
+          checkLength(pieces.length, 'String.split');
+          charge(pieces.length);
+        }
+        return pieces;
+      };
+    });
   }
 
   // An array literal with spreads: [a, ...b, ...c] is compiled to
