@@ -31,6 +31,7 @@ import { createRealmAirlock, type RealmMembrane } from '../realm-airlock';
 import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
+import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -1139,6 +1140,17 @@ export class VmAdapter implements SandboxAdapter {
         patchScript.runInContext(baseSandbox);
       }
 
+      // The tool bridge writes its requests with the realm's own JSON.stringify, as the double VM does
+      const bridgeStringify: unknown = compileSandboxScript('JSON.stringify', {
+        filename: 'json-native.js',
+      }).runInContext(baseSandbox);
+
+      // JSON.stringify writes its text within the memory budget (see ../realm-json)
+      compileSandboxScript(
+        realmJsonSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
+        { filename: 'json.js' },
+      ).runInContext(baseSandbox);
+
       // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
       // helpers the transformed code calls around an array literal with spreads are defined.
       // Always: without a memory limit the helpers count nothing.
@@ -1235,6 +1247,7 @@ export class VmAdapter implements SandboxAdapter {
               admitted++;
               return true;
             }, false),
+            stringify: bridgeStringify,
             start: realmMembrane.wrap(
               (requestJson: string, resolve: (responseJson: string) => void, reject: (error: unknown) => void) => {
                 if (admitted <= 0) {
@@ -1261,7 +1274,7 @@ export class VmAdapter implements SandboxAdapter {
             var bridge = __host_callToolBridge__;
             var countCall = bridge && bridge.count;
             var startCall = bridge && bridge.start;
-            var stringify = JSON.stringify;
+            var stringify = bridge && bridge.stringify;
             var parse = JSON.parse;
             var hasOwn = Object.prototype.hasOwnProperty;
             var RealmPromise = Promise;
