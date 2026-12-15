@@ -32,6 +32,7 @@ import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
+import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -584,21 +585,31 @@ function createSafeConsole(
         );
       }
 
-      // Calculate output size
-      const output = args
-        .map((a) => {
-          if (a === undefined) return 'undefined';
-          if (a === null) return 'null';
-          if (typeof a === 'object') {
-            try {
-              return JSON.stringify(a);
-            } catch {
-              return String(a);
+      // The line is measured as it is built: an object is written within the room the limit leaves
+      let output = '';
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        const separator = i === 0 ? '' : ' ';
+        let text: string;
+        if (arg === undefined) text = 'undefined';
+        else if (arg === null) text = 'null';
+        else if (typeof arg === 'object') {
+          const room = config.maxConsoleOutputBytes - stats.totalBytes - output.length - separator.length;
+          try {
+            if (room <= 0) throw new JsonTooLargeError(0);
+            text = stringifyWithin(arg, room) ?? '';
+          } catch (error) {
+            // An object past the room ends the line; the check below then refuses it
+            if (error instanceof JsonTooLargeError || error instanceof JsonTraversalLimitError) {
+              stats.totalBytes = config.maxConsoleOutputBytes + 1;
+              break;
             }
+            text = String(arg);
           }
-          return String(a);
-        })
-        .join(' ');
+        } else text = String(arg);
+        output += separator + text;
+        if (stats.totalBytes + output.length > config.maxConsoleOutputBytes) break;
+      }
 
       // Check output size limit
       stats.totalBytes += output.length;
