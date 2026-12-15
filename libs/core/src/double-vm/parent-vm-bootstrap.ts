@@ -3271,14 +3271,31 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (consoleStats.callCount > maxConsoleCalls) {
         throw createSafeError('Console call limit exceeded (max: ' + maxConsoleCalls + '). This limit prevents I/O flood attacks.');
       }
-      var output = Array.prototype.map.call(arguments, function(a) {
-        if (a === undefined) return 'undefined';
-        if (a === null) return 'null';
-        if (typeof a === 'object') {
-          try { return JSON.stringify(a); } catch (e) { return String(a); }
-        }
-        return String(a);
-      }).join(' ');
+      // The line is measured as it is built: an object is written within the room the limit leaves
+      var output = '';
+      for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        var text;
+        if (a === undefined) text = 'undefined';
+        else if (a === null) text = 'null';
+        else if (typeof a === 'object') {
+          var room = maxConsoleBytes - consoleStats.totalBytes - output.length - (i > 0 ? 1 : 0);
+          try {
+            if (room <= 0) throw TOO_LARGE;
+            text = stringifyWithin(a, room);
+            if (text === undefined) text = '';
+          } catch (e) {
+            // An object past the room ends the line; the check below then refuses it
+            if (e === TOO_LARGE) {
+              consoleStats.totalBytes = maxConsoleBytes + 1;
+              break;
+            }
+            text = String(a);
+          }
+        } else text = String(a);
+        output += (i > 0 ? ' ' : '') + text;
+        if (consoleStats.totalBytes + output.length > maxConsoleBytes) break;
+      }
       consoleStats.totalBytes += output.length;
       if (consoleStats.totalBytes > maxConsoleBytes) {
         throw createSafeError('Console output size limit exceeded (max: ' + maxConsoleBytes + ' bytes). This limit prevents I/O flood attacks.');

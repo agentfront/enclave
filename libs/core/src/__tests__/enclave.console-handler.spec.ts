@@ -263,6 +263,37 @@ describe('without consoleHandler (unchanged)', () => {
       expect(console.log).toHaveBeenCalledWith('unchanged {"a":1}');
     },
   );
+
+  it.each([
+    ['double VM', {}],
+    ['single VM', { doubleVm: { enabled: false } }],
+  ] as Array<[string, CreateEnclaveOptions]>)(
+    'PERMISSIVE stops writing an object once the line passes maxConsoleOutputBytes (%s)',
+    async (_name, adapterOptions) => {
+      const enclave = new Enclave({
+        ...adapterOptions,
+        securityLevel: 'PERMISSIVE',
+        maxConsoleOutputBytes: 1000,
+        validate: false,
+      });
+      const result = await enclave.run(`
+        let reads = 0;
+        const item = { get value() { reads++; return 'v'; } };
+        const list = [];
+        for (let i = 0; i < 5000; i++) list.push(item);
+        let message = '';
+        try { console.log(list); } catch (e) { message = e.message; }
+        return { reads, message };
+      `);
+      enclave.dispose();
+
+      expect(result.error).toBeUndefined();
+      const value = result.value as { reads: number; message: string };
+      expect(value.message).toMatch(/^Console output size limit exceeded/);
+      expect(value.reads).toBeLessThan(200);
+      expect(console.log).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('consoleHandler with a sandboxAdapter', () => {
