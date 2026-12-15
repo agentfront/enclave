@@ -13,6 +13,9 @@ function createRealm(memoryLimit: number): vm.Context {
     globalThis.native = {
       replace: String.prototype.replace,
       replaceAll: String.prototype.replaceAll,
+      encodeURI: encodeURI,
+      encodeURIComponent: encodeURIComponent,
+      escape: escape,
     };
     globalThis.charged = 0;
     globalThis.__host_memory_track__ = function (bytes) {
@@ -155,4 +158,52 @@ describe('replace and replaceAll in a realm with memory accounting', () => {
     );
     expect(result).toMatch(/after (5[0-9]|60)$/);
   });
+});
+
+describe('encodeURI, encodeURIComponent and escape in a realm with memory accounting', () => {
+  const SAMPLES = [
+    '',
+    'plain-text_with.marks!~*()',
+    "reserved ;/?:@&=+$,# and 'quotes'",
+    'café 中文 😀',
+    '\u0000\u001f\u007f\u0080߿ࠀ￿',
+    'percent % and space',
+  ];
+  const MOST: Record<string, number> = { encodeURI: 9, encodeURIComponent: 9, escape: 6 };
+  const cases: Array<[string, string]> = [];
+  for (const name of Object.keys(MOST)) {
+    for (const sample of SAMPLES) cases.push([name, sample]);
+    cases.push([name, '\ud800 lone']);
+  }
+
+  it.each(cases)('%s(%j) gives the result of the built-in', (name, sample) => {
+    const text = sample.repeat(250);
+    // Just under the size that makes the text be counted first, and with a limit where it is not
+    for (const limit of [text.length * MOST[name] * 2 - 2, 64 * 1024 * 1024]) {
+      const context = createRealm(limit);
+      const setup = `var text = ${JSON.stringify(text)};`;
+      expect(outcome(context, setup, `${name}(text)`)).toBe(outcome(context, setup, `native.${name}(text)`));
+    }
+  });
+
+  it('counts the chars it adds', () => {
+    const context = createRealm(1024 * 1024);
+    const length = vm.runInContext(
+      'var before = charged; var r = encodeURIComponent("\\u4e2d".repeat(10000)); charged - before >= (r.length - 10000) * 2 - 4096 ? r.length : -1',
+      context,
+    );
+    expect(length).toBe(90000);
+  });
+
+  it.each(['encodeURI', 'encodeURIComponent', 'escape'])(
+    '%s refuses text larger than the memory limit, before it is made',
+    (name) => {
+      const context = createRealm(1024 * 1024);
+      const result = vm.runInContext(
+        `var made = false; try { ${name}("\\u4e2d".repeat(100000)); made = true; } catch (e) { e.message + ' ' + made; }`,
+        context,
+      );
+      expect(result).toMatch(/would exceed memory limit false|Memory limit exceeded.* false/);
+    },
+  );
 });
