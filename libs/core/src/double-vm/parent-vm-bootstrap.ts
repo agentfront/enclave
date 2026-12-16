@@ -1704,7 +1704,35 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       var rawMessage = __ag_ReflectGet(thrown, 'message');
       if (typeof rawMessage === 'string') message = rawMessage;
     } catch (e) { /* keep the default */ }
+    if (name === 'MemoryLimitError') {
+      var refusal = memoryRefusalOf(thrown, message);
+      if (refusal !== null) return refusal;
+    }
     return createSafeError(message, name);
+  }
+
+  // The tracker's refusal as the host hands it on: an inert copy that keeps its code and figures
+  function memoryRefusalOf(thrown, message) {
+    var code;
+    var usedBytes;
+    var limitBytes;
+    try {
+      code = __ag_ReflectGet(thrown, 'code');
+      usedBytes = __ag_ReflectGet(thrown, 'usedBytes');
+      limitBytes = __ag_ReflectGet(thrown, 'limitBytes');
+    } catch (e) {
+      return null;
+    }
+    if (code !== 'MEMORY_LIMIT_EXCEEDED') return null;
+    var refusal = __ag_objectCreate(null);
+    refusal.name = 'MemoryLimitError';
+    refusal.message = message;
+    refusal.code = code;
+    refusal.usedBytes = typeof usedBytes === 'number' ? usedBytes : 0;
+    refusal.limitBytes = typeof limitBytes === 'number' ? limitBytes : 0;
+    __ag_objectFreeze(refusal);
+    safeErrors.add(refusal);
+    return refusal;
   }
 
   /**

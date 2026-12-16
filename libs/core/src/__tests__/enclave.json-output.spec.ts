@@ -87,8 +87,46 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     );
     expect(result.success).toBe(false);
     expect(result.error?.name).toBe('MemoryLimitError');
+    expect(result.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
     expect(result.error?.message).toMatch(/^Memory limit exceeded/);
     expect(result.stats.memoryUsage ?? 0).toBeLessThan(2 * 1024 * 1024);
+  });
+
+  it('hands the script a refusal it catches with its code', async () => {
+    const result = await run(
+      `
+      const s = 'x'.repeat(50000);
+      const wide = [];
+      for (let i = 0; i < 12; i++) wide.push(s);
+      try {
+        JSON.stringify(wide);
+        return 'written';
+      } catch (e) {
+        return { name: e.name, code: e.code };
+      }
+    `,
+      { memoryLimit: 1024 * 1024 },
+    );
+    expect(result.value).toEqual({ name: 'MemoryLimitError', code: 'MEMORY_LIMIT_EXCEEDED' });
+  });
+
+  it('fails with the error the script throws after it caught a refusal', async () => {
+    const result = await run(
+      `
+      const s = 'x'.repeat(50000);
+      const wide = [];
+      for (let i = 0; i < 12; i++) wide.push(s);
+      try {
+        JSON.stringify(wide);
+      } catch (e) {
+        throw new Error('no report');
+      }
+    `,
+      { memoryLimit: 1024 * 1024 },
+    );
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toBe('no report');
+    expect(result.error?.code).toBe(doubleVm ? 'DOUBLE_VM_EXECUTION_ERROR' : 'VM_EXECUTION_ERROR');
   });
 
   it('returns what the script returns after it catches the refusal, and refuses every later counted allocation', async () => {
