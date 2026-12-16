@@ -33,7 +33,7 @@ import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
-import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin } from '../bounded-json';
+import { JsonTooLargeError, stringifyWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -611,10 +611,11 @@ function createSafeConsole(
             text = stringifyWithin(arg, room) ?? '';
           } catch (error) {
             // An object past the room ends the line; the check below then refuses it
-            if (error instanceof JsonTooLargeError || error instanceof JsonTraversalLimitError) {
+            if (error instanceof JsonTooLargeError) {
               stats.totalBytes = config.maxConsoleOutputBytes + 1;
               break;
             }
+            // An object with too many members to walk is written like one JSON cannot write, as text
             text = String(arg);
           }
         } else text = String(arg);
@@ -1317,6 +1318,7 @@ export class VmAdapter implements SandboxAdapter {
             var StringOf = String;
             var stringValueOf = String.prototype.valueOf;
             var numberValueOf = Number.prototype.valueOf;
+            var charCodeAt = String.prototype.charCodeAt;
             var maxBytes = ${numericLiteral('toolBridge.maxPayloadBytes', maxPayloadBytes)};
             var limitMessage = ${JSON.stringify(limitMessage)};
 
@@ -1395,6 +1397,25 @@ export class VmAdapter implements SandboxAdapter {
               }
             }
 
+            // The length of a text as JSON.stringify writes it, quotes and escapes included
+            function quotedLength(text) {
+              var length = 2;
+              for (var i = 0; i < text.length; i++) {
+                var code = reflectApply(charCodeAt, text, [i]);
+                if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) length += 2;
+                else if (code < 32) length += 6;
+                else if (code < 0xd800 || code > 0xdfff) length += 1;
+                else {
+                  var next = code <= 0xdbff && i + 1 < text.length ? reflectApply(charCodeAt, text, [i + 1]) : 0;
+                  if (next >= 0xdc00 && next <= 0xdfff) {
+                    length += 2;
+                    i++;
+                  } else length += 6;
+                }
+              }
+              return length;
+            }
+
             // The JSON text of a value, given up as soon as it would be longer than limit bytes.
             // A value referenced many times is written as many times, so the text can be far longer
             // than the value is large. What each member adds is counted as JSON.stringify writes it,
@@ -1422,11 +1443,20 @@ export class VmAdapter implements SandboxAdapter {
                 else if (kind === 'boolean') added = member ? 4 : 5;
                 else if (kind === 'object' || kind === 'bigint') added = member === null ? 4 : 2;
                 else added = 0;
+                var keyed = false;
                 if (!root) {
                   // An element of an array is written, as null if nothing else; a member of an
                   // object that is written has its key in front of it.
                   if (isArray(this)) added = added || 4;
-                  else if (added > 0) added += key.length + 3;
+                  else if (added > 0) {
+                    added += key.length + 3;
+                    keyed = true;
+                  }
+                }
+                // Escapes only add: counted where the text may still fit, so the work stays in proportion to the limit
+                if (bytes + added <= limit) {
+                  if (kind === 'string') added += quotedLength(member) - member.length - 2;
+                  if (keyed) added += quotedLength(key) - key.length - 2;
                 }
                 root = false;
                 bytes += added;

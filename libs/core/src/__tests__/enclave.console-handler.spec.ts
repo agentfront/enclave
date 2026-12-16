@@ -296,6 +296,86 @@ describe('without consoleHandler (unchanged)', () => {
   );
 });
 
+describe.each([
+  ['double VM', {}],
+  ['single VM', { doubleVm: { enabled: false } }],
+] as Array<[string, CreateEnclaveOptions]>)(
+  'an object with more members to walk than the line has room (%s)',
+  (_name, adapterOptions) => {
+    const WIDE = `
+    const wide = {};
+    for (let i = 0; i < 20000; i++) wide['k' + i] = undefined;
+    console.log(wide);
+    console.log('after');
+    return 'done';
+  `;
+
+    it('is written as text by the default console, which goes on writing', async () => {
+      const hostConsole = spyOnHostConsole();
+      try {
+        const enclave = new Enclave({
+          ...adapterOptions,
+          securityLevel: 'PERMISSIVE',
+          maxConsoleOutputBytes: 1000,
+          validate: false,
+        });
+        const result = await enclave.run(WIDE);
+        enclave.dispose();
+        expect(result.error).toBeUndefined();
+        expect(result.value).toBe('done');
+        expect(console.log).toHaveBeenCalledWith('[object Object]');
+        expect(console.log).toHaveBeenCalledWith('after');
+      } finally {
+        hostConsole.restore();
+      }
+    });
+
+    it('is written as text by the handler console, which goes on writing', async () => {
+      const { calls, handler } = recordingHandler();
+      const enclave = new Enclave({
+        ...adapterOptions,
+        securityLevel: 'PERMISSIVE',
+        consoleHandler: handler,
+        maxConsoleOutputBytes: 1000,
+        validate: false,
+      });
+      const result = await enclave.run(WIDE);
+      enclave.dispose();
+      expect(result.error).toBeUndefined();
+      expect(calls).toEqual([
+        ['log', '[object Object]'],
+        ['log', 'after'],
+      ]);
+    });
+  },
+);
+
+describe.each([
+  ['double VM', {}],
+  ['single VM', { doubleVm: { enabled: false } }],
+] as Array<[string, CreateEnclaveOptions]>)('the handler console and memoryLimit (%s)', (_name, adapterOptions) => {
+  it('writes an object within maxConsoleOutputBytes without charging its text to memoryLimit', async () => {
+    const { calls, handler } = recordingHandler();
+    const enclave = new Enclave({
+      ...adapterOptions,
+      consoleHandler: handler,
+      maxConsoleOutputBytes: 1024 * 1024,
+      memoryLimit: 1024 * 1024,
+    });
+    // The text is 600,000 bytes; with the string itself that is more than memoryLimit
+    const result = await enclave.run(`
+      const big = 'x'.repeat(100000).repeat(3);
+      console.log({ a: big });
+      return 'done';
+    `);
+    enclave.dispose();
+    expect(result.error).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toHaveLength(300008);
+    expect(result.stats.memoryUsage ?? 0).toBeLessThan(1024 * 1024);
+  });
+});
+
 describe('consoleHandler with a sandboxAdapter', () => {
   it('hands the handler to a custom adapter through the execution context', async () => {
     const lines: string[] = [];

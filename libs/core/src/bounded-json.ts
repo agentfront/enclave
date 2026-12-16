@@ -16,6 +16,27 @@ const ReflectApply = Reflect.apply;
 const ArrayIsArray = Array.isArray;
 const StringValueOf = String.prototype.valueOf;
 const NumberValueOf = Number.prototype.valueOf;
+const StringCharCodeAt = String.prototype.charCodeAt;
+
+/** The length of `text` as JSON.stringify writes it, quotes included. */
+export function quotedJsonLength(text: string): number {
+  let length = 2;
+  for (let i = 0; i < text.length; i++) {
+    const code: number = ReflectApply(StringCharCodeAt, text, [i]);
+    if (code === 0x22 || code === 0x5c) length += 2;
+    else if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) length += 2;
+    else if (code < 0x20) length += 6;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next: number = i + 1 < text.length ? ReflectApply(StringCharCodeAt, text, [i + 1]) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        length += 2;
+        i++;
+      } else length += 6;
+    } else if (code >= 0xdc00 && code <= 0xdfff) length += 6;
+    else length += 1;
+  }
+  return length;
+}
 
 /** Thrown by {@link stringifyWithin} when the text would be longer than its limit. */
 export class JsonTooLargeError extends Error {
@@ -46,8 +67,8 @@ function hasSlot(valueOf: () => unknown, value: unknown): boolean {
 /**
  * The JSON text of `value`, as `JSON.stringify` writes it, or a {@link JsonTooLargeError} as soon
  * as it would be longer than `limit` bytes. What each member adds is counted as it is written,
- * and the count is a lower bound of its UTF-8 bytes (a code unit is at least one byte, an escape
- * only adds), so a value whose text is within the limit is never given up. The members
+ * escapes included, and the count is a lower bound of its UTF-8 bytes (a code unit is at least
+ * one byte), so a value whose text is within the limit is never given up. The members
  * `JSON.stringify` visits are bounded separately, including members it omits (a function,
  * undefined). The work cap allows at least 10,000 visits and at most 1,000,000. A traversal
  * refusal raises {@link JsonTraversalLimitError}. Any other error of `JSON.stringify` (a cycle, a BigInt,
@@ -84,11 +105,20 @@ export function stringifyWithin(value: unknown, limit: number): string | undefin
       default:
         added = 0;
     }
+    let keyed = false;
     if (!root) {
       // An element of an array is written, as null if nothing else; a member of an object that
       // is written has its key in front of it.
       if (ArrayIsArray(this)) added = added || 4;
-      else if (added > 0) added += key.length + 3;
+      else if (added > 0) {
+        added += key.length + 3;
+        keyed = true;
+      }
+    }
+    // Escapes only add: counted where the text may still fit, so the work stays in proportion to the limit
+    if (bytes + added <= limit) {
+      if (typeof member === 'string') added += quotedJsonLength(member) - member.length - 2;
+      if (keyed) added += quotedJsonLength(key) - key.length - 2;
     }
     root = false;
     bytes += added;

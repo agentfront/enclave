@@ -72,6 +72,7 @@ export const CONSOLE_FACTORY_SOURCE = `
   var isArray = Array.isArray;
   var stringValueOf = ''.constructor.prototype.valueOf;
   var numberValueOf = (0).constructor.prototype.valueOf;
+  var charCodeAt = ''.constructor.prototype.charCodeAt;
 
   // Whether a value has the internal slot that a built-in's valueOf reads.
   function hasSlot(valueOf, value) {
@@ -83,6 +84,25 @@ export const CONSOLE_FACTORY_SOURCE = `
     }
   }
 
+  // The length of a text as JSON.stringify writes it, quotes and escapes included
+  function quotedLength(text) {
+    var length = 2;
+    for (var i = 0; i < text.length; i++) {
+      var code = apply(charCodeAt, text, [i]);
+      if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) length += 2;
+      else if (code < 32) length += 6;
+      else if (code < 0xd800 || code > 0xdfff) length += 1;
+      else {
+        var next = code <= 0xdbff && i + 1 < text.length ? apply(charCodeAt, text, [i + 1]) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          length += 2;
+          i++;
+        } else length += 6;
+      }
+    }
+    return length;
+  }
+
   // The JSON text of a value, given up as soon as it would be longer than limit characters. A
   // value referenced many times is written as many times, so the text can be far longer than the
   // value is large. What each member adds is counted as JSON.stringify writes it, and the count
@@ -90,12 +110,14 @@ export const CONSOLE_FACTORY_SOURCE = `
   // given up. The members JSON.stringify visits are counted as well, also those it leaves out (a
   // function, undefined): at most as many as the limit has characters.
   var TOO_LARGE = {};
+  // More members to visit than the limit has characters: the object is written as text instead
+  var TOO_MANY = {};
   function stringifyWithin(value, limit) {
     var length = 0;
     var visits = 0;
     var root = true;
     return stringify(value, function (key, member) {
-      if (++visits > limit) throw TOO_LARGE;
+      if (++visits > limit) throw TOO_MANY;
       // A String or Number object is written as what it converts to; converted here, the way
       // JSON.stringify converts it and once, so the count is of what is written.
       if (member !== null && typeof member === 'object') {
@@ -109,11 +131,20 @@ export const CONSOLE_FACTORY_SOURCE = `
       else if (kind === 'boolean') added = member ? 4 : 5;
       else if (kind === 'object' || kind === 'bigint') added = member === null ? 4 : 2;
       else added = 0;
+      var keyed = false;
       if (!root) {
         // An element of an array is written, as null if nothing else; a member of an object
         // that is written has its key in front of it.
         if (isArray(this)) added = added || 4;
-        else if (added > 0) added += key.length + 3;
+        else if (added > 0) {
+          added += key.length + 3;
+          keyed = true;
+        }
+      }
+      // Escapes only add: counted where the text may still fit, so the work stays in proportion to the limit
+      if (length + added <= limit) {
+        if (kind === 'string') added += quotedLength(member) - member.length - 2;
+        if (keyed) added += quotedLength(key) - key.length - 2;
       }
       root = false;
       length += added;

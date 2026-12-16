@@ -1369,6 +1369,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ObjectToLocaleString = Object.prototype.toLocaleString;
   const __ag_Promise = Promise;
   const __ag_JSONStringify = JSON.stringify;
+  const __ag_StringCharCodeAt = String.prototype.charCodeAt;
   const __ag_String = String;
   const __ag_StringValueOf = String.prototype.valueOf;
   const __ag_NumberValueOf = Number.prototype.valueOf;
@@ -2807,6 +2808,25 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
   }
 
+  // The length of a text as JSON.stringify writes it, quotes and escapes included
+  function quotedLength(text) {
+    var length = 2;
+    for (var i = 0; i < text.length; i++) {
+      var code = __ag_ReflectApply(__ag_StringCharCodeAt, text, [i]);
+      if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) length += 2;
+      else if (code < 32) length += 6;
+      else if (code < 0xd800 || code > 0xdfff) length += 1;
+      else {
+        var next = code <= 0xdbff && i + 1 < text.length ? __ag_ReflectApply(__ag_StringCharCodeAt, text, [i + 1]) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          length += 2;
+          i++;
+        } else length += 6;
+      }
+    }
+    return length;
+  }
+
   /**
    * The JSON text of a value, given up as soon as it would be longer than limit bytes. A value
    * referenced many times is written as many times, so the text can be far longer than the value
@@ -2817,12 +2837,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * has bytes.
    */
   var TOO_LARGE = {};
+  // More members to visit than the limit has bytes: a tool request is refused, a console object is written as text
+  var TOO_MANY = {};
   function stringifyWithin(value, limit) {
     var bytes = 0;
     var visits = 0;
     var root = true;
     return __ag_JSONStringify(value, function(key, member) {
-      if (++visits > limit) throw TOO_LARGE;
+      if (++visits > limit) throw TOO_MANY;
       // A String or Number object is written as what it converts to; converted here, the way
       // JSON.stringify converts it and once, so the count is of what is written.
       if (member !== null && typeof member === 'object') {
@@ -2836,11 +2858,20 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       else if (kind === 'boolean') added = member ? 4 : 5;
       else if (kind === 'object' || kind === 'bigint') added = member === null ? 4 : 2;
       else added = 0;
+      var keyed = false;
       if (!root) {
         // An element of an array is written, as null if nothing else; a member of an object
         // that is written has its key in front of it.
         if (__ag_ArrayIsArray(this)) added = added || 4;
-        else if (added > 0) added += key.length + 3;
+        else if (added > 0) {
+          added += key.length + 3;
+          keyed = true;
+        }
+      }
+      // Escapes only add: counted where the text may still fit, so the work stays in proportion to the limit
+      if (bytes + added <= limit) {
+        if (kind === 'string') added += quotedLength(member) - member.length - 2;
+        if (keyed) added += quotedLength(key) - key.length - 2;
       }
       root = false;
       bytes += added;
@@ -2883,7 +2914,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try {
       sanitizedArgs = JSON.parse(stringifyWithin(args, toolBridgeMaxPayloadBytes));
     } catch (e) {
-      if (e === TOO_LARGE) {
+      if (e === TOO_LARGE || e === TOO_MANY) {
         throw createSafeError('Tool request exceeds maximum size (' + toolBridgeMaxPayloadBytes + ' bytes)');
       }
       throw createSafeError('Tool arguments must be JSON-serializable');
@@ -3318,10 +3349,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
   // With a consoleHandler, the script's console is built inside the inner realm and writes
   // (level, line) strings to the host sink instead of the host console.
+  // installHandlerConsole is evaluated before the realm's JSON.stringify is replaced (see below)
+  var installHandlerConsole;
   function createHandlerConsole() {
-    var installConsole = new vm.Script(${JSON.stringify(CONSOLE_FACTORY_SOURCE)}, {
-      filename: 'inner-console.js'
-    }).runInContext(innerContext);
+    var installConsole = installHandlerConsole;
     var writeToSink = createSecureProxy(function(level, line) { hostConsoleSink(level, line); });
     return installConsole(writeToSink, maxConsoleCalls, maxConsoleBytes);
   }
@@ -3565,6 +3596,13 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       patchScript.runInContext(innerContext);
     }
   })();
+
+  // The handler console formats with the built-in JSON.stringify, on its own output limit, as in the single VM
+  if (hostConsoleSink) {
+    installHandlerConsole = new vm.Script(${JSON.stringify(CONSOLE_FACTORY_SOURCE)}, {
+      filename: 'inner-console.js'
+    }).runInContext(innerContext);
+  }
 
   // JSON.stringify writes its text within the memory budget (see ../realm-json)
   if (hostIsBoxedPrimitive !== null) {
