@@ -8,6 +8,7 @@
  */
 
 import * as vm from 'vm';
+import { types as utilTypes } from 'util';
 import { compileSandboxScript, ReusableSandboxScript } from '../sandbox-script';
 import { REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel } from '../types';
@@ -20,7 +21,13 @@ import {
 } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
-import { MemoryTracker, MemoryLimitError } from '../memory-tracker';
+import {
+  MemoryTracker,
+  MemoryLimitError,
+  chargeAfterRead,
+  chargeAtEnd,
+  connectRealmAccounting,
+} from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
 import { sanitizeStackTrace } from '../stack-trace';
@@ -31,6 +38,8 @@ import { createRealmAirlock, type RealmMembrane } from '../realm-airlock';
 import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
+import { realmJsonSource } from '../realm-json';
+import { JsonTooLargeError, stringifyWithin, textWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -559,6 +568,16 @@ interface ConsoleStats {
   callCount: number;
 }
 
+/** An object as the console writes it: its JSON text, or where JSON cannot write it, its text as String writes it, both within `room`. */
+function formatObject(value: object, room: number): string {
+  try {
+    return stringifyWithin(value, room) ?? '';
+  } catch (error) {
+    if (error instanceof JsonTooLargeError) throw error;
+    return textWithin(value, room);
+  }
+}
+
 /**
  * Create a rate-limited console wrapper
  * Security: Prevents I/O flood attacks via excessive console.log output
@@ -583,21 +602,31 @@ function createSafeConsole(
         );
       }
 
-      // Calculate output size
-      const output = args
-        .map((a) => {
-          if (a === undefined) return 'undefined';
-          if (a === null) return 'null';
-          if (typeof a === 'object') {
-            try {
-              return JSON.stringify(a);
-            } catch {
-              return String(a);
+      // The line is measured as it is built: an object is written within the room the limit leaves
+      let output = '';
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        const separator = i === 0 ? '' : ' ';
+        let text: string;
+        if (arg === undefined) text = 'undefined';
+        else if (arg === null) text = 'null';
+        else if (typeof arg === 'object') {
+          const room = config.maxConsoleOutputBytes - stats.totalBytes - output.length - separator.length;
+          try {
+            if (room <= 0) throw new JsonTooLargeError(0);
+            text = formatObject(arg, room);
+          } catch (error) {
+            // An object past the room ends the line; the check below then refuses it
+            if (error instanceof JsonTooLargeError) {
+              stats.totalBytes = config.maxConsoleOutputBytes + 1;
+              break;
             }
+            throw error;
           }
-          return String(a);
-        })
-        .join(' ');
+        } else text = String(arg);
+        output += separator + text;
+        if (stats.totalBytes + output.length > config.maxConsoleOutputBytes) break;
+      }
 
       // Check output size limit
       stats.totalBytes += output.length;
@@ -860,6 +889,8 @@ export class VmAdapter implements SandboxAdapter {
 
     // Set once the realm has its deadline check (see ../deadline-guard)
     let endDeadlineChecks: (() => void) | undefined;
+    // The realm's accounting: charged once the script is over (see chargeAtEnd)
+    let realmAccounting: unknown;
 
     try {
       // Create sandbox context with safe globals only
@@ -1139,15 +1170,34 @@ export class VmAdapter implements SandboxAdapter {
         patchScript.runInContext(baseSandbox);
       }
 
+      // The tool bridge writes its requests with the realm's own JSON.stringify, as the double VM does
+      const bridgeStringify: unknown = compileSandboxScript('JSON.stringify', {
+        filename: 'json-native.js',
+      }).runInContext(baseSandbox);
+
+      // JSON.stringify writes its text within the memory budget (see ../realm-json); it reads boxed primitives from their slots
+      Object.defineProperty(baseSandbox, '__host_is_boxed__', {
+        value: realmMembrane.wrap((value: unknown): boolean => utilTypes.isBoxedPrimitive(value), false),
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      });
+      compileSandboxScript(
+        realmJsonSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
+        { filename: 'json.js' },
+      ).runInContext(baseSandbox);
+      delete (baseSandbox as Record<string, unknown>)['__host_is_boxed__'];
+
       // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
       // helpers the transformed code calls around an array literal with spreads are defined.
       // Always: without a memory limit the helpers count nothing.
-      compileSandboxScript(
+      realmAccounting = compileSandboxScript(
         realmArrayAccountingSource(
           memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
         ),
         { filename: 'array-accounting.js' },
       ).runInContext(baseSandbox);
+      connectRealmAccounting(memoryTracker, realmAccounting);
 
       compileSandboxScript(
         realmSafeGlobalsSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
@@ -1235,6 +1285,7 @@ export class VmAdapter implements SandboxAdapter {
               admitted++;
               return true;
             }, false),
+            stringify: bridgeStringify,
             start: realmMembrane.wrap(
               (requestJson: string, resolve: (responseJson: string) => void, reject: (error: unknown) => void) => {
                 if (admitted <= 0) {
@@ -1261,7 +1312,7 @@ export class VmAdapter implements SandboxAdapter {
             var bridge = __host_callToolBridge__;
             var countCall = bridge && bridge.count;
             var startCall = bridge && bridge.start;
-            var stringify = JSON.stringify;
+            var stringify = bridge && bridge.stringify;
             var parse = JSON.parse;
             var hasOwn = Object.prototype.hasOwnProperty;
             var RealmPromise = Promise;
@@ -1272,6 +1323,7 @@ export class VmAdapter implements SandboxAdapter {
             var StringOf = String;
             var stringValueOf = String.prototype.valueOf;
             var numberValueOf = Number.prototype.valueOf;
+            var charCodeAt = String.prototype.charCodeAt;
             var maxBytes = ${numericLiteral('toolBridge.maxPayloadBytes', maxPayloadBytes)};
             var limitMessage = ${JSON.stringify(limitMessage)};
 
@@ -1350,6 +1402,25 @@ export class VmAdapter implements SandboxAdapter {
               }
             }
 
+            // The length of a text as JSON.stringify writes it, quotes and escapes included
+            function quotedLength(text) {
+              var length = 2;
+              for (var i = 0; i < text.length; i++) {
+                var code = reflectApply(charCodeAt, text, [i]);
+                if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) length += 2;
+                else if (code < 32) length += 6;
+                else if (code < 0xd800 || code > 0xdfff) length += 1;
+                else {
+                  var next = code <= 0xdbff && i + 1 < text.length ? reflectApply(charCodeAt, text, [i + 1]) : 0;
+                  if (next >= 0xdc00 && next <= 0xdfff) {
+                    length += 2;
+                    i++;
+                  } else length += 6;
+                }
+              }
+              return length;
+            }
+
             // The JSON text of a value, given up as soon as it would be longer than limit bytes.
             // A value referenced many times is written as many times, so the text can be far longer
             // than the value is large. What each member adds is counted as JSON.stringify writes it,
@@ -1377,11 +1448,20 @@ export class VmAdapter implements SandboxAdapter {
                 else if (kind === 'boolean') added = member ? 4 : 5;
                 else if (kind === 'object' || kind === 'bigint') added = member === null ? 4 : 2;
                 else added = 0;
+                var keyed = false;
                 if (!root) {
                   // An element of an array is written, as null if nothing else; a member of an
                   // object that is written has its key in front of it.
                   if (isArray(this)) added = added || 4;
-                  else if (added > 0) added += key.length + 3;
+                  else if (added > 0) {
+                    added += key.length + 3;
+                    keyed = true;
+                  }
+                }
+                // Escapes only add: counted where the text may still fit, so the work stays in proportion to the limit
+                if (bytes + added <= limit) {
+                  if (kind === 'string') added += quotedLength(member) - member.length - 2;
+                  if (keyed) added += quotedLength(key) - key.length - 2;
                 }
                 root = false;
                 bytes += added;
@@ -1724,6 +1804,9 @@ export class VmAdapter implements SandboxAdapter {
 
       // Wait for result
       const value = await resultPromise;
+      const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
+      // Reading the result runs the script's getters: a refusal during that read fails the run
+      const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1733,6 +1816,20 @@ export class VmAdapter implements SandboxAdapter {
       if (memoryTracker) {
         const memSnapshot = memoryTracker.getSnapshot();
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
+      }
+
+      // A refusal by the end-of-run charge reaches no script: the run fails as with an uncaught one
+      if (endRefusal !== undefined) {
+        return {
+          success: false,
+          error: {
+            name: 'MemoryLimitError',
+            message: endRefusal.message,
+            code: 'MEMORY_LIMIT_EXCEEDED',
+            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
+          },
+          stats,
+        };
       }
 
       // STRICT/SECURE: Fail closed on recorded policy violations even if user code caught them.
@@ -1792,6 +1889,21 @@ export class VmAdapter implements SandboxAdapter {
         mapsAsEntries: true,
       });
 
+      const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
+      if (memoryTracker) stats.memoryUsage = memoryTracker.getSnapshot().peakTrackedBytes;
+      if (readRefusal !== undefined) {
+        return {
+          success: false,
+          error: {
+            name: 'MemoryLimitError',
+            message: readRefusal.message,
+            code: 'MEMORY_LIMIT_EXCEEDED',
+            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
+          },
+          stats,
+        };
+      }
+
       return {
         success: true,
         value: sanitizedValue as T,
@@ -1801,6 +1913,8 @@ export class VmAdapter implements SandboxAdapter {
       // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
       // value itself, which may be any object of the sandbox.
       const thrown = describeThrown(error);
+
+      chargeAtEnd(memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
