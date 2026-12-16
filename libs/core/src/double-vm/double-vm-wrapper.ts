@@ -9,13 +9,20 @@
  */
 
 import * as vm from 'vm';
+import { types as utilTypes } from 'util';
 import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel } from '../types';
 import { sanitizeValue, checkSerializedSize } from '../value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from '../bounded-json';
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
-import { MemoryTracker, MemoryLimitError } from '../memory-tracker';
+import {
+  MemoryTracker,
+  MemoryLimitError,
+  chargeAfterRead,
+  chargeAtEnd,
+  connectRealmAccounting,
+} from '../memory-tracker';
 import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createConsoleSink } from '../console-handler';
@@ -87,6 +94,8 @@ export class DoubleVmWrapper implements SandboxAdapter {
     const startTime = Date.now();
     const isStrictOrSecure = this.securityLevel === 'STRICT' || this.securityLevel === 'SECURE';
     const policyViolation: { type?: string } = {};
+    // The inner realm's accounting: charged once the script is over (see chargeAtEnd)
+    let realmAccounting: unknown;
 
     // A promise rejection the script leaves unhandled must not end the host process
     guardSandboxRejections();
@@ -107,9 +116,17 @@ export class DoubleVmWrapper implements SandboxAdapter {
 
     try {
       // Create parent VM context with memory tracker
-      const parentContext = this.createParentContext(executionContext, memoryTracker, (type: string) => {
-        if (!policyViolation.type) policyViolation.type = String(type);
-      });
+      const parentContext = this.createParentContext(
+        executionContext,
+        memoryTracker,
+        (type: string) => {
+          if (!policyViolation.type) policyViolation.type = String(type);
+        },
+        (accounting: unknown) => {
+          realmAccounting = accounting;
+          connectRealmAccounting(memoryTracker, accounting);
+        },
+      );
       this.parentContext = parentContext;
 
       // Generate the parent VM bootstrap script
@@ -131,6 +148,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
 
       // Wait for result
       const value = await resultPromise;
+      const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
+      // Reading the result runs the script's getters: a refusal during that read fails the run
+      const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -140,6 +160,20 @@ export class DoubleVmWrapper implements SandboxAdapter {
       if (memoryTracker) {
         const memSnapshot = memoryTracker.getSnapshot();
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
+      }
+
+      // A refusal by the end-of-run charge reaches no script: the run fails as with an uncaught one
+      if (endRefusal !== undefined) {
+        return {
+          success: false,
+          error: {
+            name: 'MemoryLimitError',
+            message: endRefusal.message,
+            code: 'MEMORY_LIMIT_EXCEEDED',
+            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
+          },
+          stats,
+        };
       }
 
       // STRICT/SECURE: Fail closed on recorded policy violations even if user code caught them.
@@ -190,12 +224,29 @@ export class DoubleVmWrapper implements SandboxAdapter {
         mapsAsEntries: true,
       });
 
+      const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
+      if (memoryTracker) stats.memoryUsage = memoryTracker.getSnapshot().peakTrackedBytes;
+      if (readRefusal !== undefined) {
+        return {
+          success: false,
+          error: {
+            name: 'MemoryLimitError',
+            message: readRefusal.message,
+            code: 'MEMORY_LIMIT_EXCEEDED',
+            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
+          },
+          stats,
+        };
+      }
+
       return {
         success: true,
         value: sanitizedValue as T,
         stats,
       };
     } catch (error: unknown) {
+      chargeAtEnd(memoryTracker, realmAccounting);
+
       // Update stats
       stats.duration = Date.now() - startTime;
       stats.endTime = Date.now();
@@ -275,6 +326,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     executionContext: ExecutionContext,
     memoryTracker: MemoryTracker | undefined,
     reportViolation: (type: string) => void,
+    receiveRealmAccounting: (accounting: unknown) => void,
   ): vm.Context {
     const { stats, config } = executionContext;
 
@@ -398,6 +450,20 @@ export class DoubleVmWrapper implements SandboxAdapter {
         configurable: true,
       });
     }
+
+    // Takes the inner realm's accounting, which the host charges once the script is over
+    Object.defineProperty(parentContext, '__host_receiveRealmAccounting__', {
+      value: receiveRealmAccounting,
+      writable: false,
+      configurable: true,
+    });
+
+    // Whether a value is a Number, String, Boolean, BigInt or Symbol object, from its internal slot alone
+    Object.defineProperty(parentContext, '__host_isBoxedPrimitive__', {
+      value: (value: unknown): boolean => utilTypes.isBoxedPrimitive(value),
+      writable: false,
+      configurable: true,
+    });
 
     for (const [name, read] of [
       ['__host_clock__', executionContext.clock],

@@ -132,6 +132,14 @@ export class MemoryTracker {
   private allocationCount = 0;
   /** Whether this tracker has refused an allocation since it was started */
   private limitExceeded = false;
+  /** The first refusal since it was started */
+  private refusal: MemoryLimitError | undefined;
+  /** The latest refusal since it was started */
+  private latestRefusal: MemoryLimitError | undefined;
+  /** How many allocations this tracker has refused since it was started */
+  private refusalCount = 0;
+  /** Called at each refusal of a run with the count so far */
+  private refusalListener: ((count: number) => void) | undefined;
   private readonly config: MemoryTrackerConfig;
 
   constructor(config: Partial<MemoryTrackerConfig> = {}) {
@@ -151,6 +159,16 @@ export class MemoryTracker {
     this.peakTrackedBytes = 0;
     this.allocationCount = 0;
     this.limitExceeded = false;
+    this.refusal = undefined;
+    this.latestRefusal = undefined;
+    this.refusalCount = 0;
+    this.refusalListener = undefined;
+  }
+
+  /** Calls `listener` with the number of refusals so far at each refusal of the run, and now if there were some already. */
+  onRefusal(listener: (count: number) => void): void {
+    this.refusalListener = listener;
+    if (this.refusalCount > 0) listener(this.refusalCount);
   }
 
   /**
@@ -159,6 +177,21 @@ export class MemoryTracker {
    */
   hasExceededLimit(): boolean {
     return this.limitExceeded;
+  }
+
+  /** The error of the first allocation this tracker refused since it was started, if any. */
+  getRefusal(): MemoryLimitError | undefined {
+    return this.refusal;
+  }
+
+  /** The error of the latest allocation this tracker refused since it was started, if any. */
+  getLatestRefusal(): MemoryLimitError | undefined {
+    return this.latestRefusal;
+  }
+
+  /** How many allocations this tracker has refused since it was started. */
+  getRefusalCount(): number {
+    return this.refusalCount;
   }
 
   /**
@@ -176,10 +209,12 @@ export class MemoryTracker {
     if (typeof bytes !== 'number' || Number.isNaN(bytes)) {
       if (this.config.memoryLimit > 0) {
         this.limitExceeded = true;
-        throw new MemoryLimitError(
-          'Memory limit exceeded: allocation size is not a number',
-          this.trackedBytes,
-          this.config.memoryLimit,
+        throw this.refused(
+          new MemoryLimitError(
+            'Memory limit exceeded: allocation size is not a number',
+            this.trackedBytes,
+            this.config.memoryLimit,
+          ),
         );
       }
       return;
@@ -196,14 +231,25 @@ export class MemoryTracker {
     // Check limit (0 = unlimited)
     if (this.config.memoryLimit > 0 && this.trackedBytes > this.config.memoryLimit) {
       this.limitExceeded = true;
-      throw new MemoryLimitError(
-        `Memory limit exceeded: ${this.formatBytes(this.trackedBytes)} used > ${this.formatBytes(
+      throw this.refused(
+        new MemoryLimitError(
+          `Memory limit exceeded: ${this.formatBytes(this.trackedBytes)} used > ${this.formatBytes(
+            this.config.memoryLimit,
+          )} limit`,
+          this.trackedBytes,
           this.config.memoryLimit,
-        )} limit`,
-        this.trackedBytes,
-        this.config.memoryLimit,
+        ),
       );
     }
+  }
+
+  /** Records a refusal of the run, tells the listener the count so far, and returns it */
+  private refused(error: MemoryLimitError): MemoryLimitError {
+    if (this.refusal === undefined) this.refusal = error;
+    this.latestRefusal = error;
+    this.refusalCount++;
+    this.refusalListener?.(this.refusalCount);
+    return error;
   }
 
   /**
@@ -294,4 +340,51 @@ export class MemoryTracker {
     if (bytes >= 1024) return `${(bytes / 1024).toFixed(2)}KB`;
     return `${bytes}B`;
   }
+}
+
+/** What the realm's accounting (see ../realm-memory) hands the host. */
+interface RealmAccounting {
+  chargePending: () => void;
+  noteRefusal: (count: number) => void;
+}
+
+function isRealmAccounting(value: unknown): value is RealmAccounting {
+  if (value === null || typeof value !== 'object') return false;
+  const accounting = value as Partial<RealmAccounting>;
+  return typeof accounting.chargePending === 'function' && typeof accounting.noteRefusal === 'function';
+}
+
+/** Tells a realm's accounting of each refusal: after one it still charges in batches, after two it refuses before adding. */
+export function connectRealmAccounting(tracker: MemoryTracker | undefined, accounting: unknown): void {
+  if (tracker === undefined || !isRealmAccounting(accounting)) return;
+  tracker.onRefusal((count) => accounting.noteRefusal(count));
+}
+
+/** Charges what a realm still holds back at the end of a run; returns the refusal where it is the run's first. */
+export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unknown): MemoryLimitError | undefined {
+  if (tracker === undefined || !isRealmAccounting(accounting)) return undefined;
+  const refusedBefore = tracker.hasExceededLimit();
+  try {
+    accounting.chargePending();
+  } catch {
+    // Recorded by the tracker
+  }
+  return !refusedBefore && tracker.hasExceededLimit() ? tracker.getRefusal() : undefined;
+}
+
+/** Charges what a realm holds back after the host read the result (getters run then); returns a refusal made during that read. */
+export function chargeAfterRead(
+  tracker: MemoryTracker | undefined,
+  accounting: unknown,
+  refusalsBeforeRead: number,
+): MemoryLimitError | undefined {
+  if (tracker === undefined) return undefined;
+  if (isRealmAccounting(accounting)) {
+    try {
+      accounting.chargePending();
+    } catch {
+      // Recorded by the tracker
+    }
+  }
+  return tracker.getRefusalCount() > refusalsBeforeRead ? tracker.getLatestRefusal() : undefined;
 }
