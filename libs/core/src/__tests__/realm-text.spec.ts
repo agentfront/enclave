@@ -36,7 +36,7 @@ function createRealm(memoryLimit: number): vm.Context {
     `,
     context,
   );
-  vm.runInContext(realmArrayAccountingSource(memoryLimit), context);
+  context['chargePending'] = vm.runInContext(realmArrayAccountingSource(memoryLimit), context);
   return context;
 }
 
@@ -227,12 +227,12 @@ describe('split, replace and replaceAll call and convert like the built-ins', ()
     ['counted', 64],
     ['quick', 64 * 1024 * 1024],
   ])('%s', (_name, limit) => {
-    const context = createRealm(limit);
     it.each(cases)('%s', (_label, method, body) => {
+      // A realm for each call: what one leaves pending counts toward the next one's checks
       const run = (fn: string) =>
         vm.runInContext(
           `(function () { var log = []; var METHOD = ${fn}; try { return JSON.stringify((function () { ${body} })()); } catch (e) { return e.name + ': ' + native.replace.call(e.message, /^.* is not a function$/, 'not a function'); } })()`,
-          context,
+          createRealm(limit),
         );
       expect(run(`String.prototype.${method}`)).toBe(run(`native.${method}`));
     });
@@ -279,6 +279,40 @@ describe('replace and replaceAll count the text that stays', () => {
     expect(result).toMatch(/MEMORY_LIMIT_EXCEEDED|would exceed memory limit/);
     // Refused at the check: nothing near the 20,000,000 chars the replacement would make was charged
     expect(vm.runInContext('charged', context)).toBeLessThan(4 * 1024 * 1024);
+  });
+});
+
+describe('what the accounting holds back', () => {
+  it('is charged by the function the setup returns, once', () => {
+    const context = createRealm(1024 * 1024);
+    // 200 chars added (400 bytes): below the amount that is charged right away
+    const before = vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz").length; charged', context);
+    expect(before).toBe(0);
+    vm.runInContext('chargePending()', context);
+    expect(vm.runInContext('charged', context)).toBe(400);
+    vm.runInContext('chargePending()', context);
+    expect(vm.runInContext('charged', context)).toBe(400);
+  });
+
+  it('counts toward a check of the size of the next result', () => {
+    const context = createRealm(1000);
+    // 100 pending bytes and a 450-char result: 1,000 bytes, then 1,002 with one more char
+    const fits = vm.runInContext(
+      'var s = "ab".repeat(25).replaceAll("a", "xyz"); "y".repeat(450).replace("y", function () { return "z"; }).length',
+      context,
+    );
+    expect(fits).toBe(450);
+    const result = vm.runInContext(
+      'try { "y".repeat(451).replace("y", function () { return "z"; }).length; } catch (e) { e.code || e.message; }',
+      context,
+    );
+    expect(result).toMatch(/MEMORY_LIMIT_EXCEEDED|would exceed memory limit/);
+  });
+
+  it('is nothing without a memory limit', () => {
+    const context = createRealm(0);
+    vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz"); chargePending()', context);
+    expect(vm.runInContext('charged', context)).toBe(0);
   });
 });
 

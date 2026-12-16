@@ -91,6 +91,28 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     expect(result.stats.memoryUsage ?? 0).toBeLessThan(2 * 1024 * 1024);
   });
 
+  it('fails the run when the script catches the refusal', async () => {
+    const result = await run(
+      `
+      const s = 'x'.repeat(50000);
+      const wide = [];
+      for (let i = 0; i < 12; i++) wide.push(s);
+      let outcome = 'written';
+      try {
+        JSON.stringify(wide);
+      } catch (e) {
+        outcome = 'caught';
+      }
+      return outcome;
+    `,
+      { memoryLimit: 1024 * 1024 },
+    );
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+    expect(result.error?.message).toMatch(/^Memory limit exceeded/);
+    expect(result.error?.data).toEqual(expect.objectContaining({ limitBytes: 1024 * 1024 }));
+  });
+
   it('refuses a wide object whose text does not fit', async () => {
     const result = await run(
       `

@@ -102,6 +102,13 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
       await refused(`const s = 'x'.repeat(100000); return s.replace(s, '$&'.repeat(200)).length;`);
     });
 
+    it('count a small addition at the end of the run', async () => {
+      // 200 chars added: below the amount the realm charges right away
+      const { added, length } = await usage(`'ab'.repeat(100)`, `s.replaceAll('a', 'xyz')`);
+      expect(length).toBe(400);
+      expect(added).toBeGreaterThanOrEqual(400);
+    });
+
     it('write a replacement as long as its match within the limit', async () => {
       const result = await run(
         `const s = 'x'.repeat(100000).repeat(4); return [s.replace(s, (m) => m).length, s.replace(s, '$&').length];`,

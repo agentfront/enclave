@@ -132,6 +132,8 @@ export class MemoryTracker {
   private allocationCount = 0;
   /** Whether this tracker has refused an allocation since it was started */
   private limitExceeded = false;
+  /** The first refusal since it was started */
+  private refusal: MemoryLimitError | undefined;
   private readonly config: MemoryTrackerConfig;
 
   constructor(config: Partial<MemoryTrackerConfig> = {}) {
@@ -151,6 +153,7 @@ export class MemoryTracker {
     this.peakTrackedBytes = 0;
     this.allocationCount = 0;
     this.limitExceeded = false;
+    this.refusal = undefined;
   }
 
   /**
@@ -159,6 +162,11 @@ export class MemoryTracker {
    */
   hasExceededLimit(): boolean {
     return this.limitExceeded;
+  }
+
+  /** The error of the first allocation this tracker refused since it was started, if any. */
+  getRefusal(): MemoryLimitError | undefined {
+    return this.refusal;
   }
 
   /**
@@ -176,10 +184,12 @@ export class MemoryTracker {
     if (typeof bytes !== 'number' || Number.isNaN(bytes)) {
       if (this.config.memoryLimit > 0) {
         this.limitExceeded = true;
-        throw new MemoryLimitError(
-          'Memory limit exceeded: allocation size is not a number',
-          this.trackedBytes,
-          this.config.memoryLimit,
+        throw this.refused(
+          new MemoryLimitError(
+            'Memory limit exceeded: allocation size is not a number',
+            this.trackedBytes,
+            this.config.memoryLimit,
+          ),
         );
       }
       return;
@@ -196,14 +206,22 @@ export class MemoryTracker {
     // Check limit (0 = unlimited)
     if (this.config.memoryLimit > 0 && this.trackedBytes > this.config.memoryLimit) {
       this.limitExceeded = true;
-      throw new MemoryLimitError(
-        `Memory limit exceeded: ${this.formatBytes(this.trackedBytes)} used > ${this.formatBytes(
+      throw this.refused(
+        new MemoryLimitError(
+          `Memory limit exceeded: ${this.formatBytes(this.trackedBytes)} used > ${this.formatBytes(
+            this.config.memoryLimit,
+          )} limit`,
+          this.trackedBytes,
           this.config.memoryLimit,
-        )} limit`,
-        this.trackedBytes,
-        this.config.memoryLimit,
+        ),
       );
     }
+  }
+
+  /** Keeps the first refusal of a run and returns the one given */
+  private refused(error: MemoryLimitError): MemoryLimitError {
+    if (this.refusal === undefined) this.refusal = error;
+    return error;
   }
 
   /**

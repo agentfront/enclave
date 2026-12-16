@@ -144,7 +144,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
   /** Rule 1: an array of that many elements is not made. */
   function checkLength(length, label) {
-    if (limited && typeof length === 'number' && length * BYTES > memoryLimit) refuse(label, length * BYTES);
+    if (limited && typeof length === 'number' && length * BYTES + pending > memoryLimit) refuse(label, length * BYTES);
   }
 
   /** Rule 2: that many elements were added. */
@@ -456,7 +456,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
   /** Rule 1, for a text: that many characters are not made. */
   function checkText(characters, label) {
-    if (limited && characters * 2 > memoryLimit) refuse(label, characters * 2);
+    if (limited && characters * 2 + pending > memoryLimit) refuse(label, characters * 2);
   }
 
   function patch(holder, name, make) {
@@ -1421,6 +1421,14 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       enumerable: false
     });
   }
+
+  // For the host, at the end of a run: what is still pending is charged, so the run's total and its limit include it
+  return function chargePending() {
+    if (!limited || pending === 0) return;
+    var bytes = pending;
+    pending = 0;
+    track(bytes);
+  };
 })(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
 `.trim();
 }

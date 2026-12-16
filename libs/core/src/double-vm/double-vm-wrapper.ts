@@ -143,6 +143,24 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
       }
 
+      // The memory limit holds for the whole run: one refused allocation fails it, also where the script caught the error
+      if (memoryTracker?.hasExceededLimit() === true) {
+        const refusal = memoryTracker.getRefusal();
+        return {
+          success: false,
+          error: {
+            name: 'MemoryLimitError',
+            message: refusal?.message ?? 'Memory limit exceeded',
+            code: 'MEMORY_LIMIT_EXCEEDED',
+            data: {
+              usedBytes: refusal?.usedBytes ?? memoryTracker.getSnapshot().trackedBytes,
+              limitBytes: refusal?.limitBytes ?? config.memoryLimit ?? 0,
+            },
+          },
+          stats,
+        };
+      }
+
       // STRICT/SECURE: Fail closed on recorded policy violations even if user code caught them.
       if (isStrictOrSecure && policyViolation.type) {
         return {

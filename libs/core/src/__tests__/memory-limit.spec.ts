@@ -86,6 +86,21 @@ describe('MemoryTracker', () => {
       }
     });
 
+    it('keeps the first refusal of a run until the next start', () => {
+      const tracker = new MemoryTracker({ memoryLimit: 1000 });
+      tracker.start();
+      expect(tracker.getRefusal()).toBeUndefined();
+
+      tracker.track(800);
+      expect(() => tracker.track(300)).toThrow(MemoryLimitError);
+      expect(() => tracker.track(5000)).toThrow(MemoryLimitError);
+      expect(tracker.getRefusal()?.usedBytes).toBe(1100);
+      expect(tracker.getRefusal()?.limitBytes).toBe(1000);
+
+      tracker.start();
+      expect(tracker.getRefusal()).toBeUndefined();
+    });
+
     it('should not throw when limit is 0 (unlimited)', () => {
       const tracker = new MemoryTracker({ memoryLimit: 0 });
       tracker.start();

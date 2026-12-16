@@ -3583,7 +3583,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
   // without a memory limit the helpers count nothing.
-  new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
+  // Charges what the accounting still holds back, once the script is over
+  var __ag_chargePending = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
 
@@ -4167,6 +4168,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   } finally {
     // The execution is over, whichever way: nothing the script left behind runs on from here
     try { __ag_endDeadlineChecks(); } catch (e) { /* the realm is gone */ }
+    // What is still pending counts toward the limit and the run's usage; a refusal is recorded by the host's tracker
+    try { if (typeof __ag_chargePending === 'function') __ag_chargePending(); } catch (e) { /* recorded by the tracker */ }
   }
 
   return result;
