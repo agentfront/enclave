@@ -143,6 +143,15 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
     it('refuse text larger than the memory limit', async () => {
       await refused(`return encodeURI('\u4e2d'.repeat(100000)).length;`);
     });
+
+    it('answer a surrogate without its pair with URIError, also on a long text', async () => {
+      const result = await run(`return encodeURIComponent('\ud800'.repeat(100000)).length;`, {
+        memoryLimit: 1024 * 1024,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error?.name).toBe('URIError');
+      expect(result.error?.message).toBe('URI malformed');
+    });
   });
   describe('concat, normalize and the case conversions', () => {
     it('return the same text as before', async () => {

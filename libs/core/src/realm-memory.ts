@@ -1253,6 +1253,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       }
       return false;
     }
+    var URIErrorCtor = URIError;
+    // The length of the encoded text; a surrogate without its pair is the built-in's URIError, as it cannot be encoded
     function encodedLength(text, extra) {
       var length = 0;
       for (var i = 0; i < text.length; i++) {
@@ -1263,7 +1265,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         else if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
           length += 12;
           i++;
-        } else length += 9;
+        } else if (code >= 0xd800 && code <= 0xdfff) throw new URIErrorCtor('URI malformed');
+        else length += 9;
       }
       return length;
     }

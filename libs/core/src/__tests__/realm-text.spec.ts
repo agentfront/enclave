@@ -18,6 +18,12 @@ function createRealm(memoryLimit: number): vm.Context {
       encodeURIComponent: encodeURIComponent,
       escape: escape,
     };
+    // Calls of the built-in encoders that reach them through the accounting
+    globalThis.encoderCalls = { encodeURI: 0, encodeURIComponent: 0, escape: 0 };
+    ['encodeURI', 'encodeURIComponent', 'escape'].forEach(function (name) {
+      var builtIn = globalThis[name];
+      globalThis[name] = function (value) { encoderCalls[name]++; return builtIn(value); };
+    });
     globalThis.charged = 0;
     globalThis.__host_memory_track__ = function (bytes) {
       charged += bytes;
@@ -312,14 +318,31 @@ describe('encodeURI, encodeURIComponent and escape in a realm with memory accoun
   });
 
   it.each(['encodeURI', 'encodeURIComponent', 'escape'])(
-    '%s refuses text larger than the memory limit, before it is made',
+    '%s refuses text larger than the memory limit without calling the built-in, and calls it for text that fits',
     (name) => {
       const context = createRealm(1024 * 1024);
       const result = vm.runInContext(
-        `var made = false; try { ${name}("\\u4e2d".repeat(100000)); made = true; } catch (e) { e.message + ' ' + made; }`,
+        `try { ${name}("\\u4e2d".repeat(100000)); 'made'; } catch (e) { e.message; }`,
         context,
       );
-      expect(result).toMatch(/would exceed memory limit false|Memory limit exceeded.* false/);
+      expect(result).toMatch(/would exceed memory limit|Memory limit exceeded/);
+      expect(vm.runInContext(`encoderCalls.${name}`, context)).toBe(0);
+      // Measured too, and within the limit: a fresh run, as the refusal used the first one's budget
+      const fresh = createRealm(1024 * 1024);
+      const fits = vm.runInContext(`${name}("\\u4e2d".repeat(50000)).length`, fresh);
+      expect(fits).toBe(name === 'escape' ? 300000 : 450000);
+      expect(vm.runInContext(`encoderCalls.${name}`, fresh)).toBe(1);
+    },
+  );
+
+  it.each(['encodeURI', 'encodeURIComponent'])(
+    '%s answers a surrogate without its pair with the URIError of the built-in, also past the limit',
+    (name) => {
+      const context = createRealm(100);
+      const setup = 'var text = "\\ud800\\ud800\\ud800\\ud800\\ud800\\ud800";';
+      const expected = outcome(context, setup, `native.${name}(text)`);
+      expect(expected).toBe('error URIError: URI malformed');
+      expect(outcome(context, setup, `${name}(text)`)).toBe(expected);
     },
   );
 });
