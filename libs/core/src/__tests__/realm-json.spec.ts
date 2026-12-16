@@ -3,6 +3,7 @@
  */
 
 import * as vm from 'vm';
+import { types as utilTypes } from 'util';
 import { realmJsonSource, MAX_JSON_TEXT_BYTES } from '../realm-json';
 
 interface Outcome {
@@ -11,13 +12,26 @@ interface Outcome {
   log?: string[];
 }
 
-/** A realm with the built-in kept as `nativeStringify` and the realm's JSON.stringify installed over it. */
-function createRealm(memoryLimit: number, options: { tick?: boolean } = {}): vm.Context {
+/**
+ * A realm with the built-in kept as `nativeStringify` and the realm's JSON.stringify installed over it. `boxed` gives it the
+ * host's check for boxed primitives; `charged` starts with what earlier operations used; `quoted` records the longest text
+ * the built-in was asked to quote after install.
+ */
+function createRealm(
+  memoryLimit: number,
+  options: { tick?: boolean; boxed?: boolean; used?: number } = {},
+): vm.Context {
   const context = vm.createContext({});
+  if (options.boxed) context['__host_is_boxed__'] = (value: unknown): boolean => utilTypes.isBoxedPrimitive(value);
   vm.runInContext(
     `
     globalThis.nativeStringify = JSON.stringify;
-    globalThis.charged = [];
+    globalThis.longestQuoted = 0;
+    JSON.stringify = function (value) {
+      if (typeof value === 'string' && value.length > longestQuoted) longestQuoted = value.length;
+      return nativeStringify.apply(undefined, arguments);
+    };
+    globalThis.charged = [${options.used ?? ''}];
     globalThis.ticks = 0;
     globalThis.__host_memory_track__ = function (bytes) {
       charged.push(bytes);
@@ -34,6 +48,7 @@ function createRealm(memoryLimit: number, options: { tick?: boolean } = {}): vm.
     context,
   );
   vm.runInContext(realmJsonSource(memoryLimit), context);
+  vm.runInContext('longestQuoted = 0;', context);
   return context;
 }
 
@@ -122,8 +137,11 @@ const corpus: Array<[string, string]> = [
   ],
 ];
 
-describe('JSON.stringify in the realm', () => {
-  const context = createRealm(64 * 1024 * 1024);
+describe.each([
+  ['with the host check for boxed primitives', true],
+  ['with the slot checks of the realm', false],
+])('JSON.stringify in the realm (%s)', (_how, boxed) => {
+  const context = createRealm(64 * 1024 * 1024, { boxed });
 
   describe('writes the same text as the built-in', () => {
     it.each(corpus)('%s', (_name, body) => {
@@ -238,6 +256,29 @@ describe('JSON.stringify in the realm', () => {
     });
   });
 
+  it('reads no Symbol.toStringTag, like the built-in', () => {
+    const [native, realm] = both(
+      context,
+      `var tagged = { a: 1 };
+       Object.defineProperty(tagged, Symbol.toStringTag, { get: function () { log.push('tag'); return 'Tagged'; } });
+       var proto = Object.create({}, { [Symbol.toStringTag]: { get: function () { log.push('inherited'); throw new Error('read'); } } });
+       proto.b = 2;
+       return { tagged: tagged, inherited: proto, list: [tagged] };`,
+    );
+    expect(native.log).toEqual([]);
+    expect(realm).toEqual(native);
+  });
+
+  it('writes a boxed primitive whose tag says otherwise as its value', () => {
+    const [native, realm] = both(
+      context,
+      `var n = new Number(5); Object.defineProperty(n, Symbol.toStringTag, { value: 'Object' });
+       var s = new String('s'); Object.setPrototypeOf(s, Object.prototype);
+       return [n, s, new Boolean(false), Object(1n) === undefined];`,
+    );
+    expect(realm).toEqual(native);
+  });
+
   describe('errors', () => {
     it('throws a TypeError for a cycle, with the message of the built-in', () => {
       const result = vm.runInContext(
@@ -312,6 +353,62 @@ describe('JSON.stringify output counts toward memoryLimit', () => {
     expect(result).toBe('MEMORY_LIMIT_EXCEEDED');
   });
 
+  it('measures a long text against what the run has left, before it is quoted', () => {
+    const context = createRealm(LIMIT, { used: 1000000 });
+    for (const text of ['"x".repeat(50000)', '"\\n".repeat(30000)']) {
+      const result = vm.runInContext(`try { JSON.stringify([${text}]); "written"; } catch (e) { e.code; }`, context);
+      expect(result).toBe('MEMORY_LIMIT_EXCEEDED');
+    }
+    expect(vm.runInContext('longestQuoted', context)).toBe(0);
+  });
+
+  it('measures a long key the same way', () => {
+    const context = createRealm(LIMIT, { used: 1000000 });
+    const result = vm.runInContext(
+      'var o = {}; o["k".repeat(40000)] = 1; try { JSON.stringify(o); "written"; } catch (e) { e.code; }',
+      context,
+    );
+    expect(result).toBe('MEMORY_LIMIT_EXCEEDED');
+    expect(vm.runInContext('longestQuoted', context)).toBe(0);
+  });
+
+  it('charges the text written before a getter throws, and throws the getter error', () => {
+    const context = createRealm(LIMIT);
+    const result = vm.runInContext(
+      `var o = { a: "x".repeat(2000) };
+       Object.defineProperty(o, 'b', { enumerable: true, get: function () { throw new Error('from the getter'); } });
+       try { JSON.stringify(o); 'written'; } catch (e) { e.message; }`,
+      context,
+    );
+    expect(result).toBe('from the getter');
+    const charged = vm.runInContext('charged.reduce(function (a, b) { return a + b; }, 0)', context);
+    // '{', the key and the quoted text: what was written before the throw
+    expect(charged).toBe(('{"a":'.length + 2002) * 2);
+  });
+
+  it('answers a throw past the budget with the memory-limit error', () => {
+    const context = createRealm(LIMIT, { used: LIMIT - 1000 });
+    const result = vm.runInContext(
+      `var o = { a: "x".repeat(900) };
+       Object.defineProperty(o, 'b', { enumerable: true, get: function () { throw new Error('from the getter'); } });
+       try { JSON.stringify(o); 'written'; } catch (e) { e.code || e.message; }`,
+      context,
+    );
+    expect(result).toBe('MEMORY_LIMIT_EXCEEDED');
+  });
+
+  it('uses the memory-limit error when the limit is exactly the cap', () => {
+    const context = createRealm(MAX_JSON_TEXT_BYTES);
+    const result = vm.runInContext(
+      `var s = "z".repeat(1024 * 1024);
+       var wide = [];
+       for (var i = 0; i < 17; i++) wide.push(s);
+       try { JSON.stringify(wide); 'written'; } catch (e) { e.code; }`,
+      context,
+    );
+    expect(result).toBe('MEMORY_LIMIT_EXCEEDED');
+  });
+
   it('caps the text at the interpreter limit when there is no memory limit', () => {
     const context = createRealm(0);
     const result = vm.runInContext(
@@ -325,6 +422,19 @@ describe('JSON.stringify output counts toward memoryLimit', () => {
       `RangeError: JSON.stringify would produce more than ${MAX_JSON_TEXT_BYTES / 1024 / 1024}MB of text`,
     );
     expect(vm.runInContext('charged.length', context)).toBe(0);
+  });
+
+  it('checks the deadline while it measures one long text', () => {
+    const context = createRealm(0, { tick: true });
+    const ticks = vm.runInContext('JSON.stringify("\\n".repeat(100000)).length; ticks', context);
+    expect(ticks).toBeGreaterThanOrEqual(100000 / 256 - 1);
+    vm.runInContext('globalThis.expired = true; ticks = 0; longestQuoted = 0;', context);
+    const result = vm.runInContext(
+      'try { JSON.stringify("\\n".repeat(100000)); "written"; } catch (e) { e; }',
+      context,
+    );
+    expect(result).toBe('Script execution timed out');
+    expect(vm.runInContext('longestQuoted', context)).toBe(0);
   });
 
   it('checks the deadline while it writes', () => {

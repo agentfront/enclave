@@ -9,6 +9,7 @@
  */
 
 import * as vm from 'vm';
+import { types as utilTypes } from 'util';
 import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel } from '../types';
 import { sanitizeValue, checkSerializedSize } from '../value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from '../bounded-json';
@@ -398,6 +399,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
         configurable: true,
       });
     }
+
+    // Whether a value is a Number, String, Boolean, BigInt or Symbol object, from its internal slot alone
+    Object.defineProperty(parentContext, '__host_isBoxedPrimitive__', {
+      value: (value: unknown): boolean => utilTypes.isBoxedPrimitive(value),
+      writable: false,
+      configurable: true,
+    });
 
     for (const [name, read] of [
       ['__host_clock__', executionContext.clock],

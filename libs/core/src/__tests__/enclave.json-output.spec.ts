@@ -151,4 +151,16 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     expect(result.error).toBeUndefined();
     expect(received).toBe(300000);
   });
+  it('counts the text written before a member throws', async () => {
+    const result = await run(
+      `const o = { a: 'x'.repeat(2000), get b() { throw new Error('from the getter'); } };
+       let message = '';
+       try { JSON.stringify(o); } catch (e) { message = e.message; }
+       return message;`,
+      { validate: false, memoryLimit: 1024 * 1024 },
+    );
+    expect(result.value).toBe('from the getter');
+    // The repeat and the text written before the throw
+    expect(result.stats.memoryUsage).toBeGreaterThanOrEqual(2000 * 2 + 2007 * 2);
+  });
 });

@@ -1284,6 +1284,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
+    const hostIsBoxedPrimitive = typeof __host_isBoxedPrimitive__ === 'function' ? __host_isBoxedPrimitive__ : null;
     // What a method of a host function answers in place of the function's source text, or
     // undefined for a method that does not answer with it.
     const hostFunctionText = typeof __host_functionText__ === 'function' ? __host_functionText__ : function() { return undefined; };
@@ -1308,6 +1309,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_isBoxedPrimitive__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_functionText__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_consoleSink__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_clock__; } catch (e) { /* ignore */ }
@@ -3565,9 +3567,18 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   })();
 
   // JSON.stringify writes its text within the memory budget (see ../realm-json)
+  if (hostIsBoxedPrimitive !== null) {
+    Object.defineProperty(innerContext, '__host_is_boxed__', {
+      value: __ag_innerMembrane.wrap(hostIsBoxedPrimitive, false),
+      writable: false,
+      configurable: true,
+      enumerable: false
+    });
+  }
   new vm.Script(${JSON.stringify(realmJsonSource(memoryLimit))}, {
     filename: 'inner-json.js'
   }).runInContext(innerContext);
+  try { delete innerContext['__host_is_boxed__']; } catch (e) { /* ignore */ }
 
   // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
   // helpers the transformed code calls around an array literal with spreads are defined. Always:

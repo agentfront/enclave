@@ -16,21 +16,26 @@ export const JSON_CHARGE_CHARS = 8192;
 /** Members written between two deadline checks. */
 export const JSON_MEMBERS_PER_TICK = 32;
 
+/** Chars of one string scanned between two deadline checks. */
+export const JSON_CHARS_PER_TICK = 256;
+
+/** Strings at least this long are measured, and their size charged, before they are quoted. */
+export const JSON_MEASURED_CHARS = 1024;
+
 /**
- * Source that replaces the realm's `JSON.stringify` with one that writes the same text within its budget; run it after `__safe_tick` and `__host_memory_track__` are defined.
+ * Source that replaces the realm's `JSON.stringify` with one that writes the same text within its budget; run it after `__safe_tick`, `__host_memory_track__` and `__host_is_boxed__` are defined.
  *
  * @param memoryLimit The execution's memory limit in bytes, 0 for none
  */
 export function realmJsonSource(memoryLimit: number): string {
   return `
-(function (memoryLimit, track, tick) {
+(function (memoryLimit, track, tick, isBoxed) {
   'use strict';
   var apply = Reflect.apply;
   var isArray = Array.isArray;
   var keysOf = Object.keys;
   var objectCreate = Object.create;
   var defineProperty = Object.defineProperty;
-  var objectToString = Object.prototype.toString;
   var numberValueOf = Number.prototype.valueOf;
   var stringValueOf = String.prototype.valueOf;
   var booleanValueOf = Boolean.prototype.valueOf;
@@ -42,13 +47,18 @@ export function realmJsonSource(memoryLimit: number): string {
   var RangeErrorCtor = RangeError;
   var json = JSON;
   var quoteText = json.stringify;
+  var regExpExec = RegExp.prototype.exec;
+  // A char JSON.stringify writes as an escape: a quote, a backslash, a control char or a surrogate
+  var ESCAPED = /["\\\\\\u0000-\\u001f\\ud800-\\udfff]/;
   var MAX_SAFE_INTEGER = 9007199254740991;
   var CHARGE_CHARS = ${JSON_CHARGE_CHARS};
   var MEMBERS_PER_TICK = ${JSON_MEMBERS_PER_TICK};
+  var CHARS_PER_TICK = ${JSON_CHARS_PER_TICK};
+  var MEASURED_CHARS = ${JSON_MEASURED_CHARS};
   var CAP_CHARS = ${MAX_JSON_TEXT_BYTES / 2};
   var limited = memoryLimit > 0 && typeof track === 'function';
   // The budget of one call: the memory limit, and never more than the cap
-  var limitBinds = limited && memoryLimit / 2 < CAP_CHARS;
+  var limitBinds = limited && memoryLimit / 2 <= CAP_CHARS;
   var maxChars = limitBinds ? (memoryLimit - (memoryLimit % 2)) / 2 : CAP_CHARS;
   var SPACES = '          ';
 
@@ -107,10 +117,11 @@ export function realmJsonSource(memoryLimit: number): string {
     state.out += indent;
   }
 
-  // The length of the quoted text, counted the way JSON.stringify escapes it
+  // The length of the quoted text, counted the way JSON.stringify escapes it; a long scan checks the deadline
   function quotedLength(text) {
     var length = 2;
     for (var i = 0; i < text.length; i++) {
+      if (i % CHARS_PER_TICK === CHARS_PER_TICK - 1 && tick !== null) tick();
       var code = apply(charCodeAt, text, [i]);
       if (code === 0x22 || code === 0x5c) length += 2;
       else if (code < 0x20) length += (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) ? 2 : 6;
@@ -126,15 +137,22 @@ export function realmJsonSource(memoryLimit: number): string {
     return length;
   }
 
+  // The exact length of a long text once quoted: its length and the quotes, unless it has a char to escape
+  function measuredLength(text) {
+    return apply(regExpExec, ESCAPED, [text]) === null ? text.length + 2 : quotedLength(text);
+  }
+
   function emitQuoted(state, text) {
-    var room = maxChars - state.used;
-    if (text.length + 2 > room) reserve(state, text.length + 2);
-    // An escape writes at most six chars for one: a text that could pass the budget is counted before it is quoted
-    var counted = text.length * 6 + 2 > room;
-    if (counted) reserve(state, quotedLength(text));
-    var quoted = quoteText(text);
-    if (!counted) reserve(state, quoted.length);
-    state.out += quoted;
+    if (text.length < MEASURED_CHARS) {
+      var short = quoteText(text);
+      reserve(state, short.length);
+      state.out += short;
+      return;
+    }
+    // A long text is measured and charged first: the run's budget sees it before it is quoted
+    reserve(state, measuredLength(text));
+    if (limited) charge(state);
+    state.out += quoteText(text);
   }
 
   function tickMember(state) {
@@ -144,11 +162,10 @@ export function realmJsonSource(memoryLimit: number): string {
     }
   }
 
-  // The kind of a boxed primitive, read from its internal slot as JSON.stringify reads it
+  // The kind of a boxed primitive, read from its internal slot as JSON.stringify reads it; no property of the value is read
   function unbox(value) {
     if (isArray(value)) return value;
-    var tag = apply(objectToString, value, []);
-    if (tag === '[object Object]') return value;
+    if (isBoxed !== null && isBoxed(value) !== true) return value;
     if (hasSlot(numberValueOf, value)) return +value;
     if (hasSlot(stringValueOf, value)) return StringCtor(value);
     if (hasSlot(booleanValueOf, value)) return apply(booleanValueOf, value, []);
@@ -172,8 +189,15 @@ export function realmJsonSource(memoryLimit: number): string {
   function emitKey(state, key) {
     var prefix = state.prefixes[key];
     if (prefix === undefined) {
-      var room = maxChars - state.used;
-      if (key.length * 6 + 3 > room && quotedLength(key) + 1 > room) reserve(state, quotedLength(key) + 1);
+      // A long key is measured and charged first, like a long text
+      if (key.length >= MEASURED_CHARS) {
+        var keyLength = measuredLength(key) + (state.gap === '' ? 1 : 2);
+        reserve(state, keyLength);
+        if (limited) charge(state);
+        prefix = quoteText(key) + (state.gap === '' ? ':' : ': ');
+        state.out += prefix;
+        return;
+      }
       prefix = quoteText(key) + (state.gap === '' ? ':' : ': ');
       state.prefixes[key] = prefix;
     }
@@ -289,14 +313,20 @@ export function realmJsonSource(memoryLimit: number): string {
       state.gap = gapOf(space);
       var wrapper = {};
       defineProperty(wrapper, '', { value: value, writable: true, enumerable: true, configurable: true });
-      var root = resolve(state, wrapper, '', value);
-      if (!isWritten(root)) return undefined;
-      write(state, root, '');
+      try {
+        var root = resolve(state, wrapper, '', value);
+        if (!isWritten(root)) return undefined;
+        write(state, root, '');
+      } catch (error) {
+        // The text written before a throw is charged too; past the limit, the tracker's error is thrown instead
+        if (limited) charge(state);
+        throw error;
+      }
       if (limited) charge(state);
       return state.out;
     }
   };
   defineProperty(json, 'stringify', { value: methods.stringify, writable: true, enumerable: false, configurable: true });
-})(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null, (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : null);
+})(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null, (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : null, (typeof __host_is_boxed__ === 'function') ? __host_is_boxed__ : null);
 `.trim();
 }

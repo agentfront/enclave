@@ -8,6 +8,7 @@
  */
 
 import * as vm from 'vm';
+import { types as utilTypes } from 'util';
 import { compileSandboxScript, ReusableSandboxScript } from '../sandbox-script';
 import { REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel } from '../types';
@@ -1156,11 +1157,18 @@ export class VmAdapter implements SandboxAdapter {
         filename: 'json-native.js',
       }).runInContext(baseSandbox);
 
-      // JSON.stringify writes its text within the memory budget (see ../realm-json)
+      // JSON.stringify writes its text within the memory budget (see ../realm-json); it reads boxed primitives from their slots
+      Object.defineProperty(baseSandbox, '__host_is_boxed__', {
+        value: realmMembrane.wrap((value: unknown): boolean => utilTypes.isBoxedPrimitive(value), false),
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      });
       compileSandboxScript(
         realmJsonSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
         { filename: 'json.js' },
       ).runInContext(baseSandbox);
+      delete (baseSandbox as Record<string, unknown>)['__host_is_boxed__'];
 
       // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
       // helpers the transformed code calls around an array literal with spreads are defined.
