@@ -16,13 +16,14 @@ import type { SerializableParentValidationConfig, SerializableSuspiciousPattern 
 import type { SecurityLevel } from '../types';
 import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE } from '../global-function-gate';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
-import { CONSOLE_FACTORY_SOURCE } from '../console-handler';
+import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import { realmTickSource } from '../deadline-guard';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
 import { booleanLiteral, numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
+import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCall } from '../replayed-calls';
 
@@ -1283,6 +1284,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
+    const hostIsBoxedPrimitive = typeof __host_isBoxedPrimitive__ === 'function' ? __host_isBoxedPrimitive__ : null;
+    const hostReceiveRealmAccounting = typeof __host_receiveRealmAccounting__ === 'function' ? __host_receiveRealmAccounting__ : null;
     // What a method of a host function answers in place of the function's source text, or
     // undefined for a method that does not answer with it.
     const hostFunctionText = typeof __host_functionText__ === 'function' ? __host_functionText__ : function() { return undefined; };
@@ -1307,6 +1310,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_isBoxedPrimitive__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_receiveRealmAccounting__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_functionText__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_consoleSink__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_clock__; } catch (e) { /* ignore */ }
@@ -1366,6 +1371,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ObjectToLocaleString = Object.prototype.toLocaleString;
   const __ag_Promise = Promise;
   const __ag_JSONStringify = JSON.stringify;
+  const __ag_StringCharCodeAt = String.prototype.charCodeAt;
   const __ag_String = String;
   const __ag_StringValueOf = String.prototype.valueOf;
   const __ag_NumberValueOf = Number.prototype.valueOf;
@@ -1698,7 +1704,35 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       var rawMessage = __ag_ReflectGet(thrown, 'message');
       if (typeof rawMessage === 'string') message = rawMessage;
     } catch (e) { /* keep the default */ }
+    if (name === 'MemoryLimitError') {
+      var refusal = memoryRefusalOf(thrown, message);
+      if (refusal !== null) return refusal;
+    }
     return createSafeError(message, name);
+  }
+
+  // The tracker's refusal as the host hands it on: an inert copy that keeps its code and figures
+  function memoryRefusalOf(thrown, message) {
+    var code;
+    var usedBytes;
+    var limitBytes;
+    try {
+      code = __ag_ReflectGet(thrown, 'code');
+      usedBytes = __ag_ReflectGet(thrown, 'usedBytes');
+      limitBytes = __ag_ReflectGet(thrown, 'limitBytes');
+    } catch (e) {
+      return null;
+    }
+    if (code !== 'MEMORY_LIMIT_EXCEEDED') return null;
+    var refusal = __ag_objectCreate(null);
+    refusal.name = 'MemoryLimitError';
+    refusal.message = message;
+    refusal.code = code;
+    refusal.usedBytes = typeof usedBytes === 'number' ? usedBytes : 0;
+    refusal.limitBytes = typeof limitBytes === 'number' ? limitBytes : 0;
+    __ag_objectFreeze(refusal);
+    safeErrors.add(refusal);
+    return refusal;
   }
 
   /**
@@ -2804,6 +2838,25 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
   }
 
+  // The length of a text as JSON.stringify writes it, quotes and escapes included
+  function quotedLength(text) {
+    var length = 2;
+    for (var i = 0; i < text.length; i++) {
+      var code = __ag_ReflectApply(__ag_StringCharCodeAt, text, [i]);
+      if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) length += 2;
+      else if (code < 32) length += 6;
+      else if (code < 0xd800 || code > 0xdfff) length += 1;
+      else {
+        var next = code <= 0xdbff && i + 1 < text.length ? __ag_ReflectApply(__ag_StringCharCodeAt, text, [i + 1]) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          length += 2;
+          i++;
+        } else length += 6;
+      }
+    }
+    return length;
+  }
+
   /**
    * The JSON text of a value, given up as soon as it would be longer than limit bytes. A value
    * referenced many times is written as many times, so the text can be far longer than the value
@@ -2814,12 +2867,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * has bytes.
    */
   var TOO_LARGE = {};
+  // More members to visit than the limit has bytes: a tool request is refused, a console object is written as text
+  var TOO_MANY = {};
+  var textWithin = ${TEXT_WITHIN_SOURCE}(__ag_ArrayIsArray, __ag_String, WeakSet, __ag_objectCreate, TOO_LARGE);
   function stringifyWithin(value, limit) {
     var bytes = 0;
     var visits = 0;
     var root = true;
     return __ag_JSONStringify(value, function(key, member) {
-      if (++visits > limit) throw TOO_LARGE;
+      if (++visits > limit) throw TOO_MANY;
       // A String or Number object is written as what it converts to; converted here, the way
       // JSON.stringify converts it and once, so the count is of what is written.
       if (member !== null && typeof member === 'object') {
@@ -2833,11 +2889,20 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       else if (kind === 'boolean') added = member ? 4 : 5;
       else if (kind === 'object' || kind === 'bigint') added = member === null ? 4 : 2;
       else added = 0;
+      var keyed = false;
       if (!root) {
         // An element of an array is written, as null if nothing else; a member of an object
         // that is written has its key in front of it.
         if (__ag_ArrayIsArray(this)) added = added || 4;
-        else if (added > 0) added += key.length + 3;
+        else if (added > 0) {
+          added += key.length + 3;
+          keyed = true;
+        }
+      }
+      // Escapes only add: counted where the text may still fit, so the work stays in proportion to the limit
+      if (bytes + added <= limit) {
+        if (kind === 'string') added += quotedLength(member) - member.length - 2;
+        if (keyed) added += quotedLength(key) - key.length - 2;
       }
       root = false;
       bytes += added;
@@ -2880,7 +2945,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try {
       sanitizedArgs = JSON.parse(stringifyWithin(args, toolBridgeMaxPayloadBytes));
     } catch (e) {
-      if (e === TOO_LARGE) {
+      if (e === TOO_LARGE || e === TOO_MANY) {
         throw createSafeError('Tool request exceeds maximum size (' + toolBridgeMaxPayloadBytes + ' bytes)');
       }
       throw createSafeError('Tool arguments must be JSON-serializable');
@@ -3270,14 +3335,37 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (consoleStats.callCount > maxConsoleCalls) {
         throw createSafeError('Console call limit exceeded (max: ' + maxConsoleCalls + '). This limit prevents I/O flood attacks.');
       }
-      var output = Array.prototype.map.call(arguments, function(a) {
-        if (a === undefined) return 'undefined';
-        if (a === null) return 'null';
-        if (typeof a === 'object') {
-          try { return JSON.stringify(a); } catch (e) { return String(a); }
-        }
-        return String(a);
-      }).join(' ');
+      // The line is measured as it is built: an object is written within the room the limit leaves
+      var output = '';
+      for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        var text;
+        if (a === undefined) text = 'undefined';
+        else if (a === null) text = 'null';
+        else if (typeof a === 'object') {
+          var room = maxConsoleBytes - consoleStats.totalBytes - output.length - (i > 0 ? 1 : 0);
+          try {
+            if (room <= 0) throw TOO_LARGE;
+            try {
+              text = stringifyWithin(a, room);
+              if (text === undefined) text = '';
+            } catch (e) {
+              if (e === TOO_LARGE) throw e;
+              // An object JSON cannot write within the room is written as text, within the room too
+              text = textWithin(a, room);
+            }
+          } catch (e) {
+            // An object past the room ends the line; the check below then refuses it
+            if (e === TOO_LARGE) {
+              consoleStats.totalBytes = maxConsoleBytes + 1;
+              break;
+            }
+            throw e;
+          }
+        } else text = String(a);
+        output += (i > 0 ? ' ' : '') + text;
+        if (consoleStats.totalBytes + output.length > maxConsoleBytes) break;
+      }
       consoleStats.totalBytes += output.length;
       if (consoleStats.totalBytes > maxConsoleBytes) {
         throw createSafeError('Console output size limit exceeded (max: ' + maxConsoleBytes + ' bytes). This limit prevents I/O flood attacks.');
@@ -3298,10 +3386,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
   // With a consoleHandler, the script's console is built inside the inner realm and writes
   // (level, line) strings to the host sink instead of the host console.
+  // installHandlerConsole is evaluated before the realm's JSON.stringify is replaced (see below)
+  var installHandlerConsole;
   function createHandlerConsole() {
-    var installConsole = new vm.Script(${JSON.stringify(CONSOLE_FACTORY_SOURCE)}, {
-      filename: 'inner-console.js'
-    }).runInContext(innerContext);
+    var installConsole = installHandlerConsole;
     var writeToSink = createSecureProxy(function(level, line) { hostConsoleSink(level, line); });
     return installConsole(writeToSink, maxConsoleCalls, maxConsoleBytes);
   }
@@ -3546,12 +3634,35 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
   })();
 
+  // The handler console formats with the built-in JSON.stringify, on its own output limit, as in the single VM
+  if (hostConsoleSink) {
+    installHandlerConsole = new vm.Script(${JSON.stringify(CONSOLE_FACTORY_SOURCE)}, {
+      filename: 'inner-console.js'
+    }).runInContext(innerContext);
+  }
+
+  // JSON.stringify writes its text within the memory budget (see ../realm-json)
+  if (hostIsBoxedPrimitive !== null) {
+    Object.defineProperty(innerContext, '__host_is_boxed__', {
+      value: __ag_innerMembrane.wrap(hostIsBoxedPrimitive, false),
+      writable: false,
+      configurable: true,
+      enumerable: false
+    });
+  }
+  new vm.Script(${JSON.stringify(realmJsonSource(memoryLimit))}, {
+    filename: 'inner-json.js'
+  }).runInContext(innerContext);
+  try { delete innerContext['__host_is_boxed__']; } catch (e) { /* ignore */ }
+
   // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
   // without a memory limit the helpers count nothing.
-  new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
+  // The accounting goes to the host, which charges what it still holds back once the script is over
+  var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
+  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting);
 
   new vm.Script(${JSON.stringify(realmSafeGlobalsSource(memoryLimit))}, {
     filename: 'inner-safe-globals.js'

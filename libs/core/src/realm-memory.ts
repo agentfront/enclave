@@ -6,6 +6,11 @@
  * the one array operation. An array could otherwise grow without the limit seeing it, and a few
  * dozen doublings are enough to exhaust the host's heap.
  *
+ * The other methods that make text are counted here too: `split` by the elements it makes, and
+ * `replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`,
+ * `encodeURIComponent` and `escape` by the chars they add to their input. Of all but `normalize`
+ * and the case conversions, a result that could pass the limit is measured before it is made.
+ *
  * The source below is evaluated in the script's realm, after the string patches, while the
  * realm is still being set up. Three rules:
  *
@@ -127,6 +132,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
   // affordable, and what is pending is at most this much.
   var BATCH = 4096;
   var pending = 0;
+  // How often the tracker has refused an allocation in this run, as the host reports it
+  var refusals = 0;
 
   // A refusal goes through the tracker, which answers an amount over the limit with the
   // execution's memory-limit error; the RangeError is for a tracker that did not.
@@ -139,18 +146,39 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
   /** Rule 1: an array of that many elements is not made. */
   function checkLength(length, label) {
-    if (limited && typeof length === 'number' && length * BYTES > memoryLimit) refuse(label, length * BYTES);
+    if (limited && typeof length === 'number' && length * BYTES + pending > memoryLimit) refuse(label, length * BYTES);
   }
 
   /** Rule 2: that many elements were added. */
   function charge(elements) {
     if (!limited || !(elements > 0)) return;
-    pending += elements * BYTES;
-    if (pending >= BATCH) {
+    chargeBytes(elements * BYTES);
+  }
+
+  function chargeBytes(amount) {
+    pending += amount;
+    // From the second refusal on, every charge goes to the tracker at once, before what it charges is added
+    if (pending >= BATCH || refusals >= 2) {
       var bytes = pending;
       pending = 0;
       track(bytes);
     }
+  }
+
+  /** After a refusal: elements that would fill the batch, or any once the tracker refused twice, are refused before they are added. */
+  function beforeAdding(elements, label) {
+    if (!limited || refusals === 0 || !(elements > 0)) return;
+    var bytes = elements * BYTES;
+    if (refusals < 2 && pending + bytes < BATCH) return;
+    var total = pending + bytes;
+    pending = 0;
+    track(total);
+    throw new RangeErrorCtor(label + ' would exceed memory limit');
+  }
+
+  /** The chars a new text has beyond the text it was made from. */
+  function chargeGrowth(result, before) {
+    if (limited && typeof result === 'string' && result.length > before) chargeBytes((result.length - before) * 2);
   }
 
   function lengthOf(value) {
@@ -166,6 +194,11 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     if (number !== number) return 0;
     if (number === Infinity || number === -Infinity) return number;
     return number < 0 ? -((-number) - ((-number) % 1)) : number - (number % 1);
+  }
+
+  /** ToUint32 */
+  function toUint32(value) {
+    return (+value) >>> 0;
   }
 
   /** ToLength */
@@ -437,7 +470,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
   /** Rule 1, for a text: that many characters are not made. */
   function checkText(characters, label) {
-    if (limited && characters * 2 > memoryLimit) refuse(label, characters * 2);
+    if (limited && characters * 2 + pending > memoryLimit) refuse(label, characters * 2);
   }
 
   function patch(holder, name, make) {
@@ -525,6 +558,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           }
           if (!spread) {
             checkLength(count + 1, 'Array.concat');
+            beforeAdding(count + 1 - own, 'Array.concat');
             if (plain) {
               target[count] = item;
             } else {
@@ -536,6 +570,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           var length = toLength(item.length);
           checkLength(count + length, 'Array.concat');
           if (i < 0 && ownArray(item)) own = length;
+          beforeAdding(count + length - own, 'Array.concat');
           if (plain) {
             copySlots(target, count, item, length);
           } else {
@@ -558,7 +593,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     // with a list of its own, so the depth of the nesting is not the depth of a call stack, and
     // it stops at the limit: by the slots counted so far, and by the arrays entered (an array
     // of empty arrays has nothing to count and everything to visit).
-    function flatten(root, rootLength, levels, target, plain) {
+    function flatten(root, rootLength, levels, target, plain, own) {
       var budget = memoryLimit / BYTES;
       var slots = rootLength;
       var entered = 0;
@@ -595,6 +630,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           next[top] = 0;
           continue;
         }
+        beforeAdding(count + 1 - own, 'Array.flat');
         if (plain) {
           target[count] = item;
         } else {
@@ -613,8 +649,9 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         if (levels < 0) levels = 0;
         var ofKind = emptyOfKind(receiver);
         var target = ofKind === null ? [] : ofKind;
-        var count = flatten(receiver, length, levels, target, ofKind === null);
-        charge(count - (isArray(receiver) ? length : 0));
+        var own = isArray(receiver) ? length : 0;
+        var count = flatten(receiver, length, levels, target, ofKind === null, own);
+        charge(count - own);
         return target;
       };
     });
@@ -625,6 +662,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         var receiver = walked(this, 'Array.flatMap');
         if (receiver === null) return apply(original, this, arguments);
         var produced = 0;
+        var base = lengthOf(this);
         var result = apply(original, receiver, [function (value, index, array) {
           var item = apply(callback, this, [value, index, array]);
           if (isScriptProxy(item) && isArray(item)) {
@@ -632,13 +670,15 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
             var length = toLength(item.length);
             produced += length;
             checkLength(produced, 'Array.flatMap');
+            beforeAdding(produced - base, 'Array.flatMap');
             return snapshot(item, length, true);
           }
           produced += isArray(item) ? item.length : 1;
           checkLength(produced, 'Array.flatMap');
+          beforeAdding(produced - base, 'Array.flatMap');
           return item;
         }, thisArg]);
-        charge(lengthOf(result) - lengthOf(this));
+        charge(lengthOf(result) - base);
         return result;
       };
     });
@@ -710,6 +750,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         var result = apply(original, this === guardedArray ? ArrayCtor : this, [source, function (value, index) {
           produced++;
           if (produced * BYTES > memoryLimit) refuse('Array.from', produced * BYTES);
+          // A copy of an array is not counted; anything else is, and after a refusal it is refused before it is added
+          if (!isArray(items)) beforeAdding(produced, 'Array.from');
           return mapped ? apply(mapFn, this, [value, index]) : value;
         }, thisArg]);
         checkLength(lengthOf(result), 'Array.from');
@@ -1028,6 +1070,287 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         });
       })(padding[p]);
     }
+
+    // split: the built-in is given a limit of at most one element more than an array may hold, and what it makes is charged
+    var RegExpProto = typeof RegExp === 'function' ? RegExp.prototype : undefined;
+    var splitSymbol = Symbol.split;
+    var regExpSplit = RegExpProto !== undefined ? RegExpProto[splitSymbol] : undefined;
+
+    // A method a search value has for the operation (GetMethod), or undefined
+    function hookOf(value, symbol) {
+      if (value === null || value === undefined) return undefined;
+      var hook = value[symbol];
+      if (hook === null || hook === undefined) return undefined;
+      if (typeof hook !== 'function') throw new TypeErrorCtor(typeof hook + ' ' + (typeof hook === 'object' ? '' : StringCtor(hook)) + ' is not a function');
+      return hook;
+    }
+
+    patch(stringProto, 'split', function (previous) {
+      return function split(separator, limit) {
+        if (this === null || this === undefined) return apply(previous, this, arguments);
+        var most = (memoryLimit - (memoryLimit % BYTES)) / BYTES;
+        var splitter = hookOf(separator, splitSymbol);
+        // A separator's own split method gets the receiver and the limit as they are
+        if (splitter !== undefined && splitter !== regExpSplit) return apply(splitter, separator, [this, limit]);
+        // The order of the built-in: the receiver, then the limit, then the separator
+        var text = toText(this);
+        var wanted = limit === undefined ? 4294967295 : toUint32(limit);
+        var capped = wanted > most ? most + 1 : wanted;
+        var pieces;
+        if (splitter !== undefined) pieces = apply(regExpSplit, separator, [text, capped]);
+        else pieces = apply(previous, text, [separator === undefined ? undefined : toText(separator), capped]);
+        if (isArray(pieces)) {
+          checkLength(pieces.length, 'String.split');
+          charge(pieces.length);
+        }
+        return pieces;
+      };
+    });
+
+    // replace, replaceAll: the text they add is charged; a replacement that could pass the limit is written in a pass that counts it
+    var stringIndexOf = stringProto.indexOf;
+    var stringSlice = stringProto.slice;
+    var stringCharCodeAt = stringProto.charCodeAt;
+    var replaceSymbol = Symbol.replace;
+    var regExpReplace = typeof RegExp === 'function' ? RegExp.prototype[replaceSymbol] : undefined;
+
+    function dollarsIn(template) {
+      var count = 0;
+      for (var at = apply(stringIndexOf, template, ['$']); at !== -1; at = apply(stringIndexOf, template, ['$', at + 1])) count++;
+      return count;
+    }
+
+    // GetSubstitution of the language for one match, stopped as soon as the text would pass the limit
+    function substitute(matched, position, text, captures, groups, template, used, label) {
+      var piece = '';
+      var length = template.length;
+      var tail = position + matched.length;
+      for (var i = 0; i < length; i++) {
+        var code = apply(stringCharCodeAt, template, [i]);
+        var add;
+        if (code !== 36 || i + 1 >= length) add = template[i];
+        else {
+          var next = apply(stringCharCodeAt, template, [i + 1]);
+          if (next === 36) {
+            add = '$';
+            i++;
+          } else if (next === 38) {
+            add = matched;
+            i++;
+          } else if (next === 96) {
+            add = apply(stringSlice, text, [0, position]);
+            i++;
+          } else if (next === 39) {
+            add = tail >= text.length ? '' : apply(stringSlice, text, [tail]);
+            i++;
+          } else if (next >= 48 && next <= 57) {
+            var digits = 1;
+            var index = next - 48;
+            var after = i + 2 < length ? apply(stringCharCodeAt, template, [i + 2]) : -1;
+            if (after >= 48 && after <= 57) {
+              digits = 2;
+              index = index * 10 + (after - 48);
+            }
+            // A two-digit reference past the captures is one digit and a literal digit
+            if (digits === 2 && index > captures.length) {
+              digits = 1;
+              index = next - 48;
+            }
+            if (index >= 1 && index <= captures.length) add = captures[index - 1] === undefined ? '' : captures[index - 1];
+            else add = apply(stringSlice, template, [i, i + 1 + digits]);
+            i += digits;
+          } else if (next === 60) {
+            var close = groups === undefined ? -1 : apply(stringIndexOf, template, ['>', i]);
+            if (close === -1) {
+              add = '$<';
+              i++;
+            } else {
+              var capture = groups[apply(stringSlice, template, [i + 2, close])];
+              add = capture === undefined ? '' : toText(capture);
+              i = close;
+            }
+          } else add = '$';
+        }
+        checkText(used + piece.length + add.length, label);
+        piece += add;
+      }
+      return piece;
+    }
+
+    var matchSymbol = Symbol.match;
+    var regExpSource = RegExpProto !== undefined ? getOwnPropertyDescriptor(RegExpProto, 'source').get : undefined;
+
+    // IsRegExp of the language: Symbol.match when it is there, otherwise the internal slot
+    function isRegExp(value) {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+      var matcher = value[matchSymbol];
+      if (matcher !== undefined) return !!matcher;
+      if (regExpSource === undefined || value === RegExpProto) return false;
+      try {
+        apply(regExpSource, value, []);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function replacing(name, all) {
+      patch(stringProto, name, function (previous) {
+        return function (searchValue, replaceValue) {
+          if (this === null || this === undefined) return apply(previous, this, arguments);
+          var label = 'String.' + name;
+          if (all && isRegExp(searchValue)) {
+            var flags = searchValue.flags;
+            if (flags === null || flags === undefined) throw new TypeErrorCtor('String.prototype.replaceAll called on null or undefined');
+            if (apply(stringIndexOf, toText(flags), ['g']) === -1) throw new TypeErrorCtor('String.prototype.replaceAll called with a non-global RegExp argument');
+          }
+          var replacer = hookOf(searchValue, replaceSymbol);
+          // A search value's own replace method gets the receiver and the replacement as they are; its own steps are counted where they run
+          if (replacer !== undefined && replacer !== regExpReplace) return apply(replacer, searchValue, [this, replaceValue]);
+          // The order of the built-in: the receiver, then the search value, then the replacement
+          var text = toText(this);
+          var search = replacer !== undefined ? searchValue : toText(searchValue);
+          var functional = typeof replaceValue === 'function';
+          var template = functional ? undefined : toText(replaceValue);
+          var builtIn = replacer !== undefined ? regExpReplace : previous;
+          var receiver = replacer !== undefined ? searchValue : text;
+          var subject = replacer !== undefined ? text : search;
+          // The result so far: the text, less what the matches took, and what replaced them
+          var removed = 0;
+          var added = 0;
+          var result;
+          if (functional) {
+            // What the function returns is converted once and counted as it comes
+            result = apply(builtIn, receiver, [subject, function () {
+              removed += arguments[0].length;
+              var piece = toText(apply(replaceValue, undefined, arguments));
+              added += piece.length;
+              checkText(text.length - removed + added, label);
+              return piece;
+            }]);
+            chargeGrowth(result, text.length);
+            return result;
+          }
+          var matches = text.length + 1;
+          if (replacer === undefined) {
+            if (!all) matches = 1;
+            else if (search.length > 0) matches = (text.length - (text.length % search.length)) / search.length;
+          }
+          // Each match writes the template, and each $ in it at most the whole text
+          var most = text.length + matches * (template.length + dollarsIn(template) * text.length);
+          if (most * 2 <= memoryLimit) {
+            result = apply(builtIn, receiver, [subject, template]);
+            chargeGrowth(result, text.length);
+            return result;
+          }
+          result = apply(builtIn, receiver, [subject, function () {
+            var count = arguments.length;
+            var groups;
+            if (typeof arguments[count - 1] !== 'string') {
+              groups = arguments[count - 1];
+              count--;
+            }
+            var captures = [];
+            for (var c = 1; c < count - 2; c++) captures[c - 1] = arguments[c];
+            removed += arguments[0].length;
+            var piece = substitute(arguments[0], arguments[count - 2], text, captures, groups, template, text.length - removed + added, label);
+            added += piece.length;
+            return piece;
+          }]);
+          chargeGrowth(result, text.length);
+          return result;
+        };
+      });
+    }
+    replacing('replace', false);
+    replacing('replaceAll', true);
+
+    // encodeURI, encodeURIComponent, escape: several chars for one; a text that could pass the limit is counted first, and what is added is charged
+    var KEPT_BY_COMPONENT = "-_.!~*'()";
+    var KEPT_BY_URI = KEPT_BY_COMPONENT + ';/?:@&=+$,#';
+    var KEPT_BY_ESCAPE = '@*_+-./';
+    function keeps(code, extra) {
+      if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) return true;
+      for (var k = 0; k < extra.length; k++) {
+        if (apply(stringCharCodeAt, extra, [k]) === code) return true;
+      }
+      return false;
+    }
+    var URIErrorCtor = URIError;
+    // The length of the encoded text; a surrogate without its pair is the built-in's URIError, as it cannot be encoded
+    function encodedLength(text, extra) {
+      var length = 0;
+      for (var i = 0; i < text.length; i++) {
+        var code = apply(stringCharCodeAt, text, [i]);
+        var next = i + 1 < text.length ? apply(stringCharCodeAt, text, [i + 1]) : 0;
+        if (code < 0x80) length += keeps(code, extra) ? 1 : 3;
+        else if (code < 0x800) length += 6;
+        else if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+          length += 12;
+          i++;
+        } else if (code >= 0xd800 && code <= 0xdfff) throw new URIErrorCtor('URI malformed');
+        else length += 9;
+      }
+      return length;
+    }
+    function escapedLength(text) {
+      var length = 0;
+      for (var i = 0; i < text.length; i++) {
+        var code = apply(stringCharCodeAt, text, [i]);
+        length += code < 0x80 && keeps(code, KEPT_BY_ESCAPE) ? 1 : code < 0x100 ? 3 : 6;
+      }
+      return length;
+    }
+    function encoding(name, most, measure) {
+      if (typeof globalThis[name] !== 'function') return;
+      patch(globalThis, name, function (previous) {
+        return function (value) {
+          var text = toText(value);
+          if (text.length * most * 2 > memoryLimit) checkText(measure(text), name);
+          var result = apply(previous, undefined, [text]);
+          chargeGrowth(result, text.length);
+          return result;
+        };
+      });
+    }
+    encoding('encodeURI', 9, function (text) { return encodedLength(text, KEPT_BY_URI); });
+    encoding('encodeURIComponent', 9, function (text) { return encodedLength(text, KEPT_BY_COMPONENT); });
+    encoding('escape', 6, escapedLength);
+
+    // concat: the receiver and each argument are converted once, the length is checked before the text is made, and what is added is charged
+    patch(stringProto, 'concat', function (previous) {
+      return function concat() {
+        if (this === null || this === undefined) return apply(previous, this, arguments);
+        var first = toText(this);
+        var rest = [];
+        var total = first.length;
+        for (var i = 0; i < arguments.length; i++) {
+          var piece = toText(arguments[i]);
+          rest[i] = piece;
+          total += piece.length;
+          checkText(total, 'String.concat');
+        }
+        var result = apply(previous, first, rest);
+        chargeGrowth(result, first.length);
+        return result;
+      };
+    });
+
+    // normalize and the case conversions can write several chars for one: what they add is charged
+    var converting = ['normalize', 'toUpperCase', 'toLowerCase', 'toLocaleUpperCase', 'toLocaleLowerCase'];
+    for (var c = 0; c < converting.length; c++) {
+      (function (name) {
+        patch(stringProto, name, function (previous) {
+          return function () {
+            if (this === null || this === undefined) return apply(previous, this, arguments);
+            var text = toText(this);
+            var result = apply(previous, text, arguments);
+            chargeGrowth(result, text.length);
+            return result;
+          };
+        });
+      })(converting[c]);
+    }
   }
 
   // An array literal with spreads: [a, ...b, ...c] is compiled to
@@ -1121,6 +1444,19 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       enumerable: false
     });
   }
+
+  // For the host: the charge of what is pending at the end of a run, and the note that the tracker refused an allocation
+  return {
+    chargePending: function () {
+      if (!limited || pending === 0) return;
+      var bytes = pending;
+      pending = 0;
+      track(bytes);
+    },
+    noteRefusal: function (count) {
+      refusals = count;
+    }
+  };
 })(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
 `.trim();
 }
