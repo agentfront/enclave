@@ -120,8 +120,13 @@ export function realmJsonSource(memoryLimit: number): string {
   // The length of the quoted text, counted the way JSON.stringify escapes it; a long scan checks the deadline
   function quotedLength(text) {
     var length = 2;
+    // Counted in chars scanned: a surrogate pair moves i on by two
+    var untilTick = CHARS_PER_TICK;
     for (var i = 0; i < text.length; i++) {
-      if (i % CHARS_PER_TICK === CHARS_PER_TICK - 1 && tick !== null) tick();
+      if (i >= untilTick) {
+        untilTick = i + CHARS_PER_TICK;
+        if (tick !== null) tick();
+      }
       var code = apply(charCodeAt, text, [i]);
       if (code === 0x22 || code === 0x5c) length += 2;
       else if (code < 0x20) length += (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) ? 2 : 6;

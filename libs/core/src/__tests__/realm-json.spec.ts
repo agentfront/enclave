@@ -437,6 +437,17 @@ describe('JSON.stringify output counts toward memoryLimit', () => {
     expect(vm.runInContext('longestQuoted', context)).toBe(0);
   });
 
+  it('checks the deadline while it measures a long text of surrogate pairs', () => {
+    const context = createRealm(0, { tick: true });
+    // 100,000 pairs and a quote: the scan steps over two chars at a time
+    const code = 'JSON.stringify("\\ud83d\\ude00".repeat(100000) + "\\"").length';
+    vm.runInContext(code, context);
+    expect(vm.runInContext('ticks', context)).toBeGreaterThanOrEqual(200000 / 256 - 1);
+    vm.runInContext('globalThis.expired = true; ticks = 0;', context);
+    const result = vm.runInContext(`try { ${code}; "written"; } catch (e) { e; }`, context);
+    expect(result).toBe('Script execution timed out');
+  });
+
   it('checks the deadline while it writes', () => {
     const context = createRealm(0, { tick: true });
     vm.runInContext('globalThis.expired = true;', context);

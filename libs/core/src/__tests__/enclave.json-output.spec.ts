@@ -261,6 +261,24 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     expect(result.error?.message).toMatch(/^Memory limit exceeded/);
   });
 
+  it('stops at the deadline while it measures long texts of surrogate pairs', async () => {
+    const started = Date.now();
+    // After an await only the realm's own checks hold the deadline
+    const result = await run(
+      `
+      const text = '\\ud83d\\ude00'.repeat(Number('8000000')) + '"';
+      await 0;
+      let total = 0;
+      for (let i = 0; i < 20; i++) total += JSON.stringify(text).length;
+      return total;
+    `,
+      { memoryLimit: 0, timeout: 100 },
+    );
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toMatch(/timed out/);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
   describe('a result read by the host', () => {
     // Getters are written by scripts that run without validation and transformation
     const RUNTIME_ONLY = { memoryLimit: 1024 * 1024, validate: false, transform: false };
