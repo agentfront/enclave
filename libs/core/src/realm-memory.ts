@@ -1154,42 +1154,73 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       return piece;
     }
 
+    var matchSymbol = Symbol.match;
+    var regExpSource = RegExpProto !== undefined ? getOwnPropertyDescriptor(RegExpProto, 'source').get : undefined;
+
+    // IsRegExp of the language: Symbol.match when it is there, otherwise the internal slot
+    function isRegExp(value) {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+      var matcher = value[matchSymbol];
+      if (matcher !== undefined) return !!matcher;
+      if (regExpSource === undefined || value === RegExpProto) return false;
+      try {
+        apply(regExpSource, value, []);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
     function replacing(name, all) {
       patch(stringProto, name, function (previous) {
         return function (searchValue, replaceValue) {
           if (this === null || this === undefined) return apply(previous, this, arguments);
-          var text = toText(this);
           var label = 'String.' + name;
+          if (all && isRegExp(searchValue)) {
+            var flags = searchValue.flags;
+            if (flags === null || flags === undefined) throw new TypeErrorCtor('String.prototype.replaceAll called on null or undefined');
+            if (apply(stringIndexOf, toText(flags), ['g']) === -1) throw new TypeErrorCtor('String.prototype.replaceAll called with a non-global RegExp argument');
+          }
+          var replacer = hookOf(searchValue, replaceSymbol);
+          // A search value's own replace method gets the receiver and the replacement as they are; its own steps are counted where they run
+          if (replacer !== undefined && replacer !== regExpReplace) return apply(replacer, searchValue, [this, replaceValue]);
+          // The order of the built-in: the receiver, then the search value, then the replacement
+          var text = toText(this);
+          var search = replacer !== undefined ? searchValue : toText(searchValue);
+          var functional = typeof replaceValue === 'function';
+          var template = functional ? undefined : toText(replaceValue);
+          var builtIn = replacer !== undefined ? regExpReplace : previous;
+          var receiver = replacer !== undefined ? searchValue : text;
+          var subject = replacer !== undefined ? text : search;
+          // The result so far: the text, less what the matches took, and what replaced them
+          var removed = 0;
           var added = 0;
           var result;
-          if (typeof replaceValue === 'function') {
+          if (functional) {
             // What the function returns is converted once and counted as it comes
-            result = apply(previous, text, [searchValue, function () {
+            result = apply(builtIn, receiver, [subject, function () {
+              removed += arguments[0].length;
               var piece = toText(apply(replaceValue, undefined, arguments));
               added += piece.length;
-              checkText(text.length + added, label);
+              checkText(text.length - removed + added, label);
               return piece;
             }]);
             chargeGrowth(result, text.length);
             return result;
           }
-          var template = toText(replaceValue);
-          var searchIsText = searchValue === null || (typeof searchValue !== 'object' && typeof searchValue !== 'function');
           var matches = text.length + 1;
-          if (searchIsText) {
-            var searchLength = toText(searchValue).length;
+          if (replacer === undefined) {
             if (!all) matches = 1;
-            else if (searchLength > 0) matches = (text.length - (text.length % searchLength)) / searchLength;
+            else if (search.length > 0) matches = (text.length - (text.length % search.length)) / search.length;
           }
           // Each match writes the template, and each $ in it at most the whole text
           var most = text.length + matches * (template.length + dollarsIn(template) * text.length);
-          var builtIn = searchIsText || (regExpReplace !== undefined && most * 2 > memoryLimit && searchValue[replaceSymbol] === regExpReplace);
-          if (most * 2 <= memoryLimit || !builtIn) {
-            result = apply(previous, text, [searchValue, template]);
+          if (most * 2 <= memoryLimit) {
+            result = apply(builtIn, receiver, [subject, template]);
             chargeGrowth(result, text.length);
             return result;
           }
-          result = apply(previous, text, [searchValue, function () {
+          result = apply(builtIn, receiver, [subject, function () {
             var count = arguments.length;
             var groups;
             if (typeof arguments[count - 1] !== 'string') {
@@ -1198,7 +1229,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
             }
             var captures = [];
             for (var c = 1; c < count - 2; c++) captures[c - 1] = arguments[c];
-            var piece = substitute(arguments[0], arguments[count - 2], text, captures, groups, template, text.length + added, label);
+            removed += arguments[0].length;
+            var piece = substitute(arguments[0], arguments[count - 2], text, captures, groups, template, text.length - removed + added, label);
             added += piece.length;
             return piece;
           }]);

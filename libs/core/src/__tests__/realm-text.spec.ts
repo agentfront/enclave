@@ -161,7 +161,7 @@ describe('replace and replaceAll in a realm with memory accounting', () => {
   });
 });
 
-describe('split calls and converts like the built-in', () => {
+describe('split, replace and replaceAll call and convert like the built-ins', () => {
   // Each case returns what the method answered and the order in which code of the script ran; METHOD is the method called
   const cases: Array<[string, string, string]> = [
     [
@@ -179,6 +179,42 @@ describe('split calls and converts like the built-in', () => {
       'split',
       'var state = "old"; var receiver = { toString: function () { log.push("receiver"); return state; } }; var limit = { valueOf: function () { log.push("limit"); state = "new"; return 5; } }; var sep = { toString: function () { log.push("separator"); return "-"; } }; return [METHOD.call(receiver, sep, limit), log];',
     ],
+    [
+      'a search value with its own replace method gets the receiver and the replacement as they are',
+      'replace',
+      'var receiver = { toString: function () { log.push("receiver"); return "abc"; } }; var fn = function () { return "z"; }; var search = {}; search[Symbol.replace] = function (r, v) { return [r === receiver, v === fn]; }; return [METHOD.call(receiver, search, fn), log];',
+    ],
+    [
+      'replaceAll hands a search value with its own replace method the same',
+      'replaceAll',
+      'var receiver = { toString: function () { log.push("receiver"); return "abc"; } }; var value = { toString: function () { log.push("value"); return "v"; } }; var search = {}; search[Symbol.replace] = function (r, v) { return [r === receiver, v === value]; }; return [METHOD.call(receiver, search, value), log];',
+    ],
+    [
+      'an ordinary search object is converted before the replacement',
+      'replace',
+      'var state = "before"; var search = { toString: function () { log.push("search"); state = "after"; return "x"; } }; var value = { toString: function () { log.push("value"); return state; } }; return [METHOD.call("x", search, value), log];',
+    ],
+    [
+      'replaceAll converts an ordinary search object before the replacement too',
+      'replaceAll',
+      'var state = "before"; var search = { toString: function () { log.push("search"); state = "after"; return "x"; } }; var value = { toString: function () { log.push("value"); return state; } }; return [METHOD.call("xx", search, value), log];',
+    ],
+    ['replaceAll refuses a RegExp without the g flag', 'replaceAll', 'return [METHOD.call("xx", /x/, "y"), log];'],
+    [
+      'replaceAll reads flags of a search object that says it is a RegExp',
+      'replaceAll',
+      'var search = { flags: "g", toString: function () { return "x"; } }; search[Symbol.match] = true; return [METHOD.call("xx", search, "y"), log];',
+    ],
+    [
+      'a RegExp search writes the same text with a function',
+      'replace',
+      'return [METHOD.call("a1b22c333", /(\\d+)/g, function (m, d, at) { log.push(at); return "<" + d + ">"; }), log];',
+    ],
+    [
+      'a search method that is not a function is refused',
+      'replace',
+      'var search = {}; search[Symbol.replace] = 1; return [METHOD.call("x", search, "y"), log];',
+    ],
   ];
 
   describe.each([
@@ -194,6 +230,49 @@ describe('split calls and converts like the built-in', () => {
         );
       expect(run(`String.prototype.${method}`)).toBe(run(`native.${method}`));
     });
+  });
+});
+
+describe('replace and replaceAll count the text that stays', () => {
+  it.each([
+    ['a function', 'function (m) { return m; }'],
+    ['a template', '"$&"'],
+  ])('a replacement as long as its match fits under the limit (%s)', (_label, replacement) => {
+    const context = createRealm(1024 * 1024);
+    const length = vm.runInContext(
+      `var s = "x".repeat(400000); try { s.replace(s, ${replacement}).length; } catch (e) { e.code || e.message; }`,
+      context,
+    );
+    expect(length).toBe(400000);
+  });
+
+  it.each([
+    ['a function', (length: number) => `function () { return "y".repeat(${length}); }`],
+    ['a template', (length: number) => `"$&" + "y".repeat(${length - 40})`],
+  ])('with a 100-byte limit, a 40-char result is written and a 51-char one is refused (%s)', (_label, replacement) => {
+    const context = createRealm(100);
+    const fits = vm.runInContext(
+      `var s = "x".repeat(40); try { s.replace(s, ${replacement(40)}).length; } catch (e) { e.code || e.message; }`,
+      context,
+    );
+    expect(fits).toBe(40);
+    const refused = vm.runInContext(
+      `var s = "x".repeat(40); try { s.replace(s, ${replacement(51)}).length; } catch (e) { e.code || e.message; }`,
+      context,
+    );
+    expect(refused).toMatch(/MEMORY_LIMIT_EXCEEDED|would exceed memory limit/);
+  });
+
+  it('measures a search object that converts to a long text before the replacement is made', () => {
+    const context = createRealm(1024 * 1024);
+    const result = vm.runInContext(
+      `var s = "x".repeat(100000);
+       try { s.replace({ toString: function () { return s; } }, "$&".repeat(200)).length; } catch (e) { e.code || e.message; }`,
+      context,
+    );
+    expect(result).toMatch(/MEMORY_LIMIT_EXCEEDED|would exceed memory limit/);
+    // Refused at the check: nothing near the 20,000,000 chars the replacement would make was charged
+    expect(vm.runInContext('charged', context)).toBeLessThan(4 * 1024 * 1024);
   });
 });
 

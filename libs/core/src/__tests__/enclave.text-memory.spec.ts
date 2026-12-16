@@ -102,6 +102,23 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
       await refused(`const s = 'x'.repeat(100000); return s.replace(s, '$&'.repeat(200)).length;`);
     });
 
+    it('write a replacement as long as its match within the limit', async () => {
+      const result = await run(
+        `const s = 'x'.repeat(100000).repeat(4); return [s.replace(s, (m) => m).length, s.replace(s, '$&').length];`,
+        { memoryLimit: 1024 * 1024 },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual([400000, 400000]);
+    });
+
+    it('measure a search object by its text before the replacement is made', async () => {
+      const result = await refused(
+        `const s = 'x'.repeat(100000); return s.replace({ toString: () => s }, '$&'.repeat(200)).length;`,
+      );
+      // Refused at the check, not after a 20,000,000-char result was made and charged
+      expect(result.stats.memoryUsage).toBeLessThan(4 * 1024 * 1024);
+    });
+
     it('refuse replacement results that add up past the memory limit', async () => {
       await refused(`const big = 'y'.repeat(10000); return 'x'.repeat(1000).replaceAll('x', () => big).length;`);
     });
