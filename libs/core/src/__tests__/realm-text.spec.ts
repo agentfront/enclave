@@ -11,6 +11,7 @@ function createRealm(memoryLimit: number): vm.Context {
   vm.runInContext(
     `
     globalThis.native = {
+      split: String.prototype.split,
       replace: String.prototype.replace,
       replaceAll: String.prototype.replaceAll,
       encodeURI: encodeURI,
@@ -157,6 +158,42 @@ describe('replace and replaceAll in a realm with memory accounting', () => {
       context,
     );
     expect(result).toMatch(/after (5[0-9]|60)$/);
+  });
+});
+
+describe('split calls and converts like the built-in', () => {
+  // Each case returns what the method answered and the order in which code of the script ran; METHOD is the method called
+  const cases: Array<[string, string, string]> = [
+    [
+      'a separator with its own split method gets the limit as it is',
+      'split',
+      'var sep = {}; sep[Symbol.split] = function (text, limit) { return [typeof text, limit === undefined]; }; return [METHOD.call("x", sep), log];',
+    ],
+    [
+      'a separator with its own split method gets the receiver as it is',
+      'split',
+      'var sep = {}; sep[Symbol.split] = function (text, limit) { return [typeof text, limit]; }; return [METHOD.call(42, sep, { valueOf: function () { log.push("limit"); return 1; } }), log];',
+    ],
+    [
+      'the receiver is converted before the limit, then the separator',
+      'split',
+      'var state = "old"; var receiver = { toString: function () { log.push("receiver"); return state; } }; var limit = { valueOf: function () { log.push("limit"); state = "new"; return 5; } }; var sep = { toString: function () { log.push("separator"); return "-"; } }; return [METHOD.call(receiver, sep, limit), log];',
+    ],
+  ];
+
+  describe.each([
+    ['counted', 64],
+    ['quick', 64 * 1024 * 1024],
+  ])('%s', (_name, limit) => {
+    const context = createRealm(limit);
+    it.each(cases)('%s', (_label, method, body) => {
+      const run = (fn: string) =>
+        vm.runInContext(
+          `(function () { var log = []; var METHOD = ${fn}; try { return JSON.stringify((function () { ${body} })()); } catch (e) { return e.name + ': ' + native.replace.call(e.message, /^.* is not a function$/, 'not a function'); } })()`,
+          context,
+        );
+      expect(run(`String.prototype.${method}`)).toBe(run(`native.${method}`));
+    });
   });
 });
 

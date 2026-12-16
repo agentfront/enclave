@@ -1049,12 +1049,33 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     }
 
     // split: the built-in is given a limit of at most one element more than an array may hold, and what it makes is charged
+    var RegExpProto = typeof RegExp === 'function' ? RegExp.prototype : undefined;
+    var splitSymbol = Symbol.split;
+    var regExpSplit = RegExpProto !== undefined ? RegExpProto[splitSymbol] : undefined;
+
+    // A method a search value has for the operation (GetMethod), or undefined
+    function hookOf(value, symbol) {
+      if (value === null || value === undefined) return undefined;
+      var hook = value[symbol];
+      if (hook === null || hook === undefined) return undefined;
+      if (typeof hook !== 'function') throw new TypeErrorCtor(typeof hook + ' ' + (typeof hook === 'object' ? '' : StringCtor(hook)) + ' is not a function');
+      return hook;
+    }
+
     patch(stringProto, 'split', function (previous) {
       return function split(separator, limit) {
         if (this === null || this === undefined) return apply(previous, this, arguments);
-        var wanted = limit === undefined ? 4294967295 : toUint32(limit);
         var most = (memoryLimit - (memoryLimit % BYTES)) / BYTES;
-        var pieces = apply(previous, this, [separator, wanted > most ? most + 1 : wanted]);
+        var splitter = hookOf(separator, splitSymbol);
+        // A separator's own split method gets the receiver and the limit as they are
+        if (splitter !== undefined && splitter !== regExpSplit) return apply(splitter, separator, [this, limit]);
+        // The order of the built-in: the receiver, then the limit, then the separator
+        var text = toText(this);
+        var wanted = limit === undefined ? 4294967295 : toUint32(limit);
+        var capped = wanted > most ? most + 1 : wanted;
+        var pieces;
+        if (splitter !== undefined) pieces = apply(regExpSplit, separator, [text, capped]);
+        else pieces = apply(previous, text, [separator === undefined ? undefined : toText(separator), capped]);
         if (isArray(pieces)) {
           checkLength(pieces.length, 'String.split');
           charge(pieces.length);
