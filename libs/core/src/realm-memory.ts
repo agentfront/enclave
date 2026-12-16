@@ -132,6 +132,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
   // affordable, and what is pending is at most this much.
   var BATCH = 4096;
   var pending = 0;
+  // Set by the host once the tracker has refused an allocation: from then on every charge goes to the tracker at once
+  var refused = false;
 
   // A refusal goes through the tracker, which answers an amount over the limit with the
   // execution's memory-limit error; the RangeError is for a tracker that did not.
@@ -155,7 +157,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
   function chargeBytes(amount) {
     pending += amount;
-    if (pending >= BATCH) {
+    if (pending >= BATCH || refused) {
       var bytes = pending;
       pending = 0;
       track(bytes);
@@ -1422,12 +1424,17 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     });
   }
 
-  // For the host, at the end of a run: what is still pending is charged, so the run's total and its limit include it
-  return function chargePending() {
-    if (!limited || pending === 0) return;
-    var bytes = pending;
-    pending = 0;
-    track(bytes);
+  // For the host: the charge of what is pending at the end of a run, and the note that the tracker refused an allocation
+  return {
+    chargePending: function () {
+      if (!limited || pending === 0) return;
+      var bytes = pending;
+      pending = 0;
+      track(bytes);
+    },
+    noteRefusal: function () {
+      refused = true;
+    }
   };
 })(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
 `.trim();

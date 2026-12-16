@@ -5,7 +5,14 @@
  */
 
 import { Enclave } from '../enclave';
-import { MemoryTracker, MemoryLimitError, estimateStringSize, estimateArraySize } from '../memory-tracker';
+import {
+  MemoryTracker,
+  MemoryLimitError,
+  chargeAtEnd,
+  connectRealmAccounting,
+  estimateStringSize,
+  estimateArraySize,
+} from '../memory-tracker';
 
 describe('MemoryTracker', () => {
   describe('basic tracking', () => {
@@ -99,6 +106,88 @@ describe('MemoryTracker', () => {
 
       tracker.start();
       expect(tracker.getRefusal()).toBeUndefined();
+    });
+
+    it('tells a listener of the first refusal once, and at once where there was one already', () => {
+      const tracker = new MemoryTracker({ memoryLimit: 1000 });
+      tracker.start();
+      const heard: string[] = [];
+      tracker.onRefusal(() => heard.push('first'));
+      tracker.track(500);
+      expect(heard).toEqual([]);
+      expect(() => tracker.track(600)).toThrow(MemoryLimitError);
+      expect(() => tracker.track(1)).toThrow(MemoryLimitError);
+      expect(heard).toEqual(['first']);
+      tracker.onRefusal(() => heard.push('late'));
+      expect(heard).toEqual(['first', 'late']);
+
+      // A new run starts without a listener
+      tracker.start();
+      expect(() => tracker.track(2000)).toThrow(MemoryLimitError);
+      expect(heard).toEqual(['first', 'late']);
+    });
+
+    it('refuses every later allocation of the run once it has refused one', () => {
+      const tracker = new MemoryTracker({ memoryLimit: 1000 });
+      tracker.start();
+      expect(() => tracker.track(1500)).toThrow(MemoryLimitError);
+      expect(() => tracker.track(1)).toThrow(MemoryLimitError);
+      expect(() => tracker.track(8)).toThrow(MemoryLimitError);
+    });
+
+    describe('the charge at the end of a run', () => {
+      /** A stand-in for a realm's accounting that holds back `held` bytes */
+      function accounting(tracker: MemoryTracker, held: number) {
+        let pending = held;
+        let refused = false;
+        return {
+          chargePending: () => {
+            const bytes = pending;
+            pending = 0;
+            tracker.track(bytes);
+          },
+          noteRefusal: () => {
+            refused = true;
+          },
+          refused: () => refused,
+        };
+      }
+
+      it('is recorded, and is no refusal while it fits', () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1000 });
+        tracker.start();
+        tracker.track(500);
+        expect(chargeAtEnd(tracker, accounting(tracker, 400))).toBeUndefined();
+        expect(tracker.getSnapshot().peakTrackedBytes).toBe(900);
+      });
+
+      it('is the refusal of the run where it is the first', () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1000 });
+        tracker.start();
+        tracker.track(900);
+        const refusal = chargeAtEnd(tracker, accounting(tracker, 200));
+        expect(refusal).toBeInstanceOf(MemoryLimitError);
+        expect(refusal?.usedBytes).toBe(1100);
+        expect(tracker.getSnapshot().peakTrackedBytes).toBe(1100);
+      });
+
+      it('is only recorded after a refusal the script caught', () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1000 });
+        tracker.start();
+        expect(() => tracker.track(1500)).toThrow(MemoryLimitError);
+        expect(chargeAtEnd(tracker, accounting(tracker, 200))).toBeUndefined();
+        expect(tracker.getSnapshot().peakTrackedBytes).toBe(1700);
+      });
+
+      it('tells the accounting of a refusal once it is connected', () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1000 });
+        tracker.start();
+        const realm = accounting(tracker, 0);
+        connectRealmAccounting(tracker, realm);
+        expect(realm.refused()).toBe(false);
+        expect(() => tracker.track(1500)).toThrow(MemoryLimitError);
+        expect(realm.refused()).toBe(true);
+      });
     });
 
     it('should not throw when limit is 0 (unlimited)', () => {

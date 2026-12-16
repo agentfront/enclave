@@ -21,7 +21,7 @@ import {
 } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
-import { MemoryTracker, MemoryLimitError } from '../memory-tracker';
+import { MemoryTracker, MemoryLimitError, chargeAtEnd, connectRealmAccounting } from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
 import { sanitizeStackTrace } from '../stack-trace';
@@ -528,16 +528,6 @@ const SANDBOX_CONSOLE_FACTORY_SCRIPT = new ReusableSandboxScript(SANDBOX_CONSOLE
 const CONSOLE_FACTORY_SCRIPT = new ReusableSandboxScript(CONSOLE_FACTORY_SOURCE, { filename: 'handler-console.js' });
 
 /** The script's console when a consoleHandler is set, built inside the sandbox realm (see ../console-handler). */
-/** Charges what a realm's accounting still holds back; a refusal is recorded by the tracker, which the caller reads */
-function chargeRest(chargePending: (() => void) | undefined): void {
-  if (chargePending === undefined) return;
-  try {
-    chargePending();
-  } catch {
-    // Recorded by the tracker
-  }
-}
-
 function createHandlerConsole(
   sandbox: vm.Context,
   realmMembrane: RealmMembrane,
@@ -884,8 +874,8 @@ export class VmAdapter implements SandboxAdapter {
 
     // Set once the realm has its deadline check (see ../deadline-guard)
     let endDeadlineChecks: (() => void) | undefined;
-    // Charges what the realm's accounting still holds back; called once the script is over
-    let chargePending: (() => void) | undefined;
+    // The realm's accounting: charged once the script is over (see chargeAtEnd)
+    let realmAccounting: unknown;
 
     try {
       // Create sandbox context with safe globals only
@@ -1186,13 +1176,13 @@ export class VmAdapter implements SandboxAdapter {
       // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
       // helpers the transformed code calls around an array literal with spreads are defined.
       // Always: without a memory limit the helpers count nothing.
-      const accountingEnd: unknown = compileSandboxScript(
+      realmAccounting = compileSandboxScript(
         realmArrayAccountingSource(
           memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
         ),
         { filename: 'array-accounting.js' },
       ).runInContext(baseSandbox);
-      if (typeof accountingEnd === 'function') chargePending = accountingEnd as () => void;
+      connectRealmAccounting(memoryTracker, realmAccounting);
 
       compileSandboxScript(
         realmSafeGlobalsSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
@@ -1799,7 +1789,7 @@ export class VmAdapter implements SandboxAdapter {
 
       // Wait for result
       const value = await resultPromise;
-      chargeRest(chargePending);
+      const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1811,19 +1801,15 @@ export class VmAdapter implements SandboxAdapter {
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
       }
 
-      // The memory limit holds for the whole run: one refused allocation fails it, also where the script caught the error
-      if (memoryTracker?.hasExceededLimit() === true) {
-        const refusal = memoryTracker.getRefusal();
+      // A refusal by the end-of-run charge reaches no script: the run fails as with an uncaught one
+      if (endRefusal !== undefined) {
         return {
           success: false,
           error: {
             name: 'MemoryLimitError',
-            message: refusal?.message ?? 'Memory limit exceeded',
+            message: endRefusal.message,
             code: 'MEMORY_LIMIT_EXCEEDED',
-            data: {
-              usedBytes: refusal?.usedBytes ?? memoryTracker.getSnapshot().trackedBytes,
-              limitBytes: refusal?.limitBytes ?? config.memoryLimit ?? 0,
-            },
+            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
           },
           stats,
         };
@@ -1896,7 +1882,7 @@ export class VmAdapter implements SandboxAdapter {
       // value itself, which may be any object of the sandbox.
       const thrown = describeThrown(error);
 
-      chargeRest(chargePending);
+      chargeAtEnd(memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;

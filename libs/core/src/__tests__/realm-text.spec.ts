@@ -36,7 +36,7 @@ function createRealm(memoryLimit: number): vm.Context {
     `,
     context,
   );
-  context['chargePending'] = vm.runInContext(realmArrayAccountingSource(memoryLimit), context);
+  context['accounting'] = vm.runInContext(realmArrayAccountingSource(memoryLimit), context);
   return context;
 }
 
@@ -283,14 +283,24 @@ describe('replace and replaceAll count the text that stays', () => {
 });
 
 describe('what the accounting holds back', () => {
-  it('is charged by the function the setup returns, once', () => {
+  it('is charged at once, without a batch, after the host notes a refusal', () => {
+    const context = createRealm(1024 * 1024);
+    vm.runInContext('accounting.noteRefusal()', context);
+    // 200 chars added (400 bytes): charged by the call itself
+    vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz")', context);
+    expect(vm.runInContext('charged', context)).toBe(400);
+    vm.runInContext('[].concat([1, 2, 3])', context);
+    expect(vm.runInContext('charged', context)).toBeGreaterThan(400);
+  });
+
+  it('is charged by chargePending of the setup, once', () => {
     const context = createRealm(1024 * 1024);
     // 200 chars added (400 bytes): below the amount that is charged right away
     const before = vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz").length; charged', context);
     expect(before).toBe(0);
-    vm.runInContext('chargePending()', context);
+    vm.runInContext('accounting.chargePending()', context);
     expect(vm.runInContext('charged', context)).toBe(400);
-    vm.runInContext('chargePending()', context);
+    vm.runInContext('accounting.chargePending()', context);
     expect(vm.runInContext('charged', context)).toBe(400);
   });
 
@@ -311,7 +321,7 @@ describe('what the accounting holds back', () => {
 
   it('is nothing without a memory limit', () => {
     const context = createRealm(0);
-    vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz"); chargePending()', context);
+    vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz"); accounting.chargePending()', context);
     expect(vm.runInContext('charged', context)).toBe(0);
   });
 });

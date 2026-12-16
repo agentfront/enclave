@@ -1285,6 +1285,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
     const hostIsBoxedPrimitive = typeof __host_isBoxedPrimitive__ === 'function' ? __host_isBoxedPrimitive__ : null;
+    const hostReceiveRealmAccounting = typeof __host_receiveRealmAccounting__ === 'function' ? __host_receiveRealmAccounting__ : null;
     // What a method of a host function answers in place of the function's source text, or
     // undefined for a method that does not answer with it.
     const hostFunctionText = typeof __host_functionText__ === 'function' ? __host_functionText__ : function() { return undefined; };
@@ -1310,6 +1311,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBoxedPrimitive__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_receiveRealmAccounting__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_functionText__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_consoleSink__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_clock__; } catch (e) { /* ignore */ }
@@ -3621,10 +3623,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
   // without a memory limit the helpers count nothing.
-  // Charges what the accounting still holds back, once the script is over
-  var __ag_chargePending = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
+  // The accounting goes to the host, which charges what it still holds back once the script is over
+  var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
+  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting);
 
   new vm.Script(${JSON.stringify(realmSafeGlobalsSource(memoryLimit))}, {
     filename: 'inner-safe-globals.js'
@@ -4206,8 +4209,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   } finally {
     // The execution is over, whichever way: nothing the script left behind runs on from here
     try { __ag_endDeadlineChecks(); } catch (e) { /* the realm is gone */ }
-    // What is still pending counts toward the limit and the run's usage; a refusal is recorded by the host's tracker
-    try { if (typeof __ag_chargePending === 'function') __ag_chargePending(); } catch (e) { /* recorded by the tracker */ }
   }
 
   return result;

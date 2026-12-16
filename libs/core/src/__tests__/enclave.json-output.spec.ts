@@ -91,7 +91,7 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     expect(result.stats.memoryUsage ?? 0).toBeLessThan(2 * 1024 * 1024);
   });
 
-  it('fails the run when the script catches the refusal', async () => {
+  it('returns what the script returns after it catches the refusal, and refuses every later counted allocation', async () => {
     const result = await run(
       `
       const s = 'x'.repeat(50000);
@@ -103,14 +103,53 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
       } catch (e) {
         outcome = 'caught';
       }
-      return outcome;
+      const attempt = (make) => {
+        try {
+          make();
+          return 'made';
+        } catch (e) {
+          return 'refused';
+        }
+      };
+      const v = 'ab';
+      return {
+        outcome,
+        push: attempt(() => [].push(1)),
+        repeat: attempt(() => 'x'.repeat(10)),
+        concat: attempt(() => v.concat(v)),
+        join: attempt(() => v + v),
+        replaceAll: attempt(() => 'abab'.replaceAll('a', 'xyz')),
+        stringify: attempt(() => JSON.stringify({ a: 1 })),
+        spread: attempt(() => [...[1, 2]]),
+      };
     `,
       { memoryLimit: 1024 * 1024 },
     );
-    expect(result.success).toBe(false);
-    expect(result.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
-    expect(result.error?.message).toMatch(/^Memory limit exceeded/);
-    expect(result.error?.data).toEqual(expect.objectContaining({ limitBytes: 1024 * 1024 }));
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual({
+      outcome: 'caught',
+      push: 'refused',
+      repeat: 'refused',
+      concat: 'refused',
+      join: 'refused',
+      replaceAll: 'refused',
+      stringify: 'refused',
+      spread: 'refused',
+    });
+  });
+
+  it('fails a run whose held-back charges pass the limit at its end', async () => {
+    // 300 elements (2,400 bytes) stay below the batch the realm charges at once
+    const code = `const list = []; for (let i = 0; i < 300; i++) list.push(i); return list.length;`;
+    const measured = await run(code, { memoryLimit: 1024 * 1024 });
+    const used = measured.stats.memoryUsage ?? 0;
+    expect(used).toBeGreaterThanOrEqual(2400);
+    const fits = await run(code, { memoryLimit: used });
+    expect(fits.value).toBe(300);
+    const over = await run(code, { memoryLimit: used - 100 });
+    expect(over.success).toBe(false);
+    expect(over.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+    expect(over.error?.message).toMatch(/^Memory limit exceeded/);
   });
 
   it('refuses a wide object whose text does not fit', async () => {

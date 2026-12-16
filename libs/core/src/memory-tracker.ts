@@ -134,6 +134,8 @@ export class MemoryTracker {
   private limitExceeded = false;
   /** The first refusal since it was started */
   private refusal: MemoryLimitError | undefined;
+  /** Called at the first refusal of a run */
+  private refusalListener: (() => void) | undefined;
   private readonly config: MemoryTrackerConfig;
 
   constructor(config: Partial<MemoryTrackerConfig> = {}) {
@@ -154,6 +156,13 @@ export class MemoryTracker {
     this.allocationCount = 0;
     this.limitExceeded = false;
     this.refusal = undefined;
+    this.refusalListener = undefined;
+  }
+
+  /** Calls `listener` at the first refusal of the run, or now if there was one already. */
+  onRefusal(listener: () => void): void {
+    this.refusalListener = listener;
+    if (this.refusal !== undefined) listener();
   }
 
   /**
@@ -220,7 +229,10 @@ export class MemoryTracker {
 
   /** Keeps the first refusal of a run and returns the one given */
   private refused(error: MemoryLimitError): MemoryLimitError {
-    if (this.refusal === undefined) this.refusal = error;
+    if (this.refusal === undefined) {
+      this.refusal = error;
+      this.refusalListener?.();
+    }
     return error;
   }
 
@@ -312,4 +324,43 @@ export class MemoryTracker {
     if (bytes >= 1024) return `${(bytes / 1024).toFixed(2)}KB`;
     return `${bytes}B`;
   }
+}
+
+/** What the realm's accounting (see ../realm-memory) hands the host. */
+interface RealmAccounting {
+  chargePending: () => void;
+  noteRefusal: () => void;
+}
+
+function isRealmAccounting(value: unknown): value is RealmAccounting {
+  if (value === null || typeof value !== 'object') return false;
+  const accounting = value as Partial<RealmAccounting>;
+  return typeof accounting.chargePending === 'function' && typeof accounting.noteRefusal === 'function';
+}
+
+/**
+ * Connects a realm's accounting to the run's tracker: once the tracker refuses an allocation, the
+ * realm charges at once instead of in batches, so a script that catches the refusal cannot grow
+ * any further in that run.
+ */
+export function connectRealmAccounting(tracker: MemoryTracker | undefined, accounting: unknown): void {
+  if (tracker === undefined || !isRealmAccounting(accounting)) return;
+  tracker.onRefusal(() => accounting.noteRefusal());
+}
+
+/**
+ * Charges what a realm's accounting still holds back once its script is over. Returns the refusal
+ * where that charge is the run's first: no script can catch it, so the run fails as with any
+ * refusal the script did not catch. After a refusal the script caught, the tracker is already over
+ * the limit; the charge is then recorded and the run keeps its outcome.
+ */
+export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unknown): MemoryLimitError | undefined {
+  if (tracker === undefined || !isRealmAccounting(accounting)) return undefined;
+  const refusedBefore = tracker.hasExceededLimit();
+  try {
+    accounting.chargePending();
+  } catch {
+    // Recorded by the tracker
+  }
+  return !refusedBefore && tracker.hasExceededLimit() ? tracker.getRefusal() : undefined;
 }

@@ -16,7 +16,7 @@ import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
-import { MemoryTracker, MemoryLimitError } from '../memory-tracker';
+import { MemoryTracker, MemoryLimitError, chargeAtEnd, connectRealmAccounting } from '../memory-tracker';
 import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createConsoleSink } from '../console-handler';
@@ -88,6 +88,8 @@ export class DoubleVmWrapper implements SandboxAdapter {
     const startTime = Date.now();
     const isStrictOrSecure = this.securityLevel === 'STRICT' || this.securityLevel === 'SECURE';
     const policyViolation: { type?: string } = {};
+    // The inner realm's accounting: charged once the script is over (see chargeAtEnd)
+    let realmAccounting: unknown;
 
     // A promise rejection the script leaves unhandled must not end the host process
     guardSandboxRejections();
@@ -108,9 +110,17 @@ export class DoubleVmWrapper implements SandboxAdapter {
 
     try {
       // Create parent VM context with memory tracker
-      const parentContext = this.createParentContext(executionContext, memoryTracker, (type: string) => {
-        if (!policyViolation.type) policyViolation.type = String(type);
-      });
+      const parentContext = this.createParentContext(
+        executionContext,
+        memoryTracker,
+        (type: string) => {
+          if (!policyViolation.type) policyViolation.type = String(type);
+        },
+        (accounting: unknown) => {
+          realmAccounting = accounting;
+          connectRealmAccounting(memoryTracker, accounting);
+        },
+      );
       this.parentContext = parentContext;
 
       // Generate the parent VM bootstrap script
@@ -132,6 +142,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
 
       // Wait for result
       const value = await resultPromise;
+      const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -143,19 +154,15 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
       }
 
-      // The memory limit holds for the whole run: one refused allocation fails it, also where the script caught the error
-      if (memoryTracker?.hasExceededLimit() === true) {
-        const refusal = memoryTracker.getRefusal();
+      // A refusal by the end-of-run charge reaches no script: the run fails as with an uncaught one
+      if (endRefusal !== undefined) {
         return {
           success: false,
           error: {
             name: 'MemoryLimitError',
-            message: refusal?.message ?? 'Memory limit exceeded',
+            message: endRefusal.message,
             code: 'MEMORY_LIMIT_EXCEEDED',
-            data: {
-              usedBytes: refusal?.usedBytes ?? memoryTracker.getSnapshot().trackedBytes,
-              limitBytes: refusal?.limitBytes ?? config.memoryLimit ?? 0,
-            },
+            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
           },
           stats,
         };
@@ -215,6 +222,8 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats,
       };
     } catch (error: unknown) {
+      chargeAtEnd(memoryTracker, realmAccounting);
+
       // Update stats
       stats.duration = Date.now() - startTime;
       stats.endTime = Date.now();
@@ -294,6 +303,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     executionContext: ExecutionContext,
     memoryTracker: MemoryTracker | undefined,
     reportViolation: (type: string) => void,
+    receiveRealmAccounting: (accounting: unknown) => void,
   ): vm.Context {
     const { stats, config } = executionContext;
 
@@ -417,6 +427,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
         configurable: true,
       });
     }
+
+    // Takes the inner realm's accounting, which the host charges once the script is over
+    Object.defineProperty(parentContext, '__host_receiveRealmAccounting__', {
+      value: receiveRealmAccounting,
+      writable: false,
+      configurable: true,
+    });
 
     // Whether a value is a Number, String, Boolean, BigInt or Symbol object, from its internal slot alone
     Object.defineProperty(parentContext, '__host_isBoxedPrimitive__', {
