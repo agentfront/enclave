@@ -134,8 +134,12 @@ export class MemoryTracker {
   private limitExceeded = false;
   /** The first refusal since it was started */
   private refusal: MemoryLimitError | undefined;
-  /** Called at the first refusal of a run */
-  private refusalListener: (() => void) | undefined;
+  /** The latest refusal since it was started */
+  private latestRefusal: MemoryLimitError | undefined;
+  /** How many allocations this tracker has refused since it was started */
+  private refusalCount = 0;
+  /** Called at each refusal of a run with the count so far */
+  private refusalListener: ((count: number) => void) | undefined;
   private readonly config: MemoryTrackerConfig;
 
   constructor(config: Partial<MemoryTrackerConfig> = {}) {
@@ -156,13 +160,15 @@ export class MemoryTracker {
     this.allocationCount = 0;
     this.limitExceeded = false;
     this.refusal = undefined;
+    this.latestRefusal = undefined;
+    this.refusalCount = 0;
     this.refusalListener = undefined;
   }
 
-  /** Calls `listener` at the first refusal of the run, or now if there was one already. */
-  onRefusal(listener: () => void): void {
+  /** Calls `listener` with the number of refusals so far at each refusal of the run, and now if there were some already. */
+  onRefusal(listener: (count: number) => void): void {
     this.refusalListener = listener;
-    if (this.refusal !== undefined) listener();
+    if (this.refusalCount > 0) listener(this.refusalCount);
   }
 
   /**
@@ -176,6 +182,16 @@ export class MemoryTracker {
   /** The error of the first allocation this tracker refused since it was started, if any. */
   getRefusal(): MemoryLimitError | undefined {
     return this.refusal;
+  }
+
+  /** The error of the latest allocation this tracker refused since it was started, if any. */
+  getLatestRefusal(): MemoryLimitError | undefined {
+    return this.latestRefusal;
+  }
+
+  /** How many allocations this tracker has refused since it was started. */
+  getRefusalCount(): number {
+    return this.refusalCount;
   }
 
   /**
@@ -227,12 +243,12 @@ export class MemoryTracker {
     }
   }
 
-  /** Keeps the first refusal of a run and returns the one given */
+  /** Records a refusal of the run, tells the listener the count so far, and returns it */
   private refused(error: MemoryLimitError): MemoryLimitError {
-    if (this.refusal === undefined) {
-      this.refusal = error;
-      this.refusalListener?.();
-    }
+    if (this.refusal === undefined) this.refusal = error;
+    this.latestRefusal = error;
+    this.refusalCount++;
+    this.refusalListener?.(this.refusalCount);
     return error;
   }
 
@@ -329,7 +345,7 @@ export class MemoryTracker {
 /** What the realm's accounting (see ../realm-memory) hands the host. */
 interface RealmAccounting {
   chargePending: () => void;
-  noteRefusal: () => void;
+  noteRefusal: (count: number) => void;
 }
 
 function isRealmAccounting(value: unknown): value is RealmAccounting {
@@ -338,22 +354,13 @@ function isRealmAccounting(value: unknown): value is RealmAccounting {
   return typeof accounting.chargePending === 'function' && typeof accounting.noteRefusal === 'function';
 }
 
-/**
- * Connects a realm's accounting to the run's tracker: once the tracker refuses an allocation, the
- * realm charges at once instead of in batches, so a script that catches the refusal cannot grow
- * any further in that run.
- */
+/** Tells a realm's accounting of each refusal: after one it still charges in batches, after two it refuses before adding. */
 export function connectRealmAccounting(tracker: MemoryTracker | undefined, accounting: unknown): void {
   if (tracker === undefined || !isRealmAccounting(accounting)) return;
-  tracker.onRefusal(() => accounting.noteRefusal());
+  tracker.onRefusal((count) => accounting.noteRefusal(count));
 }
 
-/**
- * Charges what a realm's accounting still holds back once its script is over. Returns the refusal
- * where that charge is the run's first: no script can catch it, so the run fails as with any
- * refusal the script did not catch. After a refusal the script caught, the tracker is already over
- * the limit; the charge is then recorded and the run keeps its outcome.
- */
+/** Charges what a realm still holds back at the end of a run; returns the refusal where it is the run's first. */
 export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unknown): MemoryLimitError | undefined {
   if (tracker === undefined || !isRealmAccounting(accounting)) return undefined;
   const refusedBefore = tracker.hasExceededLimit();
@@ -363,4 +370,21 @@ export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unkn
     // Recorded by the tracker
   }
   return !refusedBefore && tracker.hasExceededLimit() ? tracker.getRefusal() : undefined;
+}
+
+/** Charges what a realm holds back after the host read the result (getters run then); returns a refusal made during that read. */
+export function chargeAfterRead(
+  tracker: MemoryTracker | undefined,
+  accounting: unknown,
+  refusalsBeforeRead: number,
+): MemoryLimitError | undefined {
+  if (tracker === undefined) return undefined;
+  if (isRealmAccounting(accounting)) {
+    try {
+      accounting.chargePending();
+    } catch {
+      // Recorded by the tracker
+    }
+  }
+  return tracker.getRefusalCount() > refusalsBeforeRead ? tracker.getLatestRefusal() : undefined;
 }

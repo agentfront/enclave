@@ -129,51 +129,108 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     expect(result.error?.code).toBe(doubleVm ? 'DOUBLE_VM_EXECUTION_ERROR' : 'VM_EXECUTION_ERROR');
   });
 
-  it('returns what the script returns after it catches the refusal, and refuses every later counted allocation', async () => {
+  // The run's first refusal, caught: a text of 1.2 MB that is too long for the limit
+  const FIRST_REFUSAL = `
+    const part = 'x'.repeat(50000);
+    const wide = [];
+    for (let i = 0; i < 12; i++) wide.push(part);
+    let caught = 0;
+    try {
+      JSON.stringify(wide);
+    } catch (e) {
+      caught++;
+    }
+  `;
+  // Less than one batch of 4,096 bytes: at most 511 elements of 8 bytes
+  const ONE_BATCH = 511;
+
+  it('returns a small value made after the refusal the script caught', async () => {
     const result = await run(
       `
-      const s = 'x'.repeat(50000);
+      const part = 'x'.repeat(50000);
       const wide = [];
-      for (let i = 0; i < 12; i++) wide.push(s);
-      let outcome = 'written';
+      for (let i = 0; i < 12; i++) wide.push(part);
       try {
         JSON.stringify(wide);
+        return ['written'];
       } catch (e) {
-        outcome = 'caught';
+        return ['blocked', e.code];
       }
-      const attempt = (make) => {
-        try {
-          make();
-          return 'made';
-        } catch (e) {
-          return 'refused';
-        }
-      };
-      const v = 'ab';
-      return {
-        outcome,
-        push: attempt(() => [].push(1)),
-        repeat: attempt(() => 'x'.repeat(10)),
-        concat: attempt(() => v.concat(v)),
-        join: attempt(() => v + v),
-        replaceAll: attempt(() => 'abab'.replaceAll('a', 'xyz')),
-        stringify: attempt(() => JSON.stringify({ a: 1 })),
-        spread: attempt(() => [...[1, 2]]),
-      };
     `,
       { memoryLimit: 1024 * 1024 },
     );
     expect(result.error).toBeUndefined();
-    expect(result.value).toEqual({
-      outcome: 'caught',
-      push: 'refused',
-      repeat: 'refused',
-      concat: 'refused',
-      join: 'refused',
-      replaceAll: 'refused',
-      stringify: 'refused',
-      spread: 'refused',
-    });
+    expect(result.value).toEqual(['blocked', 'MEMORY_LIMIT_EXCEEDED']);
+  });
+
+  it.each([
+    ['push', 'list.push(i)'],
+    ['unshift', 'list.unshift(i)'],
+    ['splice', 'list.splice(0, 0, i)'],
+    ['an index write', 'list[list.length] = i'],
+    ['a length write', 'list.length = list.length + 1'],
+  ])('lets a loop that catches each refusal add at most one batch to an array through %s', async (_how, add) => {
+    const result = await run(
+      `
+      const list = [0];
+      ${FIRST_REFUSAL}
+      for (let i = 0; i < 2000; i++) {
+        try {
+          ${add};
+        } catch (e) {
+          caught++;
+        }
+      }
+      return { grew: list.length - 1, caught };
+    `,
+      { memoryLimit: 1024 * 1024 },
+    );
+    expect(result.error).toBeUndefined();
+    const { grew, caught } = result.value as { grew: number; caught: number };
+    expect(grew).toBeGreaterThan(0);
+    expect(grew).toBeLessThanOrEqual(ONE_BATCH);
+    expect(caught).toBe(1 + 2000 - grew);
+  });
+
+  it('lets that loop add at most one batch over several arrays made before the refusal', async () => {
+    const result = await run(
+      `
+      const lists = [[0], [0], [0], [0]];
+      ${FIRST_REFUSAL}
+      for (let i = 0; i < 2000; i++) {
+        try {
+          lists[i % 4].push(i);
+        } catch (e) {
+          caught++;
+        }
+      }
+      return lists.reduce((total, list) => total + list.length - 1, 0);
+    `,
+      { memoryLimit: 1024 * 1024 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.value).toBeGreaterThan(0);
+    expect(result.value).toBeLessThanOrEqual(ONE_BATCH);
+  });
+
+  it('lets a loop that catches each refusal keep less than one batch of text', async () => {
+    const result = await run(
+      `
+      let text = 'ab';
+      ${FIRST_REFUSAL}
+      for (let i = 0; i < 2000; i++) {
+        try {
+          text = text.concat('cd') + '';
+        } catch (e) {
+          caught++;
+        }
+      }
+      return text.length - 2;
+    `,
+      { memoryLimit: 1024 * 1024 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.value).toBeLessThan(2048);
   });
 
   it('fails a run whose held-back charges pass the limit at its end', async () => {
@@ -202,6 +259,52 @@ describe.each(MODES)('JSON.stringify output counts toward memoryLimit (%s)', (_m
     );
     expect(result.success).toBe(false);
     expect(result.error?.message).toMatch(/^Memory limit exceeded/);
+  });
+
+  describe('a result read by the host', () => {
+    // Getters are written by scripts that run without validation and transformation
+    const RUNTIME_ONLY = { memoryLimit: 1024 * 1024, validate: false, transform: false };
+    const wrap = (body: string) => `async function __ag_main() { ${body} }`;
+    const WIDE = `const part = 'x'.repeat(50000); const wide = []; for (let i = 0; i < 12; i++) wide.push(part);`;
+
+    it('is returned when its getters stay within the limit', async () => {
+      const result = await run(wrap(`return { get made() { return [1, 2, 3]; } };`), RUNTIME_ONLY);
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual({ made: [1, 2, 3] });
+    });
+
+    it('fails the run where a getter catches a refusal', async () => {
+      const result = await run(
+        wrap(
+          `${WIDE} return { get made() { try { return JSON.stringify(wide); } catch (e) { return ['blocked', e.code]; } } };`,
+        ),
+        RUNTIME_ONLY,
+      );
+      expect(result.success).toBe(false);
+      expect(result.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+    });
+
+    it('fails the run where a getter does not catch a refusal', async () => {
+      const result = await run(
+        wrap(`${WIDE} return { ok: 1, get made() { return JSON.stringify(wide).length; } };`),
+        RUNTIME_ONLY,
+      );
+      expect(result.success).toBe(false);
+      expect(result.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+    });
+
+    it('charges what its getters hold back', async () => {
+      const code = wrap(
+        `const kept = []; return { get made() { for (let i = 0; i < 300; i++) kept.push(i); return 'made'; } };`,
+      );
+      const measured = await run(code, RUNTIME_ONLY);
+      expect(measured.value).toEqual({ made: 'made' });
+      const used = measured.stats.memoryUsage ?? 0;
+      expect(used).toBeGreaterThanOrEqual(2400);
+      const over = await run(code, { ...RUNTIME_ONLY, memoryLimit: used - 100 });
+      expect(over.success).toBe(false);
+      expect(over.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+    });
   });
 
   it('stops at the deadline while it writes', async () => {

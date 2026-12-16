@@ -132,8 +132,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
   // affordable, and what is pending is at most this much.
   var BATCH = 4096;
   var pending = 0;
-  // Set by the host once the tracker has refused an allocation: from then on every charge goes to the tracker at once
-  var refused = false;
+  // How often the tracker has refused an allocation in this run, as the host reports it
+  var refusals = 0;
 
   // A refusal goes through the tracker, which answers an amount over the limit with the
   // execution's memory-limit error; the RangeError is for a tracker that did not.
@@ -157,11 +157,23 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
   function chargeBytes(amount) {
     pending += amount;
-    if (pending >= BATCH || refused) {
+    // From the second refusal on, every charge goes to the tracker at once, before what it charges is added
+    if (pending >= BATCH || refusals >= 2) {
       var bytes = pending;
       pending = 0;
       track(bytes);
     }
+  }
+
+  /** After a refusal: elements that would fill the batch, or any once the tracker refused twice, are refused before they are added. */
+  function beforeAdding(elements, label) {
+    if (!limited || refusals === 0 || !(elements > 0)) return;
+    var bytes = elements * BYTES;
+    if (refusals < 2 && pending + bytes < BATCH) return;
+    var total = pending + bytes;
+    pending = 0;
+    track(total);
+    throw new RangeErrorCtor(label + ' would exceed memory limit');
   }
 
   /** The chars a new text has beyond the text it was made from. */
@@ -546,6 +558,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           }
           if (!spread) {
             checkLength(count + 1, 'Array.concat');
+            beforeAdding(count + 1 - own, 'Array.concat');
             if (plain) {
               target[count] = item;
             } else {
@@ -557,6 +570,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           var length = toLength(item.length);
           checkLength(count + length, 'Array.concat');
           if (i < 0 && ownArray(item)) own = length;
+          beforeAdding(count + length - own, 'Array.concat');
           if (plain) {
             copySlots(target, count, item, length);
           } else {
@@ -579,7 +593,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     // with a list of its own, so the depth of the nesting is not the depth of a call stack, and
     // it stops at the limit: by the slots counted so far, and by the arrays entered (an array
     // of empty arrays has nothing to count and everything to visit).
-    function flatten(root, rootLength, levels, target, plain) {
+    function flatten(root, rootLength, levels, target, plain, own) {
       var budget = memoryLimit / BYTES;
       var slots = rootLength;
       var entered = 0;
@@ -616,6 +630,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           next[top] = 0;
           continue;
         }
+        beforeAdding(count + 1 - own, 'Array.flat');
         if (plain) {
           target[count] = item;
         } else {
@@ -634,8 +649,9 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         if (levels < 0) levels = 0;
         var ofKind = emptyOfKind(receiver);
         var target = ofKind === null ? [] : ofKind;
-        var count = flatten(receiver, length, levels, target, ofKind === null);
-        charge(count - (isArray(receiver) ? length : 0));
+        var own = isArray(receiver) ? length : 0;
+        var count = flatten(receiver, length, levels, target, ofKind === null, own);
+        charge(count - own);
         return target;
       };
     });
@@ -646,6 +662,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         var receiver = walked(this, 'Array.flatMap');
         if (receiver === null) return apply(original, this, arguments);
         var produced = 0;
+        var base = lengthOf(this);
         var result = apply(original, receiver, [function (value, index, array) {
           var item = apply(callback, this, [value, index, array]);
           if (isScriptProxy(item) && isArray(item)) {
@@ -653,13 +670,15 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
             var length = toLength(item.length);
             produced += length;
             checkLength(produced, 'Array.flatMap');
+            beforeAdding(produced - base, 'Array.flatMap');
             return snapshot(item, length, true);
           }
           produced += isArray(item) ? item.length : 1;
           checkLength(produced, 'Array.flatMap');
+          beforeAdding(produced - base, 'Array.flatMap');
           return item;
         }, thisArg]);
-        charge(lengthOf(result) - lengthOf(this));
+        charge(lengthOf(result) - base);
         return result;
       };
     });
@@ -731,6 +750,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         var result = apply(original, this === guardedArray ? ArrayCtor : this, [source, function (value, index) {
           produced++;
           if (produced * BYTES > memoryLimit) refuse('Array.from', produced * BYTES);
+          // A copy of an array is not counted; anything else is, and after a refusal it is refused before it is added
+          if (!isArray(items)) beforeAdding(produced, 'Array.from');
           return mapped ? apply(mapFn, this, [value, index]) : value;
         }, thisArg]);
         checkLength(lengthOf(result), 'Array.from');
@@ -1432,8 +1453,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       pending = 0;
       track(bytes);
     },
-    noteRefusal: function () {
-      refused = true;
+    noteRefusal: function (count) {
+      refusals = count;
     }
   };
 })(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);

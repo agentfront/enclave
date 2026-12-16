@@ -16,7 +16,13 @@ import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
-import { MemoryTracker, MemoryLimitError, chargeAtEnd, connectRealmAccounting } from '../memory-tracker';
+import {
+  MemoryTracker,
+  MemoryLimitError,
+  chargeAfterRead,
+  chargeAtEnd,
+  connectRealmAccounting,
+} from '../memory-tracker';
 import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createConsoleSink } from '../console-handler';
@@ -143,6 +149,8 @@ export class DoubleVmWrapper implements SandboxAdapter {
       // Wait for result
       const value = await resultPromise;
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
+      // Reading the result runs the script's getters: a refusal during that read fails the run
+      const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -215,6 +223,21 @@ export class DoubleVmWrapper implements SandboxAdapter {
         allowErrors: true,
         mapsAsEntries: true,
       });
+
+      const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
+      if (memoryTracker) stats.memoryUsage = memoryTracker.getSnapshot().peakTrackedBytes;
+      if (readRefusal !== undefined) {
+        return {
+          success: false,
+          error: {
+            name: 'MemoryLimitError',
+            message: readRefusal.message,
+            code: 'MEMORY_LIMIT_EXCEEDED',
+            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
+          },
+          stats,
+        };
+      }
 
       return {
         success: true,

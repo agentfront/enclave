@@ -6,7 +6,8 @@ import * as vm from 'vm';
 import { realmArrayAccountingSource } from '../realm-memory';
 
 /** A realm with the built-ins kept under `native` and the accounting installed over them. */
-function createRealm(memoryLimit: number): vm.Context {
+/** With `reportRefusals`, the stand-in tracker tells the accounting how often it refused, as the host does. */
+function createRealm(memoryLimit: number, reportRefusals = false): vm.Context {
   const context = vm.createContext({});
   vm.runInContext(
     `
@@ -25,9 +26,12 @@ function createRealm(memoryLimit: number): vm.Context {
       globalThis[name] = function (value) { encoderCalls[name]++; return builtIn(value); };
     });
     globalThis.charged = 0;
+    globalThis.refusals = 0;
     globalThis.__host_memory_track__ = function (bytes) {
       charged += bytes;
       if (charged > ${memoryLimit}) {
+        refusals++;
+        if (${reportRefusals} && globalThis.accounting) accounting.noteRefusal(refusals);
         var error = new RangeError('Memory limit exceeded: ' + charged + ' used > ${memoryLimit} limit');
         error.code = 'MEMORY_LIMIT_EXCEEDED';
         throw error;
@@ -282,15 +286,98 @@ describe('replace and replaceAll count the text that stays', () => {
   });
 });
 
+describe('after a refusal the script caught', () => {
+  // The run's first refusal, made elsewhere (a text the host refused)
+  const FIRST = 'try { __host_memory_track__(2000000); } catch (e) {}';
+  // Less than one batch of 4,096 bytes: at most 511 elements of 8 bytes
+  const ONE_BATCH = 511;
+
+  it('lets a small value be made, as one batch', () => {
+    const context = createRealm(1024 * 1024, true);
+    const made = vm.runInContext(
+      `${FIRST} var small = ['blocked', 'code']; small.push(1); small.concat([2, 3]).length`,
+      context,
+    );
+    expect(made).toBe(5);
+    expect(vm.runInContext('refusals', context)).toBe(1);
+  });
+
+  it.each([
+    ['push', 'a.push(i)'],
+    ['unshift', 'a.unshift(i)'],
+    ['splice', 'a.splice(0, 0, i)'],
+  ])('lets a loop that catches each refusal add at most one batch to an array through %s', (_how, add) => {
+    const context = createRealm(1024 * 1024, true);
+    const grew = vm.runInContext(
+      `var a = [0]; ${FIRST} for (var i = 0; i < 5000; i++) { try { ${add}; } catch (e) {} } a.length - 1`,
+      context,
+    );
+    expect(grew).toBeGreaterThan(0);
+    expect(grew).toBeLessThanOrEqual(ONE_BATCH);
+  });
+
+  it('lets that loop add at most one batch over several arrays', () => {
+    const context = createRealm(1024 * 1024, true);
+    const grew = vm.runInContext(
+      `var lists = [[0], [0], [0], [0]]; ${FIRST}
+       for (var i = 0; i < 5000; i++) { try { lists[i % 4].push(i); } catch (e) {} }
+       lists[0].length + lists[1].length + lists[2].length + lists[3].length - 4`,
+      context,
+    );
+    expect(grew).toBeGreaterThan(0);
+    expect(grew).toBeLessThanOrEqual(ONE_BATCH);
+  });
+
+  it('lets a loop that catches each refusal keep less than one batch of text', () => {
+    const context = createRealm(1024 * 1024, true);
+    const grew = vm.runInContext(
+      `var s = 'ab'; ${FIRST} for (var i = 0; i < 5000; i++) { try { s = s.concat('cd'); } catch (e) {} } s.length - 2`,
+      context,
+    );
+    expect(grew).toBeGreaterThan(0);
+    expect(grew).toBeLessThan(2048);
+  });
+
+  it.each([
+    ['Array.from', 'Array.from.call(Kind, { length: 3 })', 0],
+    ['concat', 'empty.concat([1, 2, 3])', 0],
+    // The first slot is the copy of the receiver's one slot, which is not counted
+    ['flat', 'nested.flat()', 1],
+  ])(
+    'after a second refusal, %s adds nothing counted to an object a constructor of the script made',
+    (_how, call, copied) => {
+      const context = createRealm(1024 * 1024, true);
+      const added = vm.runInContext(
+        `var made = [];
+       // Recorded with a write the accounting does not see in a bare realm
+       class Kind extends Array { constructor(...items) { super(...items); made[made.length] = this; } }
+       var empty = new Kind();
+       var nested = new Kind([1, 2, 3]);
+       ${FIRST} try { __host_memory_track__(8); } catch (e) {}
+       made.length = 0;
+       var outcome = 'made';
+       try { ${call}; } catch (e) { outcome = 'refused'; }
+       JSON.stringify([outcome, made.map(function (each) { return each.length; })])`,
+        context,
+      );
+      expect(vm.runInContext('refusals', context)).toBeGreaterThanOrEqual(2);
+      const [outcome, lengths] = JSON.parse(added) as [string, number[]];
+      expect(outcome).toBe('refused');
+      for (const length of lengths) expect(length).toBeLessThanOrEqual(copied as number);
+    },
+  );
+});
+
 describe('what the accounting holds back', () => {
-  it('is charged at once, without a batch, after the host notes a refusal', () => {
+  it('is still held back in a batch after one refusal, and charged at once after two', () => {
     const context = createRealm(1024 * 1024);
-    vm.runInContext('accounting.noteRefusal()', context);
-    // 200 chars added (400 bytes): charged by the call itself
+    vm.runInContext('accounting.noteRefusal(1)', context);
+    // 200 chars added (400 bytes): below the batch
     vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz")', context);
-    expect(vm.runInContext('charged', context)).toBe(400);
-    vm.runInContext('[].concat([1, 2, 3])', context);
-    expect(vm.runInContext('charged', context)).toBeGreaterThan(400);
+    expect(vm.runInContext('charged', context)).toBe(0);
+    vm.runInContext('accounting.noteRefusal(2)', context);
+    vm.runInContext('"ab".repeat(100).replaceAll("a", "xyz")', context);
+    expect(vm.runInContext('charged', context)).toBe(800);
   });
 
   it('is charged by chargePending of the setup, once', () => {
