@@ -6,6 +6,11 @@
  * the one array operation. An array could otherwise grow without the limit seeing it, and a few
  * dozen doublings are enough to exhaust the host's heap.
  *
+ * The other methods that make text are counted here too: `split` by the elements it makes, and
+ * `replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`,
+ * `encodeURIComponent` and `escape` by the chars they add to their input. Of all but `normalize`
+ * and the case conversions, a result that could pass the limit is measured before it is made.
+ *
  * The source below is evaluated in the script's realm, after the string patches, while the
  * realm is still being set up. Three rules:
  *
