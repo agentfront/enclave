@@ -127,4 +127,47 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
       await refused(`return encodeURI('\u4e2d'.repeat(100000)).length;`);
     });
   });
+  describe('concat, normalize and the case conversions', () => {
+    it('return the same text as before', async () => {
+      const result = await run(`
+        const t = 'Stra\u00dfe \ufb01 caf\u0065\u0301';
+        return ['a'.concat('b', 1, null, [2, 3]), t.normalize(), t.normalize('NFKD'), t.toUpperCase(), t.toLowerCase(), t.toLocaleUpperCase('en-US')];
+      `);
+      expect(result.error).toBeUndefined();
+      const t = 'Stra\u00dfe \ufb01 caf\u0065\u0301';
+      expect(result.value).toEqual([
+        'a'.concat('b', '1', 'null', '2,3'),
+        t.normalize(),
+        t.normalize('NFKD'),
+        t.toUpperCase(),
+        t.toLowerCase(),
+        t.toLocaleUpperCase('en-US'),
+      ]);
+    });
+
+    it('concat counts the text it adds toward memoryLimit', async () => {
+      const { added, length } = await usage(`'ab'.repeat(50000)`, `''.concat(s, s, s)`);
+      expect(length).toBe(300000);
+      expect(added).toBeGreaterThanOrEqual(300000 * 2);
+    });
+
+    it('concat refuses text larger than the memory limit', async () => {
+      await refused(
+        `const s = 'x'.repeat(100000); const parts = []; for (let i = 0; i < 20; i++) parts.push(s); return ''.concat(...parts).length;`,
+      );
+    });
+
+    it('normalize and toUpperCase count the chars they add toward memoryLimit', async () => {
+      const normalized = await usage(`'\ufdfa'.repeat(10000)`, `s.normalize('NFKD')`);
+      expect(normalized.length).toBe(180000);
+      expect(normalized.added).toBeGreaterThanOrEqual(170000 * 2);
+      const upper = await usage(`'\u00df'.repeat(50000)`, `s.toUpperCase()`);
+      expect(upper.length).toBe(100000);
+      expect(upper.added).toBeGreaterThanOrEqual(50000 * 2);
+    });
+
+    it('normalize refuses a result past the memory limit', async () => {
+      await refused(`return '\ufdfa'.repeat(40000).normalize('NFKD').length;`);
+    });
+  });
 });

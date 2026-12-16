@@ -1232,6 +1232,41 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     encoding('encodeURI', 9, function (text) { return encodedLength(text, KEPT_BY_URI); });
     encoding('encodeURIComponent', 9, function (text) { return encodedLength(text, KEPT_BY_COMPONENT); });
     encoding('escape', 6, escapedLength);
+
+    // concat: the receiver and each argument are converted once, the length is checked before the text is made, and what is added is charged
+    patch(stringProto, 'concat', function (previous) {
+      return function concat() {
+        if (this === null || this === undefined) return apply(previous, this, arguments);
+        var first = toText(this);
+        var rest = [];
+        var total = first.length;
+        for (var i = 0; i < arguments.length; i++) {
+          var piece = toText(arguments[i]);
+          rest[i] = piece;
+          total += piece.length;
+          checkText(total, 'String.concat');
+        }
+        var result = apply(previous, first, rest);
+        chargeGrowth(result, first.length);
+        return result;
+      };
+    });
+
+    // normalize and the case conversions can write several chars for one: what they add is charged
+    var converting = ['normalize', 'toUpperCase', 'toLowerCase', 'toLocaleUpperCase', 'toLocaleLowerCase'];
+    for (var c = 0; c < converting.length; c++) {
+      (function (name) {
+        patch(stringProto, name, function (previous) {
+          return function () {
+            if (this === null || this === undefined) return apply(previous, this, arguments);
+            var text = toText(this);
+            var result = apply(previous, text, arguments);
+            chargeGrowth(result, text.length);
+            return result;
+          };
+        });
+      })(converting[c]);
+    }
   }
 
   // An array literal with spreads: [a, ...b, ...c] is compiled to
