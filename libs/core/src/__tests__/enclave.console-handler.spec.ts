@@ -353,6 +353,76 @@ describe.each([
 describe.each([
   ['double VM', {}],
   ['single VM', { doubleVm: { enabled: false } }],
+] as Array<[string, CreateEnclaveOptions]>)(
+  'an array JSON cannot write, written as text within the room (%s)',
+  (_name, adapterOptions) => {
+    // 20,000 members are more than either console walks; 5,000 elements of 100 chars each, of which the room of 1,000 holds ten
+    const WIDE_AND_LONG = `
+    let converted = 0;
+    const wide = {};
+    for (let i = 0; i < 20000; i++) wide['k' + i] = undefined;
+    const element = { toString: () => { converted++; return 'x'.repeat(100); } };
+    const tail = [];
+    for (let j = 0; j < 5000; j++) tail.push(element);
+    let outcome = 'written';
+    try {
+      console.log([wide, tail]);
+    } catch (e) {
+      outcome = e.message;
+    }
+    return { outcome, converted };
+  `;
+    const options: CreateEnclaveOptions = {
+      ...adapterOptions,
+      securityLevel: 'PERMISSIVE',
+      maxConsoleOutputBytes: 1000,
+      memoryLimit: 0,
+      validate: false,
+    };
+
+    it('is refused by the default console before more than the room is converted', async () => {
+      const hostConsole = spyOnHostConsole();
+      try {
+        const enclave = new Enclave(options);
+        const result = await enclave.run(WIDE_AND_LONG);
+        enclave.dispose();
+        expect(result.error).toBeUndefined();
+        const { outcome, converted } = result.value as { outcome: string; converted: number };
+        expect(outcome).toMatch(/^Console output size limit exceeded/);
+        expect(converted).toBeLessThanOrEqual(11);
+      } finally {
+        hostConsole.restore();
+      }
+    });
+
+    it('is refused by the handler console before more than the room is converted', async () => {
+      const { calls, handler } = recordingHandler();
+      const enclave = new Enclave({ ...options, consoleHandler: handler });
+      const result = await enclave.run(WIDE_AND_LONG);
+      enclave.dispose();
+      expect(result.error).toBeUndefined();
+      const { outcome, converted } = result.value as { outcome: string; converted: number };
+      expect(outcome).toMatch(/^Console output size limit exceeded/);
+      expect(converted).toBeLessThanOrEqual(11);
+      expect(calls).toEqual([]);
+    });
+
+    it('is written when its text fits', async () => {
+      const { calls, handler } = recordingHandler();
+      const enclave = new Enclave({ ...options, consoleHandler: handler });
+      const result = await enclave.run(
+        `const wide = {}; for (let i = 0; i < 20000; i++) wide['k' + i] = undefined; console.log([wide, [1, 2]]); return 'done';`,
+      );
+      enclave.dispose();
+      expect(result.value).toBe('done');
+      expect(calls).toEqual([['log', '[object Object],1,2']]);
+    });
+  },
+);
+
+describe.each([
+  ['double VM', {}],
+  ['single VM', { doubleVm: { enabled: false } }],
 ] as Array<[string, CreateEnclaveOptions]>)('the handler console and memoryLimit (%s)', (_name, adapterOptions) => {
   it('writes an object within maxConsoleOutputBytes without charging its text to memoryLimit', async () => {
     const { calls, handler } = recordingHandler();

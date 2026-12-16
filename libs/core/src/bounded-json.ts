@@ -54,6 +54,53 @@ export class JsonTraversalLimitError extends Error {
   }
 }
 
+/** `value` as `String` writes it, or a JsonTooLargeError past `limit` chars; an array is joined here, visiting at most `limit + 1` elements. */
+export function textWithin(value: unknown, limit: number): string {
+  if (!Array.isArray(value)) {
+    const converted = String(value);
+    if (converted.length > limit) throw new JsonTooLargeError(limit);
+    return converted;
+  }
+  let text = '';
+  let visits = 0;
+  const joining = new Set<unknown>([value]);
+  // The arrays being joined, outermost first, with the next index of each
+  const arrays: Array<{ items: readonly unknown[]; length: number; next: number }> = [
+    { items: value, length: lengthOf(value), next: 0 },
+  ];
+  while (arrays.length > 0) {
+    const top = arrays[arrays.length - 1];
+    if (top.next >= top.length) {
+      joining.delete(top.items);
+      arrays.pop();
+      continue;
+    }
+    if (++visits > limit + 1) throw new JsonTooLargeError(limit);
+    const index = top.next++;
+    if (index > 0) {
+      text += ',';
+      if (text.length > limit) throw new JsonTooLargeError(limit);
+    }
+    const item = top.items[index];
+    if (item === null || item === undefined) continue;
+    if (Array.isArray(item)) {
+      if (joining.has(item)) continue;
+      joining.add(item);
+      arrays.push({ items: item, length: lengthOf(item), next: 0 });
+      continue;
+    }
+    const piece = String(item);
+    if (text.length + piece.length > limit) throw new JsonTooLargeError(limit);
+    text += piece;
+  }
+  return text;
+}
+
+function lengthOf(array: readonly unknown[]): number {
+  const length: unknown = array.length;
+  return typeof length === 'number' && length > 0 ? length : 0;
+}
+
 /** Whether a value has the internal slot that a built-in's valueOf reads. */
 function hasSlot(valueOf: () => unknown, value: unknown): boolean {
   try {

@@ -39,7 +39,7 @@ import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
-import { JsonTooLargeError, stringifyWithin } from '../bounded-json';
+import { JsonTooLargeError, stringifyWithin, textWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -568,6 +568,16 @@ interface ConsoleStats {
   callCount: number;
 }
 
+/** An object as the console writes it: its JSON text, or where JSON cannot write it, its text as String writes it, both within `room`. */
+function formatObject(value: object, room: number): string {
+  try {
+    return stringifyWithin(value, room) ?? '';
+  } catch (error) {
+    if (error instanceof JsonTooLargeError) throw error;
+    return textWithin(value, room);
+  }
+}
+
 /**
  * Create a rate-limited console wrapper
  * Security: Prevents I/O flood attacks via excessive console.log output
@@ -604,15 +614,14 @@ function createSafeConsole(
           const room = config.maxConsoleOutputBytes - stats.totalBytes - output.length - separator.length;
           try {
             if (room <= 0) throw new JsonTooLargeError(0);
-            text = stringifyWithin(arg, room) ?? '';
+            text = formatObject(arg, room);
           } catch (error) {
             // An object past the room ends the line; the check below then refuses it
             if (error instanceof JsonTooLargeError) {
               stats.totalBytes = config.maxConsoleOutputBytes + 1;
               break;
             }
-            // An object with too many members to walk is written like one JSON cannot write, as text
-            text = String(arg);
+            throw error;
           }
         } else text = String(arg);
         output += separator + text;

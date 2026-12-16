@@ -16,7 +16,7 @@ import type { SerializableParentValidationConfig, SerializableSuspiciousPattern 
 import type { SecurityLevel } from '../types';
 import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE } from '../global-function-gate';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
-import { CONSOLE_FACTORY_SOURCE } from '../console-handler';
+import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import { realmTickSource } from '../deadline-guard';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
@@ -2869,6 +2869,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var TOO_LARGE = {};
   // More members to visit than the limit has bytes: a tool request is refused, a console object is written as text
   var TOO_MANY = {};
+  var textWithin = ${TEXT_WITHIN_SOURCE}(__ag_ArrayIsArray, __ag_String, WeakSet, __ag_objectCreate, TOO_LARGE);
   function stringifyWithin(value, limit) {
     var bytes = 0;
     var visits = 0;
@@ -3345,15 +3346,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           var room = maxConsoleBytes - consoleStats.totalBytes - output.length - (i > 0 ? 1 : 0);
           try {
             if (room <= 0) throw TOO_LARGE;
-            text = stringifyWithin(a, room);
-            if (text === undefined) text = '';
+            try {
+              text = stringifyWithin(a, room);
+              if (text === undefined) text = '';
+            } catch (e) {
+              if (e === TOO_LARGE) throw e;
+              // An object JSON cannot write within the room is written as text, within the room too
+              text = textWithin(a, room);
+            }
           } catch (e) {
             // An object past the room ends the line; the check below then refuses it
             if (e === TOO_LARGE) {
               consoleStats.totalBytes = maxConsoleBytes + 1;
               break;
             }
-            text = String(a);
+            throw e;
           }
         } else text = String(a);
         output += (i > 0 ? ' ' : '') + text;

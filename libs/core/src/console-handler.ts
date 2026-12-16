@@ -54,6 +54,71 @@ export function createConsoleSink(
   };
 }
 
+/** Source of a factory of `textWithin(value, limit)` (see ./bounded-json) for a realm, given its own built-ins and a value to throw. */
+export const TEXT_WITHIN_SOURCE = `
+(function (isArray, toText, WeakSetCtor, objectCreate, tooLarge) {
+  'use strict';
+  var apply = Reflect.apply;
+  var weakHas = WeakSetCtor.prototype.has;
+  var weakAdd = WeakSetCtor.prototype.add;
+  var weakDelete = WeakSetCtor.prototype['delete'];
+  function lengthOf(array) {
+    var length = array.length;
+    return typeof length === 'number' && length > 0 ? length : 0;
+  }
+  return function textWithin(value, limit) {
+    if (!isArray(value)) {
+      var converted = toText(value);
+      if (converted.length > limit) throw tooLarge;
+      return converted;
+    }
+    var text = '';
+    var visits = 0;
+    var joining = new WeakSetCtor();
+    // The arrays being joined, outermost first, with their lengths and the next index of each
+    var arrays = objectCreate(null);
+    var lengths = objectCreate(null);
+    var next = objectCreate(null);
+    var depth = 1;
+    arrays[0] = value;
+    lengths[0] = lengthOf(value);
+    next[0] = 0;
+    apply(weakAdd, joining, [value]);
+    while (depth > 0) {
+      var top = depth - 1;
+      var index = next[top];
+      if (index >= lengths[top]) {
+        apply(weakDelete, joining, [arrays[top]]);
+        arrays[top] = undefined;
+        depth--;
+        continue;
+      }
+      if (++visits > limit + 1) throw tooLarge;
+      next[top] = index + 1;
+      if (index > 0) {
+        text += ',';
+        if (text.length > limit) throw tooLarge;
+      }
+      var item = arrays[top][index];
+      if (item === null || item === undefined) continue;
+      if (isArray(item)) {
+        if (apply(weakHas, joining, [item])) continue;
+        apply(weakAdd, joining, [item]);
+        arrays[depth] = item;
+        lengths[depth] = lengthOf(item);
+        next[depth] = 0;
+        depth++;
+        continue;
+      }
+      var piece = toText(item);
+      if (text.length + piece.length > limit) throw tooLarge;
+      text += piece;
+    }
+    return text;
+  };
+})
+`.trim();
+
 /**
  * Evaluated in a sandbox realm, returns `install(write, maxCalls, maxBytes)`, which builds the
  * script's console there: a frozen, null-prototype object whose realm-local methods format their
@@ -112,6 +177,7 @@ export const CONSOLE_FACTORY_SOURCE = `
   var TOO_LARGE = {};
   // More members to visit than the limit has characters: the object is written as text instead
   var TOO_MANY = {};
+  var textWithin = ${TEXT_WITHIN_SOURCE}(isArray, toText, WeakSet, Object.create, TOO_LARGE);
   function stringifyWithin(value, limit) {
     var length = 0;
     var visits = 0;
@@ -153,9 +219,7 @@ export const CONSOLE_FACTORY_SOURCE = `
     });
   }
 
-  // An argument as it is written in the line, in at most room characters for an object: an
-  // object is written only when the line has room left, and its text within that room. TOO_LARGE
-  // when it does not fit.
+  // An argument as the line writes it: an object only within room (its JSON, or where JSON cannot, its text), else TOO_LARGE
   function formatArgument(value, room) {
     if (value === undefined) return 'undefined';
     if (value === null) return 'null';
@@ -166,7 +230,7 @@ export const CONSOLE_FACTORY_SOURCE = `
         return json === undefined ? '' : json;
       } catch (e) {
         if (e === TOO_LARGE) throw e;
-        return toText(value);
+        return textWithin(value, room);
       }
     }
     return toText(value);
