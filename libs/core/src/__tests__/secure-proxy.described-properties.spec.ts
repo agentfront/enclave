@@ -98,6 +98,21 @@ describe('the prototype of a function behind createSecureProxy', () => {
     expect(arrow.prototype).toBeUndefined();
   });
 
+  it('throws a SecurityError for a function whose prototype is pinned to a primitive', () => {
+    const pinned = Object.defineProperty(function made() {}, 'prototype', { value: 5, writable: false });
+    const proxy = createSecureProxy(pinned) as unknown as { prototype: unknown };
+
+    let thrown: unknown;
+    try {
+      void proxy.prototype;
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect((thrown as Error).name).toBe('SecurityError');
+    expect(Object.getOwnPropertyDescriptor(proxy, 'prototype')?.value).toBe(5);
+  });
+
   it('throws where throwOnBlocked is set', () => {
     const proxy = createSecureProxy(plain, { throwOnBlocked: true }) as unknown as { prototype: unknown };
 
