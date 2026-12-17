@@ -304,12 +304,56 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
     throw createSafeError('Reflect is read-only in the sandbox', 'SecurityError');
   };
 
-  return new Proxy(ReflectObject, {
+  // `newTarget` is taken as a rest element, not an optional parameter: `Reflect.construct`
+  // treats it as PRESENT as soon as a third argument is passed, so an explicit `undefined`
+  // must still reach the native call (and throw) rather than be read as "omitted".
+  const safeConstruct = (ctorTarget: unknown, args: unknown[], ...newTarget: unknown[]): unknown => {
+    // Block Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction constructors
+    if (
+      ctorTarget === FunctionCtor ||
+      ctorTarget === AsyncFunctionCtor ||
+      ctorTarget === GeneratorFunctionCtor ||
+      ctorTarget === AsyncGeneratorFunctionCtor
+    ) {
+      throw createSafeError('Reflect.construct with function constructors is blocked', 'SecurityError');
+    }
+    if (newTarget.length === 0) {
+      return ReflectConstruct(ctorTarget as new (...args: unknown[]) => unknown, args as unknown[]);
+    }
+    return ReflectConstruct(
+      ctorTarget as new (...args: unknown[]) => unknown,
+      args as unknown[],
+      newTarget[0] as new (...args: unknown[]) => unknown,
+    );
+  };
+
+  // Frozen and wrapped once: every read and the descriptor hand out this one function, and no reader can change it.
+  const guardedConstruct = createSecureProxy(Object.freeze(safeConstruct));
+
+  const safeReflect: typeof Reflect = new Proxy(ReflectObject, {
     set: refuseMutation,
     defineProperty: refuseMutation,
     deleteProperty: refuseMutation,
     setPrototypeOf: refuseMutation,
     preventExtensions: refuseMutation,
+
+    getPrototypeOf: () => null,
+
+    // A property is described as read-only data holding what a read of it returns.
+    getOwnPropertyDescriptor(target, prop: string | symbol): PropertyDescriptor | undefined {
+      const descriptor = ReflectGetOwnPropertyDescriptor(target, prop);
+      if (!descriptor) {
+        return undefined;
+      }
+      if (!descriptor.configurable) {
+        throw createSafeError(`Reflect.${String(prop)} cannot be described in the sandbox`, 'SecurityError');
+      }
+      const value: unknown = ReflectGet(safeReflect, prop, safeReflect);
+      if (value === undefined) {
+        return undefined;
+      }
+      return { value, writable: false, enumerable: descriptor.enumerable === true, configurable: true };
+    },
 
     get(_target, prop: string | symbol) {
       if (typeof prop === 'string' && dangerousMethods.has(prop)) {
@@ -326,30 +370,7 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
 
       // Wrap Reflect.construct to block Function constructors
       if (typeof value === 'function' && prop === 'construct') {
-        // `newTarget` is taken as a rest element, not an optional parameter: `Reflect.construct`
-        // treats it as PRESENT as soon as a third argument is passed, so an explicit `undefined`
-        // must still reach the native call (and throw) rather than be read as "omitted".
-        const safeConstruct = function (ctorTarget: unknown, args: unknown[], ...newTarget: unknown[]) {
-          // Block Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction constructors
-          if (
-            ctorTarget === FunctionCtor ||
-            ctorTarget === AsyncFunctionCtor ||
-            ctorTarget === GeneratorFunctionCtor ||
-            ctorTarget === AsyncGeneratorFunctionCtor
-          ) {
-            throw createSafeError('Reflect.construct with function constructors is blocked', 'SecurityError');
-          }
-          if (newTarget.length === 0) {
-            return ReflectConstruct(ctorTarget as new (...args: unknown[]) => unknown, args as unknown[]);
-          }
-          return ReflectConstruct(
-            ctorTarget as new (...args: unknown[]) => unknown,
-            args as unknown[],
-            newTarget[0] as new (...args: unknown[]) => unknown,
-          );
-        };
-        // Wrap so the returned function cannot itself be walked to the host Function constructor.
-        return createSecureProxy(safeConstruct);
+        return guardedConstruct;
       }
 
       // SECURITY: never hand back the RAW native Reflect methods. Each is a host-realm function
@@ -364,6 +385,7 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
       return value;
     },
   });
+  return safeReflect;
 }
 
 /**
@@ -644,6 +666,9 @@ const INTERNAL_SLOT_TYPES = new Set(['[object Promise]']);
  */
 const boundBuiltinMethods = new WeakSet<object>();
 
+/** A method bound to the value it was read from (see memberAsRead) -> that method and that value. */
+const boundMembers = new WeakMap<object, { method: object; holder: object }>();
+
 // The guard of an object a script passed to a host function (see guardObjectArgument in
 // createSecureProxy). A guard hands values on through the membrane that made it, so it is kept
 // the way that membrane's proxies are: per call gate (per execution), otherwise per
@@ -746,6 +771,22 @@ function builtinTag(value: object): string {
     return ReflectApply(ObjectToString, value, []) as string;
   } catch {
     return '';
+  }
+}
+
+/** What a constructor answers for `prototype` where it would otherwise answer with no object. */
+const INERT_PROTOTYPE: object = Object.freeze(Object.create(null));
+
+const CONSTRUCT_PROBE: ProxyHandler<object> = { construct: () => INERT_PROTOTYPE };
+
+/** Whether a value can be called with `new`, asked without calling it. */
+function isConstructor(value: unknown): boolean {
+  if (typeof value !== 'function') return false;
+  try {
+    ReflectConstruct(new Proxy(value, CONSTRUCT_PROBE) as new () => object, []);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -969,6 +1010,47 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       return guard;
     };
 
+    // A value thrown by a call: without the hooks, an object that is not an Error is wrapped like a returned one.
+    const thrownToSandbox = (thrown: unknown): unknown => {
+      const laundered = launderHostError(thrown);
+      if (classifiesValues || !isProxyable(laundered) || isSafeError(laundered) || proxySet.has(laundered)) {
+        return laundered;
+      }
+      return proxyWithDepth(laundered, depth + 1);
+    };
+
+    // A value thrown by a getter or a setter: with the hooks it is left to the airlock in front (see ./realm-airlock).
+    const thrownByAccessor = (thrown: unknown): unknown => (classifiesValues ? thrown : thrownToSandbox(thrown));
+
+    // Without the hooks a script holds this proxy itself: a constructor answers `prototype` with an object.
+    const lendsRealmPrototype = (holder: object, property: string | symbol, answer: unknown): boolean =>
+      !classifiesValues && property === 'prototype' && !isProxyable(answer) && isConstructor(holder);
+
+    // What a read of a blocked name answers where it does not throw.
+    const blockedAnswer = (holder: object, property: string | symbol): unknown =>
+      lendsRealmPrototype(holder, property, undefined) ? INERT_PROTOTYPE : undefined;
+
+    // For methods on objects with internal slots (like Promise), we need to:
+    // 1. Bind the method to the original object so internal slot checks pass
+    // 2. Proxy the bound method to block constructor access
+    // This prevents attacks like: callTool(...).then.constructor
+    const memberAsRead = (holder: object, member: object): unknown => {
+      if (typeof member === 'function' && INTERNAL_SLOT_TYPES.has(builtinTag(holder))) {
+        let boundMethod: object;
+        try {
+          boundMethod = ReflectApply(FunctionBind, member, [holder]);
+        } catch (error) {
+          throw thrownByAccessor(error);
+        }
+        if (isBuiltinMethod(member)) {
+          boundBuiltinMethods.add(boundMethod);
+        }
+        boundMembers.set(boundMethod, { method: member, holder });
+        return proxyWithDepth(boundMethod, depth + 1);
+      }
+      return proxyWithDepth(member, depth + 1);
+    };
+
     const guardMember = (member: unknown, holder: object): unknown => {
       if (typeof member !== 'function') return guardObjectArgument(member);
       const method = function guardedMethod(...hostArgs: unknown[]): unknown {
@@ -1020,7 +1102,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         const descriptor = ObjectGetOwnPropertyDescriptor(target, property);
         if (descriptor && !descriptor.configurable && descriptor.writable === false && 'value' in descriptor) {
           const exactValue: unknown = descriptor.value;
-          if (exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function')) {
+          if (isProxyable(exactValue) || lendsRealmPrototype(target, property, exactValue)) {
             throw createSafeError(
               `Security violation: Access to '${String(propName)}' is blocked. ` +
                 `This property cannot be exposed without breaking the sandbox barrier.`,
@@ -1044,7 +1126,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
               'SecurityError',
             );
           }
-          return undefined;
+          return blockedAnswer(target, property);
         }
 
         // Block function-specific properties if target is a function
@@ -1065,31 +1147,18 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         // Get the actual value. An accessor of a built-in with internal slots (a Map's size, a
         // typed array's length) must run against the instance itself, not against this proxy.
-        const value = ReflectGet(target, property, hasInternalSlots ? target : receiver);
-
-        // For methods on objects with internal slots (like Promise), we need to:
-        // 1. Bind the method to the original object so internal slot checks pass
-        // 2. Proxy the bound method to block constructor access
-        // This prevents attacks like: callTool(...).then.constructor
-        if (typeof value === 'function') {
-          const tag = builtinTag(target);
-          if (INTERNAL_SLOT_TYPES.has(tag)) {
-            // Bind to original object so methods like .then() work correctly
-            // Then proxy the bound function to block .constructor access
-            const boundMethod = ReflectApply(FunctionBind, value, [target]);
-            if (isBuiltinMethod(value)) {
-              boundBuiltinMethods.add(boundMethod);
-            }
-            return proxyWithDepth(boundMethod, depth + 1);
-          }
+        let value: unknown;
+        try {
+          value = ReflectGet(target, property, hasInternalSlots ? target : receiver);
+        } catch (error) {
+          throw thrownByAccessor(error);
         }
 
-        // Recursively proxy objects and functions
         if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-          return proxyWithDepth(value as object, depth + 1);
+          return memberAsRead(target, value as object);
         }
 
-        return value;
+        return lendsRealmPrototype(target, property, value) ? INERT_PROTOTYPE : value;
       },
 
       // Block setting dangerous properties
@@ -1111,7 +1180,11 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return false; // Silently fail
         }
 
-        return ReflectSet(target, property, value, receiver);
+        try {
+          return ReflectSet(target, property, value, receiver);
+        } catch (error) {
+          throw thrownByAccessor(error);
+        }
       },
 
       // Block defining dangerous properties
@@ -1192,8 +1265,25 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           );
         }
 
-        // Must return actual descriptor for other non-configurable properties (proxy invariant)
+        // A non-configurable property that is still writable is described with the value a read answers with.
         if (descriptor && !descriptor.configurable) {
+          if (!('value' in descriptor)) {
+            return descriptor;
+          }
+          // A blocked name must stay listed (proxy invariant), so it is described without its value.
+          if (typeof propName === 'string' && blockedSet.has(propName)) {
+            if (options.onBlocked) {
+              options.onBlocked(target, propName);
+            }
+            return { ...descriptor, value: blockedAnswer(target, property) };
+          }
+          const writableValue: unknown = descriptor.value;
+          if (isProxyable(writableValue)) {
+            return { ...descriptor, value: memberAsRead(target, writableValue) };
+          }
+          if (lendsRealmPrototype(target, property, writableValue)) {
+            return { ...descriptor, value: INERT_PROTOTYPE };
+          }
           return descriptor;
         }
 
@@ -1227,7 +1317,10 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         if (descriptor && 'value' in descriptor) {
           const value: unknown = descriptor.value;
           if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-            return { ...descriptor, value: proxyWithDepth(value as object, depth + 1) };
+            return { ...descriptor, value: memberAsRead(target, value as object) };
+          }
+          if (lendsRealmPrototype(target, property, value)) {
+            return { ...descriptor, value: INERT_PROTOTYPE };
           }
         }
 
@@ -1266,12 +1359,16 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         // Gated functions (host functions from `globals`) are called by the gate, which
         // enforces the limits and returns a value that is already safe for the sandbox.
-        if (options.callGate && options.callGate.gates(target)) {
+        // A method bound to the value it was read from is gated as that method, on that value.
+        const boundMember = boundMembers.get(target);
+        const gatedFunction = boundMember ? boundMember.method : target;
+        if (options.callGate && options.callGate.gates(gatedFunction)) {
           // Only a receiver this membrane wrapped (the host object the method was read from) is
           // passed on. A script value as `this` never reaches a host function, for the same
           // reason its arguments are copied first (see sanitizeArguments in global-function-gate).
-          const hostReceiver = unwrappedThis !== thisArg ? unwrappedThis : undefined;
-          return options.callGate.call(target, hostReceiver, argArray);
+          const wrappedHolder = unwrappedThis !== thisArg ? unwrappedThis : undefined;
+          const hostReceiver = boundMember ? boundMember.holder : wrappedHolder;
+          return options.callGate.call(gatedFunction, hostReceiver, argArray);
         }
 
         // A built-in method of host data runs on host data only. Its arguments are prepared for
@@ -1302,7 +1399,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
             passesHostValuesToCallbacks(target, builtinMethod) ? guardCallbackArguments(argArray) : argArray,
           );
         } catch (error) {
-          throw launderHostError(error);
+          throw thrownToSandbox(error);
         }
 
         // Proxy the return value if it's an object or function
@@ -1320,7 +1417,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       construct(target: any, argArray: any[], newTarget: any): any {
         // A gated host function is only ever called; constructing one would hand back a raw
         // host instance without going through the gate.
-        if (options.callGate && options.callGate.gates(target)) {
+        if (options.callGate && options.callGate.gates(boundMembers.get(target)?.method ?? target)) {
           throw createSafeError('Host functions cannot be called with new', 'TypeError');
         }
 
@@ -1330,7 +1427,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         try {
           instance = ReflectConstruct(target, argArray, newTarget === proxy ? target : newTarget);
         } catch (error) {
-          throw launderHostError(error);
+          throw thrownToSandbox(error);
         }
 
         // Proxy the instance so the created object stays behind the security barrier.
