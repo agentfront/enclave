@@ -145,6 +145,16 @@ describe('Object as a constructor in the double VM', () => {
     expect(answers).toEqual(['refused', 'refused', 'defined', 'true', 'undefined']);
   });
 
+  it('stays extensible, and says so when a script tries to lock it', async () => {
+    const answers = await run<string[]>(
+      `const freeze = () => { try { Object.freeze(Object); return 'frozen'; } catch (error) { return error.name; } };
+       return [freeze(), String(Reflect.preventExtensions(Object)), String(Reflect.isExtensible(Object))];`,
+      { securityLevel: 'PERMISSIVE' },
+    );
+
+    expect(answers).toEqual(['TypeError', 'false', 'true']);
+  });
+
   it.each(['SECURE', 'STANDARD', 'PERMISSIVE'] as const)(
     'keeps its static methods and plain calls at %s',
     async (securityLevel) => {

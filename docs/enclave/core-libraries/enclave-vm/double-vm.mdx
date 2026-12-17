@@ -205,7 +205,7 @@ For host-owned values the membrane therefore refuses that read with a `SecurityE
 
 A property that is non-configurable but still writable (a writable data property of a sealed object, a property defined with `Object.defineProperty` and only `writable: true`) has no such constraint. Its descriptor holds the same wrapped value a read returns, and a method is described as a read hands it out: called on the object it belongs to. If its name is one the membrane blocks, the property stays listed and is described with `value: undefined`.
 
-On `Object` and the other functions of the sandbox's own realm that it reaches through the membrane, a script can define a property only as configurable. A definition that would leave it non-configurable, including one that leaves out `configurable` for a new property, throws a `SecurityError`.
+On `Object` and the other functions of the sandbox's own realm that it reaches through the membrane, a script can define a property only as configurable. A definition that would leave it non-configurable, including one that leaves out `configurable` for a new property, throws a `SecurityError`. These functions also stay extensible: `Object.freeze(Object)` throws a `TypeError`, and `Reflect.preventExtensions(Object)` returns `false`.
 
 Values owned by the sandbox's own realms keep the exact-value behavior. Their intrinsics run with code generation from strings disabled, and `new Array()` and `instanceof` both depend on reading a pinned `prototype`.
 
