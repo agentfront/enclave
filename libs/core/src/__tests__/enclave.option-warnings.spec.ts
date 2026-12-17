@@ -56,6 +56,23 @@ describe('warnings for validate: false and transform: false', () => {
     expect(warnings).toHaveLength(2);
   });
 
+  it('a console.warn that throws does not stop the enclave from being created, and the next one warns', () => {
+    const Enclave = freshEnclaveClass();
+    const failingWarn = jest.spyOn(console, 'warn').mockImplementation(() => {
+      throw new Error('the console is closed');
+    });
+    try {
+      expect(() => new Enclave({ validate: false }).dispose()).not.toThrow();
+    } finally {
+      failingWarn.mockRestore();
+    }
+
+    const warnings = warningsWhileCreating(Enclave, [{ validate: false }]);
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('validate: false');
+  });
+
   it('the default options print nothing', () => {
     const Enclave = freshEnclaveClass();
 

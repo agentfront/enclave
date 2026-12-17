@@ -161,8 +161,12 @@ const warnedSwitches = new Set<keyof typeof SWITCHED_OFF_WARNINGS>();
 
 function warnSwitchedOff(option: keyof typeof SWITCHED_OFF_WARNINGS): void {
   if (warnedSwitches.has(option)) return;
-  warnedSwitches.add(option);
-  console.warn(SWITCHED_OFF_WARNINGS[option]);
+  try {
+    console.warn(SWITCHED_OFF_WARNINGS[option]);
+    warnedSwitches.add(option);
+  } catch {
+    // A console that throws does not stop the enclave from being created; the next one warns again
+  }
 }
 
 /**
