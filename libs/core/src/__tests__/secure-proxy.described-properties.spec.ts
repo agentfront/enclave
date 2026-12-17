@@ -1,0 +1,182 @@
+/**
+ * What `createSecureProxy` and `createSafeReflect` answer when a property is described.
+ *
+ * A descriptor holds what a read of the property returns: the proxy of an object, never another
+ * value. The same goes for a value that a function, a getter or a setter throws.
+ */
+
+import { createSafeReflect, createSecureProxy } from '../secure-proxy';
+
+describe('a property described through createSecureProxy', () => {
+  it.each([
+    ['a property of a sealed object', () => Object.seal({ limits: { max: 10 } }), 'limits'],
+    [
+      'a property defined with Object.defineProperty',
+      () => Object.defineProperty({}, 'limits', { value: { max: 10 }, writable: true, enumerable: true }),
+      'limits',
+    ],
+    ['an element of a sealed array', () => Object.seal([{ max: 10 }]), '0'],
+    ['a property of a plain object', () => ({ limits: { max: 10 } }), 'limits'],
+  ])('describes %s with the proxy a read returns', (_title, make, key) => {
+    const target = make() as Record<string, { max: number }>;
+    const proxy = createSecureProxy(target);
+
+    const descriptor = Object.getOwnPropertyDescriptor(proxy, key);
+
+    expect(descriptor?.value).toBe(proxy[key]);
+    expect(descriptor?.value).not.toBe(target[key]);
+    expect(descriptor?.value.max).toBe(10);
+  });
+
+  it('keeps the attributes of the property and a primitive value', () => {
+    const proxy = createSecureProxy(Object.seal({ name: 'sealed' }));
+
+    expect(Object.getOwnPropertyDescriptor(proxy, 'name')).toEqual({
+      value: 'sealed',
+      writable: true,
+      enumerable: true,
+      configurable: false,
+    });
+  });
+
+  it('describes every own property at once', () => {
+    const proxy = createSecureProxy(Object.seal({ limits: { max: 10 }, name: 'sealed' }));
+
+    const descriptors = Object.getOwnPropertyDescriptors(proxy);
+
+    expect(Object.keys(descriptors)).toEqual(['limits', 'name']);
+    expect(descriptors.limits.value).toBe(proxy.limits);
+  });
+
+  it('keeps a property named prototype listed, describes it without its value and reports it', () => {
+    const reported: string[] = [];
+    const target = Object.defineProperty({}, 'prototype', { value: { max: 10 }, writable: true });
+    const proxy = createSecureProxy(target, { onBlocked: (_target, property) => reported.push(String(property)) });
+
+    const descriptor = Object.getOwnPropertyDescriptor(proxy, 'prototype');
+
+    expect(descriptor).toEqual({ value: undefined, writable: true, enumerable: false, configurable: false });
+    expect(Reflect.ownKeys(proxy)).toEqual(['prototype']);
+    expect(reported).toEqual(['prototype']);
+  });
+});
+
+describe('the prototype of a function behind createSecureProxy', () => {
+  function plain(this: { made?: boolean }) {
+    this.made = true;
+  }
+
+  it('is an empty frozen object for a function that can be used with new', () => {
+    const answer = (createSecureProxy(plain) as unknown as { prototype: object }).prototype;
+
+    expect(Object.getPrototypeOf(answer)).toBeNull();
+    expect(Reflect.ownKeys(answer)).toEqual([]);
+    expect(Object.isFrozen(answer)).toBe(true);
+    expect(answer).not.toBe(plain.prototype);
+  });
+
+  it('is undefined for a function that cannot be used with new', () => {
+    const arrow = createSecureProxy(() => 1) as unknown as { prototype: unknown };
+
+    expect(arrow.prototype).toBeUndefined();
+  });
+
+  it('throws where throwOnBlocked is set', () => {
+    const proxy = createSecureProxy(plain, { throwOnBlocked: true }) as unknown as { prototype: unknown };
+
+    expect(() => proxy.prototype).toThrow(/prototype/);
+  });
+
+  it('leaves the keys of the function listable', () => {
+    const proxy = createSecureProxy(Object.assign(plain.bind({}), { label: 'bound' }));
+
+    expect(Object.keys(proxy)).toEqual(['label']);
+    expect({ ...proxy }).toEqual({ label: 'bound' });
+  });
+
+  it('lets a class extend the function', () => {
+    const Base = createSecureProxy(plain) as unknown as new () => { made?: boolean };
+    class Extended extends Base {}
+
+    expect(new Extended().made).toBe(true);
+  });
+});
+
+describe('a value thrown behind createSecureProxy', () => {
+  const detail = { code: 7, context: { step: 'load' } };
+
+  it('is a proxy of the object a function throws', () => {
+    const fails = createSecureProxy(() => {
+      throw detail;
+    });
+
+    let caught: typeof detail | undefined;
+    try {
+      fails();
+    } catch (thrown) {
+      caught = thrown as typeof detail;
+    }
+
+    expect(caught).not.toBe(detail);
+    expect(caught?.code).toBe(7);
+    expect(caught?.context.step).toBe('load');
+  });
+
+  it('is a proxy of the object a getter or a setter throws', () => {
+    const proxy = createSecureProxy({
+      get value(): number {
+        throw detail;
+      },
+      set value(_next: number) {
+        throw detail;
+      },
+    });
+
+    const caught: Array<typeof detail> = [];
+    for (const access of [() => proxy.value, () => (proxy.value = 1)]) {
+      try {
+        access();
+      } catch (thrown) {
+        caught.push(thrown as typeof detail);
+      }
+    }
+
+    expect(caught.map((thrown) => thrown.code)).toEqual([7, 7]);
+    expect(caught.every((thrown) => thrown !== detail)).toBe(true);
+  });
+
+  it('is still an error with its message when a function throws an Error', () => {
+    const fails = createSecureProxy(() => {
+      throw new RangeError('out of range');
+    });
+
+    expect(() => fails()).toThrow('out of range');
+  });
+});
+
+describe('the namespace createSafeReflect returns', () => {
+  const safeReflect = createSafeReflect('STANDARD') as typeof Reflect;
+
+  it('describes a method as read-only data holding the function a read returns', () => {
+    expect(Object.getOwnPropertyDescriptor(safeReflect, 'ownKeys')).toEqual({
+      value: safeReflect.ownKeys,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  });
+
+  it('does not describe a method it does not offer', () => {
+    expect(safeReflect.setPrototypeOf).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(safeReflect, 'setPrototypeOf')).toBeUndefined();
+  });
+
+  it('has no prototype', () => {
+    expect(Object.getPrototypeOf(safeReflect)).toBeNull();
+  });
+
+  it('still offers its methods', () => {
+    expect(safeReflect.ownKeys({ a: 1 })).toEqual(['a']);
+    expect(safeReflect.has({ a: 1 }, 'a')).toBe(true);
+  });
+});

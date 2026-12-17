@@ -304,12 +304,30 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
     throw createSafeError('Reflect is read-only in the sandbox', 'SecurityError');
   };
 
-  return new Proxy(ReflectObject, {
+  const safeReflect: typeof Reflect = new Proxy(ReflectObject, {
     set: refuseMutation,
     defineProperty: refuseMutation,
     deleteProperty: refuseMutation,
     setPrototypeOf: refuseMutation,
     preventExtensions: refuseMutation,
+
+    getPrototypeOf: () => null,
+
+    // A property is described as read-only data holding what a read of it returns.
+    getOwnPropertyDescriptor(target, prop: string | symbol): PropertyDescriptor | undefined {
+      const descriptor = ReflectGetOwnPropertyDescriptor(target, prop);
+      if (!descriptor) {
+        return undefined;
+      }
+      if (!descriptor.configurable) {
+        throw createSafeError(`Reflect.${String(prop)} cannot be described in the sandbox`, 'SecurityError');
+      }
+      const value: unknown = ReflectGet(safeReflect, prop, safeReflect);
+      if (value === undefined) {
+        return undefined;
+      }
+      return { value, writable: false, enumerable: descriptor.enumerable === true, configurable: true };
+    },
 
     get(_target, prop: string | symbol) {
       if (typeof prop === 'string' && dangerousMethods.has(prop)) {
@@ -364,6 +382,7 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
       return value;
     },
   });
+  return safeReflect;
 }
 
 /**
@@ -749,6 +768,22 @@ function builtinTag(value: object): string {
   }
 }
 
+/** What a constructor answers for `prototype` where it would otherwise answer with no object. */
+const INERT_PROTOTYPE: object = Object.freeze(Object.create(null));
+
+const CONSTRUCT_PROBE: ProxyHandler<object> = { construct: () => INERT_PROTOTYPE };
+
+/** Whether a value can be called with `new`, asked without calling it. */
+function isConstructor(value: unknown): boolean {
+  if (typeof value !== 'function') return false;
+  try {
+    ReflectConstruct(new Proxy(value, CONSTRUCT_PROBE) as new () => object, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Create a secure proxy that blocks dangerous property access
  *
@@ -969,6 +1004,26 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       return guard;
     };
 
+    // A value thrown by a call: without the hooks, an object that is not an Error is wrapped like a returned one.
+    const thrownToSandbox = (thrown: unknown): unknown => {
+      const laundered = launderHostError(thrown);
+      if (classifiesValues || !isProxyable(laundered) || isSafeError(laundered) || proxySet.has(laundered)) {
+        return laundered;
+      }
+      return proxyWithDepth(laundered, depth + 1);
+    };
+
+    // A value thrown by a getter or a setter: with the hooks it is left to the airlock in front (see ./realm-airlock).
+    const thrownByAccessor = (thrown: unknown): unknown => (classifiesValues ? thrown : thrownToSandbox(thrown));
+
+    // Without the hooks a script holds this proxy itself: a constructor answers `prototype` with an object.
+    const lendsRealmPrototype = (holder: object, property: string | symbol, answer: unknown): boolean =>
+      !classifiesValues && property === 'prototype' && !isProxyable(answer) && isConstructor(holder);
+
+    // What a read of a blocked name answers where it does not throw.
+    const blockedAnswer = (holder: object, property: string | symbol): unknown =>
+      lendsRealmPrototype(holder, property, undefined) ? INERT_PROTOTYPE : undefined;
+
     const guardMember = (member: unknown, holder: object): unknown => {
       if (typeof member !== 'function') return guardObjectArgument(member);
       const method = function guardedMethod(...hostArgs: unknown[]): unknown {
@@ -1020,7 +1075,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         const descriptor = ObjectGetOwnPropertyDescriptor(target, property);
         if (descriptor && !descriptor.configurable && descriptor.writable === false && 'value' in descriptor) {
           const exactValue: unknown = descriptor.value;
-          if (exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function')) {
+          if (isProxyable(exactValue) || lendsRealmPrototype(target, property, exactValue)) {
             throw createSafeError(
               `Security violation: Access to '${String(propName)}' is blocked. ` +
                 `This property cannot be exposed without breaking the sandbox barrier.`,
@@ -1044,7 +1099,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
               'SecurityError',
             );
           }
-          return undefined;
+          return blockedAnswer(target, property);
         }
 
         // Block function-specific properties if target is a function
@@ -1065,7 +1120,12 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         // Get the actual value. An accessor of a built-in with internal slots (a Map's size, a
         // typed array's length) must run against the instance itself, not against this proxy.
-        const value = ReflectGet(target, property, hasInternalSlots ? target : receiver);
+        let value: unknown;
+        try {
+          value = ReflectGet(target, property, hasInternalSlots ? target : receiver);
+        } catch (error) {
+          throw thrownByAccessor(error);
+        }
 
         // For methods on objects with internal slots (like Promise), we need to:
         // 1. Bind the method to the original object so internal slot checks pass
@@ -1089,7 +1149,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return proxyWithDepth(value as object, depth + 1);
         }
 
-        return value;
+        return lendsRealmPrototype(target, property, value) ? INERT_PROTOTYPE : value;
       },
 
       // Block setting dangerous properties
@@ -1111,7 +1171,11 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return false; // Silently fail
         }
 
-        return ReflectSet(target, property, value, receiver);
+        try {
+          return ReflectSet(target, property, value, receiver);
+        } catch (error) {
+          throw thrownByAccessor(error);
+        }
       },
 
       // Block defining dangerous properties
@@ -1192,8 +1256,22 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           );
         }
 
-        // Must return actual descriptor for other non-configurable properties (proxy invariant)
+        // A non-configurable property that is still writable is described with the value a read answers with.
         if (descriptor && !descriptor.configurable) {
+          if (!('value' in descriptor)) {
+            return descriptor;
+          }
+          // A blocked name must stay listed (proxy invariant), so it is described without its value.
+          if (typeof propName === 'string' && blockedSet.has(propName)) {
+            if (options.onBlocked) {
+              options.onBlocked(target, propName);
+            }
+            return { ...descriptor, value: blockedAnswer(target, property) };
+          }
+          const writableValue: unknown = descriptor.value;
+          if (isProxyable(writableValue)) {
+            return { ...descriptor, value: proxyWithDepth(writableValue, depth + 1) };
+          }
           return descriptor;
         }
 
@@ -1302,7 +1380,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
             passesHostValuesToCallbacks(target, builtinMethod) ? guardCallbackArguments(argArray) : argArray,
           );
         } catch (error) {
-          throw launderHostError(error);
+          throw thrownToSandbox(error);
         }
 
         // Proxy the return value if it's an object or function
@@ -1330,7 +1408,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         try {
           instance = ReflectConstruct(target, argArray, newTarget === proxy ? target : newTarget);
         } catch (error) {
-          throw launderHostError(error);
+          throw thrownToSandbox(error);
         }
 
         // Proxy the instance so the created object stays behind the security barrier.

@@ -203,11 +203,13 @@ Custom `globals`, and everything reachable from what they return, are wrapped in
 
 For host-owned values the membrane therefore refuses that read with a `SecurityError` whenever the pinned value is an object or a function — returning the reference would place an unwrapped host object graph within reach of sandboxed code, and that graph's prototype chain leads to the host `Function` constructor. Pinned **primitives** are still reported as-is, so numeric constants and slots pinned to `undefined` read normally.
 
+A property that is non-configurable but still writable (every property of a sealed object, a property defined with the defaults of `Object.defineProperty`) has no such constraint. Its descriptor holds the same wrapped value a read returns. If its name is one the membrane blocks, the property stays listed and is described with `value: undefined`.
+
 Values owned by the sandbox's own realms keep the exact-value behavior. Their intrinsics run with code generation from strings disabled, and `new Array()` and `instanceof` both depend on reading a pinned `prototype`.
 
 The practical consequence for embedders: sandboxed code should receive only plain serialized data, never live host objects. A structurally cloned or JSON-projected value has no pinned members and reads normally, whereas a Zod schema pins `_zod` and every class pins `prototype`.
 
-The exported `createSecureProxy()` helper applies the same rule and always treats its target as host-owned.
+The exported `createSecureProxy()` helper applies the same rules and always treats its target as host-owned. Where it answers a blocked name with `undefined` instead of throwing, a function that can be used with `new` answers a read of `prototype` with an empty frozen object.
 
 ## Performance Considerations
 
