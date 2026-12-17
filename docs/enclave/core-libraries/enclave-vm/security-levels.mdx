@@ -39,6 +39,8 @@ const customEnclave = new Enclave({
 
 The level also selects the globals a script may use (`STRICT` has no `parseInt`, `parseFloat`, `isNaN`, `isFinite`, URI functions, `Set`, `Map`, `Error`, `TypeError` and `RangeError`; `console` without a `consoleHandler` exists only at `PERMISSIVE`), what the runtime refuses on every value (`secureProxyConfig`), and the defaults of the [worker pool](/core-libraries/enclave-vm/worker-pool), the [reference sidecar](/core-libraries/enclave-vm/reference-sidecar) and the [Babel transform](/core-libraries/enclave-vm/babel-transform). `memoryLimit` is 1 MB at every level.
 
+With `realmGlobals: 'security-level'` (the default with `validate: false`), `Reflect` exists at `SECURE`, `STANDARD` and `PERMISSIVE`. In both VMs it has no `setPrototypeOf`, and at `SECURE` also no `apply` or `defineProperty`. Values from `globals` are read-only at every level: a write throws, also at `PERMISSIVE`.
+
 `sanitizeStackTraces` concerns errors made outside the sandbox: an error made inside it has no `stack` at any level, and that includes `new Error('x')` in a script (see [Configuration](/core-libraries/enclave-vm/configuration#security-options)).
 
 <Note>

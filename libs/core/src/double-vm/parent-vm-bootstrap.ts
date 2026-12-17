@@ -25,6 +25,8 @@ import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
+import { HOST_VALUE_READ_ONLY_MESSAGE } from '../realm-airlock';
+import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCall } from '../replayed-calls';
 
 /**
@@ -1062,6 +1064,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     : [];
 
   const sanitizeContextCode = generateSanitizeContextCode(securityLevel, hasRealmAllowlist);
+  // Where the realm keeps Reflect, the script gets the reduced one the single VM installs
+  const reducedReflectMethods = realmReflectBlockedMethods(securityLevel);
   const patternDetectorsCode = generatePatternDetectorsCode(suspiciousPatterns);
 
   // Patch code executed inside VM realms to prevent leaking host stack traces via error.stack.
@@ -2141,23 +2145,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     if (refusedOnHostData) {
       return createSecureProxy(function() {
-        return refuseHostWrite("Calling '" + propName + "' on the value", undefined);
+        return refuseHostWrite("Calling '" + propName + "' on the value");
       }, depth + 1, false);
     }
     return null;
   }
 
-  function refuseHostWrite(action, whenIgnored) {
+  function refuseHostWrite(action) {
     if (throwOnBlocked) {
       throw createSafeError(
         "Security violation: " + action + " is blocked. " +
         "Values passed in globals are read-only inside the sandbox."
       );
     }
-    // Where blocked operations do not throw (PERMISSIVE), the write is dropped and the trap
-    // reports whenIgnored. For set, defineProperty and deleteProperty that is success: a false
-    // result is a TypeError in strict-mode code, which would not be "ignored".
-    return whenIgnored;
+    // Where blocked reads do not throw (PERMISSIVE), a write still does, as in the single VM
+    throw createSafeError(${JSON.stringify(HOST_VALUE_READ_ONLY_MESSAGE)}, 'TypeError');
   }
 
   /**
@@ -2370,7 +2372,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           return false;
         }
         if (host) {
-          return refuseHostWrite("Setting '" + propName + "'", true);
+          return refuseHostWrite("Setting '" + propName + "'");
         }
         return __ag_ReflectSet(obj, property, value, receiver);
       },
@@ -2386,7 +2388,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           return false;
         }
         if (host) {
-          return refuseHostWrite("Defining '" + propName + "'", true);
+          return refuseHostWrite("Defining '" + propName + "'");
         }
         // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
         var definesFixed = descriptor && (descriptor.configurable === false ||
@@ -2404,7 +2406,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       },
       deleteProperty: function(_target, property) {
         if (host) {
-          return refuseHostWrite("Deleting '" + String(property) + "'", true);
+          return refuseHostWrite("Deleting '" + String(property) + "'");
         }
         return __ag_ReflectDeleteProperty(obj, property);
       },
@@ -2415,8 +2417,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // execution. A shell must stay extensible, or the engine would start holding the traps
       // above to the shell's own (empty) shape instead of letting them answer for obj.
       preventExtensions: host ? function() {
-        // The engine checks a true result against the target, so this one cannot report success.
-        return refuseHostWrite('Freezing or sealing the value', false);
+        return refuseHostWrite('Freezing or sealing the value');
       } : (shelled ? function() { return false; } : undefined),
       getOwnPropertyDescriptor: function(_target, property) {
         var propName = String(property);
@@ -2579,7 +2580,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // chain is how the membrane tells it from a value of the script (see 'foreign' above).
       setPrototypeOf: (host || shelled || foreign) ? function() {
         if (host) {
-          return refuseHostWrite('Changing the prototype of the value', false);
+          return refuseHostWrite('Changing the prototype of the value');
         }
         return false;
       } : undefined,
@@ -3456,6 +3457,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     filename: 'inner-scrub.js'
   }).runInContext(innerContext);
 
+  // createSafeReflect(blocked) of the inner realm (see ../realm-safe-reflect), on its pristine Reflect.
+  var __ag_createSafeReflect = new vm.Script(${JSON.stringify(REALM_SAFE_REFLECT_SOURCE)}, {
+    filename: 'inner-reflect.js'
+  }).runInContext(innerContext);
+
   // The inner half of the membrane (see INNER_REALM_GUARD_SOURCE): makes the proxies, and wraps
   // every function of this realm or of the host that inner-realm code is handed directly.
   __ag_innerMembrane = new vm.Script(${JSON.stringify(INNER_REALM_GUARD_SOURCE)}, {
@@ -4239,6 +4245,20 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       '})();';
     try { var s = new vm.Script(neutralizeCode); s.runInContext(innerContext); } catch(e) { /* defense-in-depth */ }
   })();
+
+  // The script's Reflect, as in the single VM; not where the allowlist removes it, nor over a custom global
+  ${
+    reducedReflectMethods === undefined
+      ? ''
+      : `if ((!__ag_realmAllowed || __ag_realmAllowed.Reflect === true) && !__ag_hasOwnProperty.call(innerContext, 'Reflect')) {
+    __ag_defineProperty(innerContext, 'Reflect', {
+      value: __ag_createSafeReflect(${JSON.stringify(reducedReflectMethods)}),
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+  }`
+  }
 
   // Remove dangerous globals from the inner realm. This is the LAST setup step: the trusted
   // scripts above have captured the intrinsics they need (Proxy, Reflect, ...), and script code
