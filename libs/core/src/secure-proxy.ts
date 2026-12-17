@@ -666,6 +666,9 @@ const INTERNAL_SLOT_TYPES = new Set(['[object Promise]']);
  */
 const boundBuiltinMethods = new WeakSet<object>();
 
+/** A method bound to the value it was read from (see memberAsRead) -> that method and that value. */
+const boundMembers = new WeakMap<object, { method: object; holder: object }>();
+
 // The guard of an object a script passed to a host function (see guardObjectArgument in
 // createSecureProxy). A guard hands values on through the membrane that made it, so it is kept
 // the way that membrane's proxies are: per call gate (per execution), otherwise per
@@ -1042,6 +1045,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         if (isBuiltinMethod(member)) {
           boundBuiltinMethods.add(boundMethod);
         }
+        boundMembers.set(boundMethod, { method: member, holder });
         return proxyWithDepth(boundMethod, depth + 1);
       }
       return proxyWithDepth(member, depth + 1);
@@ -1277,6 +1281,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           if (isProxyable(writableValue)) {
             return { ...descriptor, value: memberAsRead(target, writableValue) };
           }
+          if (lendsRealmPrototype(target, property, writableValue)) {
+            return { ...descriptor, value: INERT_PROTOTYPE };
+          }
           return descriptor;
         }
 
@@ -1311,6 +1318,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           const value: unknown = descriptor.value;
           if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
             return { ...descriptor, value: memberAsRead(target, value as object) };
+          }
+          if (lendsRealmPrototype(target, property, value)) {
+            return { ...descriptor, value: INERT_PROTOTYPE };
           }
         }
 
@@ -1349,12 +1359,16 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         // Gated functions (host functions from `globals`) are called by the gate, which
         // enforces the limits and returns a value that is already safe for the sandbox.
-        if (options.callGate && options.callGate.gates(target)) {
+        // A method bound to the value it was read from is gated as that method, on that value.
+        const boundMember = boundMembers.get(target);
+        const gatedFunction = boundMember ? boundMember.method : target;
+        if (options.callGate && options.callGate.gates(gatedFunction)) {
           // Only a receiver this membrane wrapped (the host object the method was read from) is
           // passed on. A script value as `this` never reaches a host function, for the same
           // reason its arguments are copied first (see sanitizeArguments in global-function-gate).
-          const hostReceiver = unwrappedThis !== thisArg ? unwrappedThis : undefined;
-          return options.callGate.call(target, hostReceiver, argArray);
+          const wrappedHolder = unwrappedThis !== thisArg ? unwrappedThis : undefined;
+          const hostReceiver = boundMember ? boundMember.holder : wrappedHolder;
+          return options.callGate.call(gatedFunction, hostReceiver, argArray);
         }
 
         // A built-in method of host data runs on host data only. Its arguments are prepared for
@@ -1403,7 +1417,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       construct(target: any, argArray: any[], newTarget: any): any {
         // A gated host function is only ever called; constructing one would hand back a raw
         // host instance without going through the gate.
-        if (options.callGate && options.callGate.gates(target)) {
+        if (options.callGate && options.callGate.gates(boundMembers.get(target)?.method ?? target)) {
           throw createSafeError('Host functions cannot be called with new', 'TypeError');
         }
 

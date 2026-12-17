@@ -73,6 +73,28 @@ describe('a property described through createSecureProxy', () => {
     }
   });
 
+  it('gates a method of a promise as that method on that promise, read or described', () => {
+    function custom(this: unknown): string {
+      return 'ungated';
+    }
+    const promise = Object.defineProperty(Promise.resolve(1), 'custom', { value: custom, configurable: true });
+    const calls: unknown[] = [];
+    const proxy = createSecureProxy(promise, {
+      callGate: {
+        gates: (target) => target === custom,
+        call: (_target, thisArg) => {
+          calls.push(thisArg);
+          return 'gated';
+        },
+      },
+    }) as unknown as { custom: () => string };
+
+    const described = Object.getOwnPropertyDescriptor(proxy, 'custom')?.value as () => string;
+
+    expect([proxy.custom(), described()]).toEqual(['gated', 'gated']);
+    expect(calls).toEqual([promise, promise]);
+  });
+
   it('keeps the attributes of the property and a primitive value', () => {
     const proxy = createSecureProxy(Object.seal({ name: 'sealed' }));
 
@@ -174,6 +196,19 @@ describe('the prototype of a function behind createSecureProxy', () => {
 
       expect(Object.getPrototypeOf(answer)).toBeNull();
       expect(Object.isFrozen(answer)).toBe(true);
+    });
+
+    it.each([
+      ['non-configurable', () => Object.defineProperty(function made() {}, 'prototype', { value: 5 })],
+      [
+        'configurable',
+        () => Object.defineProperty(plain.bind({}), 'prototype', { value: 5, writable: true, configurable: true }),
+      ],
+    ])('is described as a read answers it where a %s writable prototype holds a primitive', (_title, make) => {
+      const proxy = createSecureProxy(make(), { levelConfig }) as unknown as { prototype: object };
+
+      expect(Object.getOwnPropertyDescriptor(proxy, 'prototype')?.value).toBe(proxy.prototype);
+      expect(Object.isFrozen(proxy.prototype)).toBe(true);
     });
 
     it('is the proxy of the prototype object a function has', () => {
