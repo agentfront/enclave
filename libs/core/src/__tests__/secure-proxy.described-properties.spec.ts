@@ -28,6 +28,23 @@ describe('a property described through createSecureProxy', () => {
     expect(descriptor?.value.max).toBe(10);
   });
 
+  it.each([
+    ['configurable', true],
+    ['non-configurable', false],
+  ])('describes a %s method of a promise bound to the promise, as a read does', async (_title, configurable) => {
+    const promise = Object.defineProperty(Promise.resolve(7), 'then', {
+      value: Promise.prototype.then,
+      writable: true,
+      configurable,
+    });
+    const proxy = createSecureProxy(promise);
+
+    const described = Object.getOwnPropertyDescriptor(proxy, 'then')?.value as Promise<number>['then'];
+
+    await expect(described((value) => value * 2)).resolves.toBe(14);
+    await expect(proxy.then((value) => value * 2)).resolves.toBe(14);
+  });
+
   it('keeps the attributes of the property and a primitive value', () => {
     const proxy = createSecureProxy(Object.seal({ name: 'sealed' }));
 

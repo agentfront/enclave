@@ -203,7 +203,7 @@ Custom `globals`, and everything reachable from what they return, are wrapped in
 
 For host-owned values the membrane therefore refuses that read with a `SecurityError` whenever the pinned value is an object or a function — returning the reference would place an unwrapped host object graph within reach of sandboxed code, and that graph's prototype chain leads to the host `Function` constructor. Pinned **primitives** are still reported as-is, so numeric constants and slots pinned to `undefined` read normally.
 
-A property that is non-configurable but still writable (every property of a sealed object, a property defined with the defaults of `Object.defineProperty`) has no such constraint. Its descriptor holds the same wrapped value a read returns, and a method is described as a read hands it out: called on the object it belongs to. If its name is one the membrane blocks, the property stays listed and is described with `value: undefined`.
+A property that is non-configurable but still writable (a writable data property of a sealed object, a property defined with `Object.defineProperty` and only `writable: true`) has no such constraint. Its descriptor holds the same wrapped value a read returns, and a method is described as a read hands it out: called on the object it belongs to. If its name is one the membrane blocks, the property stays listed and is described with `value: undefined`.
 
 On `Object` and the other functions of the sandbox's own realm that it reaches through the membrane, a script can define a property only as configurable. A definition that would leave it non-configurable, including one that leaves out `configurable` for a new property, throws a `SecurityError`.
 

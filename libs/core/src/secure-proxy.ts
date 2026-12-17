@@ -1027,6 +1027,21 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     const blockedAnswer = (holder: object, property: string | symbol): unknown =>
       lendsRealmPrototype(holder, property, undefined) ? INERT_PROTOTYPE : undefined;
 
+    // For methods on objects with internal slots (like Promise), we need to:
+    // 1. Bind the method to the original object so internal slot checks pass
+    // 2. Proxy the bound method to block constructor access
+    // This prevents attacks like: callTool(...).then.constructor
+    const memberAsRead = (holder: object, member: object): unknown => {
+      if (typeof member === 'function' && INTERNAL_SLOT_TYPES.has(builtinTag(holder))) {
+        const boundMethod = ReflectApply(FunctionBind, member, [holder]);
+        if (isBuiltinMethod(member)) {
+          boundBuiltinMethods.add(boundMethod);
+        }
+        return proxyWithDepth(boundMethod, depth + 1);
+      }
+      return proxyWithDepth(member, depth + 1);
+    };
+
     const guardMember = (member: unknown, holder: object): unknown => {
       if (typeof member !== 'function') return guardObjectArgument(member);
       const method = function guardedMethod(...hostArgs: unknown[]): unknown {
@@ -1130,26 +1145,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           throw thrownByAccessor(error);
         }
 
-        // For methods on objects with internal slots (like Promise), we need to:
-        // 1. Bind the method to the original object so internal slot checks pass
-        // 2. Proxy the bound method to block constructor access
-        // This prevents attacks like: callTool(...).then.constructor
-        if (typeof value === 'function') {
-          const tag = builtinTag(target);
-          if (INTERNAL_SLOT_TYPES.has(tag)) {
-            // Bind to original object so methods like .then() work correctly
-            // Then proxy the bound function to block .constructor access
-            const boundMethod = ReflectApply(FunctionBind, value, [target]);
-            if (isBuiltinMethod(value)) {
-              boundBuiltinMethods.add(boundMethod);
-            }
-            return proxyWithDepth(boundMethod, depth + 1);
-          }
-        }
-
-        // Recursively proxy objects and functions
         if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-          return proxyWithDepth(value as object, depth + 1);
+          return memberAsRead(target, value as object);
         }
 
         return lendsRealmPrototype(target, property, value) ? INERT_PROTOTYPE : value;
@@ -1273,7 +1270,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           }
           const writableValue: unknown = descriptor.value;
           if (isProxyable(writableValue)) {
-            return { ...descriptor, value: proxyWithDepth(writableValue, depth + 1) };
+            return { ...descriptor, value: memberAsRead(target, writableValue) };
           }
           return descriptor;
         }
@@ -1308,7 +1305,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         if (descriptor && 'value' in descriptor) {
           const value: unknown = descriptor.value;
           if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-            return { ...descriptor, value: proxyWithDepth(value as object, depth + 1) };
+            return { ...descriptor, value: memberAsRead(target, value as object) };
           }
         }
 
