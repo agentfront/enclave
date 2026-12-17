@@ -575,6 +575,27 @@ describe('host-function globals', () => {
         );
       });
 
+      it('refuses a compiler that hangs on a function in globals, called through call', async () => {
+        const compiler = Object.getPrototypeOf(async () => undefined).constructor;
+        const enclave = makeEnclave(adapter, {
+          allowFunctionsInGlobals: true,
+          globals: { helper: Object.assign(() => 1, { compile: compiler }) },
+          validate: false,
+          transform: false,
+        });
+
+        const result = await enclave.run(`async function __ag_main() {
+          try {
+            helper.compile.call(null, 'return 1 +');
+            return 'called';
+          } catch (e) {
+            return e.message;
+          }
+        }`);
+
+        expect(result.value).toBe(COMPILE_REFUSED);
+      });
+
       it.each([
         ['a direct call', `compile('return 1 +')`],
         ['call', `compile.call(null, 'return 1 +')`],
