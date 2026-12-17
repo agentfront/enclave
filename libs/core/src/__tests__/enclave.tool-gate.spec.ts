@@ -564,12 +564,15 @@ describe('host-function globals', () => {
             yield undefined;
           }).constructor,
         ],
-      ])('refuses a call to the host %s passed in globals', async (_name, compiler) => {
-        const enclave = makeEnclave(adapter, { allowFunctionsInGlobals: true, globals: { compile: compiler } });
+      ])('refuses the host %s in globals when the enclave is created, also nested', (_name, compiler) => {
+        const options = { ...adapter.options, allowFunctionsInGlobals: true };
 
-        const result = await enclave.run(callCompiler('return 1'));
-
-        expect(result.value).toBe(COMPILE_REFUSED);
+        expect(() => new Enclave({ ...options, globals: { compile: compiler } })).toThrow(
+          /host function that compiles code/,
+        );
+        expect(() => new Enclave({ ...options, globals: { tools: { compile: compiler } } })).toThrow(
+          /host function that compiles code/,
+        );
       });
 
       it.each([
