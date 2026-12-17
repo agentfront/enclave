@@ -110,6 +110,23 @@ describe('a write through createSecureProxy', () => {
     expect(Reflect.deleteProperty(fn, 'meta')).toBe(false);
     expect(Object.keys(hostFunction)).toEqual(['meta']);
   });
+
+  it('is refused whether or not a proxy with the ownership hooks was made for the same value first', () => {
+    const hooks = { ownedBySandbox: () => false };
+    const hookedFirst = makeHost();
+    const hooked = createSecureProxy(hookedFirst, hooks);
+    const standalone = createSecureProxy(hookedFirst);
+    const standaloneFirst = makeHost();
+    const laterStandalone = createSecureProxy(standaloneFirst);
+    const laterHooked = createSecureProxy(standaloneFirst, hooks);
+
+    expect(standalone).not.toBe(hooked);
+    expect(laterHooked).not.toBe(laterStandalone);
+    expect(Reflect.set(standalone, 'count', 2)).toBe(false);
+    expect(Reflect.set(laterStandalone, 'count', 2)).toBe(false);
+    expect(hookedFirst).toEqual(makeHost());
+    expect(standaloneFirst).toEqual(makeHost());
+  });
 });
 
 describe('a built-in method called through createSecureProxy on a host value', () => {
@@ -144,6 +161,36 @@ describe('a built-in method called through createSecureProxy on a host value', (
     expect(() => createSecureProxy(global).exec('aa')).toThrow(/read-only/);
     expect(() => createSecureProxy(sticky).test('aa')).toThrow(/read-only/);
     expect(global.lastIndex + sticky.lastIndex).toBe(0);
+  });
+
+  it('refuses a match where reading a flag of the RegExp throws, with its own error', () => {
+    const thrownByFlag = { fromTheFlag: true };
+    const pattern = Object.defineProperty(/a/, 'global', {
+      get() {
+        throw thrownByFlag;
+      },
+    });
+    let caught: unknown;
+    try {
+      createSecureProxy(pattern).test('a');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).not.toBe(thrownByFlag);
+    expect(String((caught as Error).message)).toMatch(/read-only/);
+  });
+
+  it('refuses growing a SharedArrayBuffer', () => {
+    type GrowableBuffer = SharedArrayBuffer & { grow(byteLength: number): void };
+    const GrowableSharedArrayBuffer = SharedArrayBuffer as unknown as new (
+      byteLength: number,
+      options: { maxByteLength: number },
+    ) => GrowableBuffer;
+    const buffer = new GrowableSharedArrayBuffer(8, { maxByteLength: 16 });
+
+    expect(() => createSecureProxy(buffer).grow(16)).toThrow(/read-only/);
+    expect(buffer.byteLength).toBe(8);
   });
 });
 

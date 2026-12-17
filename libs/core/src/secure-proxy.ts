@@ -541,14 +541,21 @@ export interface SecureProxyOptions {
  * they go away with the gate) and never shared through the global cache.
  */
 const gatedProxyCaches = new WeakMap<object, WeakMap<object, object>>();
+const standaloneGatedProxyCaches = new WeakMap<object, WeakMap<object, object>>();
 
-function gatedProxyCache(gate: object): WeakMap<object, object> {
-  let cache = gatedProxyCaches.get(gate);
+function gatedProxyCache(gate: object, classifiesValues: boolean): WeakMap<object, object> {
+  const caches = classifiesValues ? gatedProxyCaches : standaloneGatedProxyCaches;
+  let cache = caches.get(gate);
   if (!cache) {
     cache = new WeakMap<object, object>();
-    gatedProxyCaches.set(gate, cache);
+    caches.set(gate, cache);
   }
   return cache;
+}
+
+/** Whether the ownedBySandbox or heldBySandbox hook is set: without them the membrane is read-only. */
+function hasOwnershipHooks(options: SecureProxyOptions): boolean {
+  return options.ownedBySandbox !== undefined || options.heldBySandbox !== undefined;
 }
 
 /**
@@ -613,6 +620,11 @@ function getFullCacheKey(options: SecureProxyOptions): string {
   // Throw on blocked (only include if true)
   if (options.throwOnBlocked) {
     parts.push('T:1');
+  }
+
+  // The hooks decide whether writes reach the host value
+  if (hasOwnershipHooks(options)) {
+    parts.push('H:1');
   }
 
   return parts.join('|') || 'default';
@@ -831,9 +843,16 @@ function changesReceiver(method: unknown, receiver: object): boolean {
   if (tag === '[object String]') {
     return false;
   }
-  return (
-    tag !== '[object RegExp]' || ReflectGet(receiver, 'global') === true || ReflectGet(receiver, 'sticky') === true
-  );
+  return tag !== '[object RegExp]' || readsAsSet(receiver, 'global') || readsAsSet(receiver, 'sticky');
+}
+
+/** Whether a flag of a RegExp reads as true; a read that throws counts as true, and what it threw is dropped. */
+function readsAsSet(receiver: object, flag: string): boolean {
+  try {
+    return ReflectGet(receiver, flag) === true;
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -855,7 +874,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
   const cacheKey = getFullCacheKey(options);
 
   // Gated proxies are cached per gate (per execution), everything else in the global cache
-  const gateCache = options.callGate ? gatedProxyCache(options.callGate) : undefined;
+  const gateCache = options.callGate ? gatedProxyCache(options.callGate, hasOwnershipHooks(options)) : undefined;
   const lookupCached = (obj: object): object | undefined =>
     gateCache ? gateCache.get(obj) : proxyCache.get(obj)?.get(cacheKey);
 
@@ -907,7 +926,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
   // Whether this membrane can tell a value the sandbox may hold as it is from a value of the
   // host (see ownedBySandbox and heldBySandbox). Without either hook everything is wrapped.
   const { ownedBySandbox, heldBySandbox } = options;
-  const classifiesValues = ownedBySandbox !== undefined || heldBySandbox !== undefined;
+  const classifiesValues = hasOwnershipHooks(options);
   const passesAsItIs = (value: object): boolean =>
     (heldBySandbox !== undefined && heldBySandbox(value)) ||
     (ownedBySandbox !== undefined && !proxySet.has(value) && ownedBySandbox(value));

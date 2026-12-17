@@ -198,6 +198,9 @@ const MUTATING_BUILTIN_METHODS: WeakSet<object> = (() => {
   add(ObjectGetPrototypeOf(Uint8Array.prototype), ['set', 'fill', 'sort', 'reverse', 'copyWithin']);
   add(DataView.prototype, settersOf(DataView.prototype));
   add(ArrayBuffer.prototype, ['resize', 'transfer', 'transferToFixedLength']);
+  if (typeof SharedArrayBuffer === 'function') {
+    add(SharedArrayBuffer.prototype, ['grow']);
+  }
   add(RegExp.prototype, ['compile']);
   add(Object.prototype, ['__defineGetter__', '__defineSetter__']);
   return methods;
