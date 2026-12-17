@@ -27,6 +27,7 @@ import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { HOST_VALUE_READ_ONLY_MESSAGE } from '../realm-airlock';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
+import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCall } from '../replayed-calls';
 
 /**
@@ -3851,27 +3852,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   Object.freeze(WeakSet.prototype);
   Object.freeze(WeakMap.prototype);
 
-  // Freeze INNER VM prototypes (used by literals like '', [], etc.)
-  (function() {
-    var freezeCode =
-      'Object.freeze(Object.prototype);' +
-      'Object.freeze(Array.prototype);' +
-      'Object.freeze(Function.prototype);' +
-      'Object.freeze(String.prototype);' +
-      'Object.freeze(Number.prototype);' +
-      'Object.freeze(Boolean.prototype);' +
-      'Object.freeze(Date.prototype);' +
-      'Object.freeze(Error.prototype);' +
-      'Object.freeze(TypeError.prototype);' +
-      'Object.freeze(RangeError.prototype);' +
-      'Object.freeze(SyntaxError.prototype);' +
-      'Object.freeze(ReferenceError.prototype);' +
-      'Object.freeze(URIError.prototype);' +
-      'Object.freeze(EvalError.prototype);' +
-      'Object.freeze(Promise.prototype);';
-    var freezeScript = new vm.Script(freezeCode);
-    freezeScript.runInContext(innerContext);
-  })();
+  // Freeze INNER VM prototypes (used by literals like '', [], etc.), the same list as the single VM
+  var freezeInnerPrototypes = new vm.Script(${JSON.stringify(REALM_PROTOTYPE_FREEZER_SOURCE)}, {
+    filename: 'inner-freeze-prototypes.js'
+  }).runInContext(innerContext);
+  freezeInnerPrototypes();
 
   // HARDENING 5: Wrap error constructors to freeze instances
   // V8-generated errors (like stack overflow RangeError) are created internally,
