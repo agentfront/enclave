@@ -1362,6 +1362,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
   const __ag_ReflectOwnKeys = Reflect.ownKeys;
   const __ag_ReflectApply = Reflect.apply;
+  const __ag_ReflectConstruct = Reflect.construct;
   const __ag_ReflectHas = Reflect.has;
   const __ag_ReflectDeleteProperty = Reflect.deleteProperty;
   const __ag_ReflectGetPrototypeOf = Reflect.getPrototypeOf;
@@ -1570,8 +1571,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // - a host promise is adopted into a promise of this realm before it is wrapped
   //   (see adoptHostPromise), so its methods are this realm's.
   // The only callables proxied directly are the constructors registered here, which need the
-  // construct and 'prototype' behavior of a real target and belong to this sandbox's realms.
+  // construct and 'prototype' behavior of a real target and belong to the inner realm.
   const realmOwnedCallables = new WeakSet();
+
+  // Constructors of this realm that a script uses with new: proxied over a shell that has [[Construct]].
+  const shelledConstructors = new WeakSet();
 
   // Forwarder -> the method it calls, so 'length' and 'name' still describe the method.
   const forwardedMethods = new WeakMap();
@@ -2206,7 +2210,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // [[Construct]]; the traps below answer for the real function, obj, which they close over.
     // Every trap therefore reads obj and ignores its target argument.
     var shelled = typeof obj === 'function' && !realmOwnedCallables.has(obj);
-    var proxyTarget = shelled ? newCallableShell() : obj;
+    var constructible = shelled && shelledConstructors.has(obj);
+    var proxyTarget = !shelled ? obj : (constructible ? newConstructorShell() : newCallableShell());
 
     // Whether obj is a value of THIS realm: neither the host's nor the script's own (an array a
     // built-in made, a tool result, a promise of this realm, a forwarder). Decided once, here:
@@ -2215,6 +2220,45 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var foreign = !host && !belongsToInnerRealm(obj);
     if (foreign && typeof obj === 'object' && !__ag_ArrayIsArray(obj)) {
       guardScriptFunctionsOf(obj);
+    }
+
+    // A function read off obj as the script gets it: a method of a host value is called on obj.
+    function memberFunction(value, propName) {
+      // A function of the script that sits on a value of this realm is the script's own: it
+      // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
+      if (foreign) {
+        if (guardedScriptFunctions.has(value)) {
+          return guardedScriptFunctions.get(value);
+        }
+        if (isScriptFunction(value)) {
+          return value;
+        }
+      }
+      // The text of a host function is a fixed form, never its source: toString (and
+      // toLocaleString, which calls it) read off a host function answer with that form. A
+      // forwarder stands for the host method it calls, and its own methods are this realm's.
+      if (host && typeof obj === 'function') {
+        var ownTextMethod = value === __ag_FunctionToString || value === __ag_ObjectToLocaleString;
+        var functionText = hostFunctionText(
+          ownTextMethod ? null : value,
+          forwardedMethods.has(obj) ? forwardedMethods.get(obj) : obj
+        );
+        if (typeof functionText === 'string') {
+          return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
+        }
+      }
+      var hostBuiltin = host && hostIsBuiltinMethod(value);
+      // push, sort, Map.prototype.set, ... called on host data would write to the host's
+      // own object without ever reaching the set trap.
+      var refusedMethod = hostBuiltin ? refusedHostBuiltin(value, propName, depth) : null;
+      if (refusedMethod) {
+        return refusedMethod;
+      }
+      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
+      if (hostBuiltin) {
+        ungatedHostFunctions.add(method);
+      }
+      return createSecureProxy(method, depth + 1, host);
     }
 
     var handler = {
@@ -2292,41 +2336,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         // block constructor access. It is a closure rather than value.bind(obj): a bound
         // function keeps the realm of its target (see realmOwnedCallables).
         if (typeof value === 'function') {
-          // A function of the script that sits on a value of this realm is the script's own: it
-          // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
-          if (foreign) {
-            if (guardedScriptFunctions.has(value)) {
-              return guardedScriptFunctions.get(value);
-            }
-            if (isScriptFunction(value)) {
-              return value;
-            }
-          }
-          // The text of a host function is a fixed form, never its source: toString (and
-          // toLocaleString, which calls it) read off a host function answer with that form. A
-          // forwarder stands for the host method it calls, and its own methods are this realm's.
-          if (host && typeof obj === 'function') {
-            var ownTextMethod = value === __ag_FunctionToString || value === __ag_ObjectToLocaleString;
-            var functionText = hostFunctionText(
-              ownTextMethod ? null : value,
-              forwardedMethods.has(obj) ? forwardedMethods.get(obj) : obj
-            );
-            if (typeof functionText === 'string') {
-              return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
-            }
-          }
-          var hostBuiltin = host && hostIsBuiltinMethod(value);
-          // push, sort, Map.prototype.set, ... called on host data would write to the host's
-          // own object without ever reaching the set trap.
-          var refusedMethod = hostBuiltin ? refusedHostBuiltin(value, propName, depth) : null;
-          if (refusedMethod) {
-            return refusedMethod;
-          }
-          var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
-          if (hostBuiltin) {
-            ungatedHostFunctions.add(method);
-          }
-          return createSecureProxy(method, depth + 1, host);
+          return memberFunction(value, propName);
         }
 
         // Recursively proxy nested objects to maintain security barrier
@@ -2367,9 +2377,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         if (host) {
           return refuseHostWrite("Defining '" + propName + "'", true);
         }
-        // A shell cannot vouch for a non-configurable property (it has none), so the engine
-        // would reject the definition after it had already been applied to the real function.
-        if (shelled && descriptor && descriptor.configurable === false) {
+        // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
+        var definesFixed = descriptor && (descriptor.configurable === false ||
+          (!('configurable' in descriptor) && !__ag_hasOwnProperty.call(obj, property)));
+        if (shelled && definesFixed) {
           throw createSafeError(
             "Security violation: Defining non-configurable property '" + propName + "' on a function is blocked."
           );
@@ -2460,7 +2471,17 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
                 : createSecureProxy(descriptor.value, depth + 1, false);
               return described;
             }
-            return descriptor;
+            if (!host || !('value' in descriptor)) {
+              return descriptor;
+            }
+            // A blocked name must stay listed (proxy invariant): it is described without its value.
+            if (blockedPropertiesSet.has(propName)) {
+              var hidden = {};
+              for (var hk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, hk)) hidden[hk] = descriptor[hk]; }
+              hidden.value = undefined;
+              return hidden;
+            }
+            // What is left is a writable property of a host value: its value is wrapped below.
           }
           descriptor = reportable(descriptor);
         }
@@ -2497,20 +2518,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         }
 
         // Wrap object/function values so a descriptor read cannot hand back a raw reference that
-        // the get trap would otherwise have proxied. A built-in method the get trap withholds on
-        // host data (one that changes its receiver, or runs a regular expression) is withheld
-        // here in the same way: a descriptor is another way to read the same property.
+        // the get trap would otherwise have proxied. A method of a host value is described as the
+        // get trap hands it out (see memberFunction), so one the get trap withholds on host data
+        // (one that changes its receiver, or runs a regular expression) is withheld here too.
         if (descriptor && 'value' in descriptor) {
           var value = descriptor.value;
           if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
             var wrapped = {};
             for (var dk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, dk)) wrapped[dk] = descriptor[dk]; }
-            var refusedValue = (host && typeof value === 'function' && hostIsBuiltinMethod(value))
-              ? refusedHostBuiltin(value, propName, depth)
-              : null;
-            wrapped.value = refusedValue || (guardedScriptFunctions.has(value)
-              ? guardedScriptFunctions.get(value)
-              : createSecureProxy(value, depth + 1, host));
+            if (host && typeof value === 'function') {
+              wrapped.value = memberFunction(value, propName);
+            } else {
+              wrapped.value = guardedScriptFunctions.has(value)
+                ? guardedScriptFunctions.get(value)
+                : createSecureProxy(value, depth + 1, host);
+            }
             return wrapped;
           }
         }
@@ -2589,7 +2611,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // not report null for a non-extensible target), masking legitimate errors.
       construct: host ? function() {
         throw createSafeError('Host functions cannot be called with new', 'TypeError');
-      } : undefined
+      } : (constructible ? function(_target, args, newTarget) {
+        // The shell only lends its realm: obj makes the object, which is wrapped like a call result.
+        return createSecureProxy(__ag_ReflectConstruct(obj, args, newTarget), 0, false);
+      } : undefined)
     };
 
     // Nothing a trap throws reaches the script without going through launderThrown.
@@ -3462,6 +3487,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     '(function() { "use strict"; return function() { return () => {}; }; })()',
     { filename: 'inner-callable-shell.js' }
   ).runInContext(innerContext);
+  // The same for a constructor: a bound function has [[Construct]] and no 'prototype' of its own.
+  var newConstructorShell = new vm.Script(
+    '(function() { "use strict"; var bind = Function.prototype.bind; var apply = Reflect.apply; ' +
+      'return function() { return apply(bind, function() {}, []); }; })()',
+    { filename: 'inner-constructor-shell.js' }
+  ).runInContext(innerContext);
   var innerObjectPrototype = new vm.Script('Object.prototype', {
     filename: 'inner-object-prototype.js'
   }).runInContext(innerContext);
@@ -4044,15 +4075,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   }
 
   // The constructors the script uses with new and instanceof. They are proxied directly (see
-  // realmOwnedCallables): each belongs to the inner realm, except SafeObject, which is a
-  // function of this realm. Neither realm can generate code from strings.
+  // realmOwnedCallables): each belongs to the inner realm, which cannot generate code from strings.
   [
     innerIntrinsics.Array, innerIntrinsics.String, innerIntrinsics.Number, innerIntrinsics.Boolean,
     innerIntrinsics.Date, innerIntrinsics.RegExp, innerIntrinsics.Error, innerIntrinsics.TypeError,
-    innerIntrinsics.RangeError, innerIntrinsics.Promise, SafeObject
+    innerIntrinsics.RangeError, innerIntrinsics.Promise
   ].forEach(function(constructor) {
     realmOwnedCallables.add(constructor);
   });
+  // SafeObject is a function of this realm: its proxy stands on a constructor shell of the inner realm.
+  shelledConstructors.add(SafeObject);
 
   // Add safe standard globals wrapped with secure proxy
   // Use inner context intrinsics for constructors to ensure patched prototypes are used
