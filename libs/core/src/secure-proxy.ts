@@ -42,9 +42,8 @@ const ReflectDefineProperty = Reflect.defineProperty;
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectApply = Reflect.apply;
-const StringOf = String;
+const ObjectIs = Object.is;
 const StringValueOf = String.prototype.valueOf;
-const StringIndexOf = String.prototype.indexOf;
 const ReflectHas = Reflect.has;
 const ReflectDeleteProperty = Reflect.deleteProperty;
 const ReflectPreventExtensions = Reflect.preventExtensions;
@@ -839,6 +838,8 @@ function describedOnShell<U extends object>(handler: ProxyHandler<U>): ProxyHand
 const RegExpPrototype = RegExp.prototype;
 const RegExpGlobalFlag = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'global')?.get as (this: RegExp) => boolean;
 const RegExpStickyFlag = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'sticky')?.get as (this: RegExp) => boolean;
+const RegExpFlags = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'flags')?.get;
+const RegExpSearch = RegExpPrototype[Symbol.search];
 
 // The matches that set `lastIndex` to 0 first where the RegExp's `global` or `flags` property reads as global
 const LAST_INDEX_RESETTING_MATCHES: ReadonlySet<unknown> = new Set([
@@ -858,7 +859,14 @@ function changesReceiver(method: unknown, receiver: object): boolean {
   if (statefulFlag === undefined) {
     return !isStringObject(receiver);
   }
-  return statefulFlag || (LAST_INDEX_RESETTING_MATCHES.has(method) && readsAsGlobal(receiver));
+  if (statefulFlag) {
+    return true;
+  }
+  // search sets a lastIndex other than 0 to 0 while it runs
+  if (method === RegExpSearch) {
+    return !ObjectIs(ReflectGet(receiver, 'lastIndex'), 0);
+  }
+  return LAST_INDEX_RESETTING_MATCHES.has(method) && !hasBuiltinFlagProperties(receiver);
 }
 
 /**
@@ -882,16 +890,21 @@ function isStringObject(value: object): boolean {
   }
 }
 
-/** Whether `global` or `flags` of a RegExp reads as global; a read that throws counts as global, and what it threw is dropped. */
-function readsAsGlobal(receiver: object): boolean {
-  try {
-    if (ReflectGet(receiver, 'global') === true) {
-      return true;
-    }
-    return ReflectApply(StringIndexOf, StringOf(ReflectGet(receiver, 'flags')), ['g']) !== -1;
-  } catch {
-    return true;
+/**
+ * Whether `global` and `flags` of a RegExp are the built-in getters of `RegExp.prototype`, which read its own
+ * flags. Only own descriptors and the prototype of the RegExp are looked at, so no code of the host runs.
+ */
+function hasBuiltinFlagProperties(regExp: object): boolean {
+  if (ReflectGetOwnPropertyDescriptor(regExp, 'global') || ReflectGetOwnPropertyDescriptor(regExp, 'flags')) {
+    return false;
   }
+  if (ObjectGetPrototypeOf(regExp) !== RegExpPrototype) {
+    return false;
+  }
+  return (
+    ReflectGetOwnPropertyDescriptor(RegExpPrototype, 'global')?.get === RegExpGlobalFlag &&
+    ReflectGetOwnPropertyDescriptor(RegExpPrototype, 'flags')?.get === RegExpFlags
+  );
 }
 
 /**

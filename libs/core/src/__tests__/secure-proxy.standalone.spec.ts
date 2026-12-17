@@ -229,9 +229,28 @@ describe('a built-in method called through createSecureProxy on a host value', (
     expect(messageOf(() => createSecureProxy(globalTaggedAsString).exec('a'))).toMatch(/read-only/);
     expect(messageOf(() => createSecureProxy(plainReadingAsGlobal)[Symbol.replace]('a', 'b'))).toMatch(/read-only/);
     expect(createSecureProxy(plainReadingAsGlobal).exec('a')?.[0]).toBe('a');
+    expect(
+      messageOf(() => createSecureProxy(Object.defineProperty(/a/, 'flags', { get: () => '' }))[Symbol.match]('a')),
+    ).toMatch(/read-only/);
+    expect(createSecureProxy(/a/)[Symbol.match]('a')?.[0]).toBe('a');
     expect([globalReadingAsNot.lastIndex, globalTaggedAsString.lastIndex, plainReadingAsGlobal.lastIndex]).toEqual([
       0, 0, 2,
     ]);
+  });
+
+  it('refuses search on a RegExp whose lastIndex is not 0, and runs it where lastIndex is 0', () => {
+    const moved = /a/;
+    moved.lastIndex = 3;
+    let caught: unknown;
+    try {
+      createSecureProxy(moved)[Symbol.search]('a');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(String((caught as Error).message)).toMatch(/read-only/);
+    expect(moved.lastIndex).toBe(3);
+    expect(createSecureProxy(/a/)[Symbol.search]('ba')).toBe(1);
   });
 
   it('refuses growing a SharedArrayBuffer', () => {
