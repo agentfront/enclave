@@ -127,6 +127,34 @@ describe('a write through createSecureProxy', () => {
     expect(hookedFirst).toEqual(makeHost());
     expect(standaloneFirst).toEqual(makeHost());
   });
+
+  it('is refused in a callback of a host method whether or not a proxy with the hooks guarded the same argument first', () => {
+    const element = { name: 'host' };
+    const hostSet = new Set([element]);
+    const gate = { gates: () => false, call: () => undefined };
+    const writes: boolean[] = [];
+    let writing = false;
+    const setLike = {
+      size: 1,
+      has(value: Record<string, unknown>) {
+        if (writing) writes.push(Reflect.set(value, 'name', 'changed'));
+        return true;
+      },
+      keys: () => [][Symbol.iterator](),
+    };
+    type SubsetChecking = { isSubsetOf(other: object): boolean };
+    const hooked = createSecureProxy(hostSet, {
+      callGate: gate,
+      ownedBySandbox: () => false,
+    }) as unknown as SubsetChecking;
+    const standalone = createSecureProxy(hostSet, { callGate: gate }) as unknown as SubsetChecking;
+
+    expect(hooked.isSubsetOf(setLike)).toBe(true);
+    writing = true;
+    expect(standalone.isSubsetOf(setLike)).toBe(true);
+    expect(writes).toEqual([false]);
+    expect(element.name).toBe('host');
+  });
 });
 
 describe('a built-in method called through createSecureProxy on a host value', () => {
@@ -163,22 +191,47 @@ describe('a built-in method called through createSecureProxy on a host value', (
     expect(global.lastIndex + sticky.lastIndex).toBe(0);
   });
 
-  it('refuses a match where reading a flag of the RegExp throws, with its own error', () => {
+  it('runs test on a RegExp without reading its properties, and refuses replace where reading global throws, with its own error', () => {
     const thrownByFlag = { fromTheFlag: true };
     const pattern = Object.defineProperty(/a/, 'global', {
       get() {
         throw thrownByFlag;
       },
     });
+    const proxy = createSecureProxy(pattern);
     let caught: unknown;
     try {
-      createSecureProxy(pattern).test('a');
+      proxy[Symbol.replace]('a', 'b');
     } catch (error) {
       caught = error;
     }
 
+    expect(proxy.test('a')).toBe(true);
     expect(caught).not.toBe(thrownByFlag);
     expect(String((caught as Error).message)).toMatch(/read-only/);
+  });
+
+  it('goes by the flags of the RegExp itself, whatever its properties say', () => {
+    const globalReadingAsNot = Object.defineProperty(/a/g, 'global', { value: false });
+    const globalTaggedAsString = Object.defineProperty(/a/g, Symbol.toStringTag, { value: 'String' });
+    const plainReadingAsGlobal = Object.defineProperty(/a/, 'global', { value: true });
+    plainReadingAsGlobal.lastIndex = 2;
+    const messageOf = (match: () => unknown): string => {
+      try {
+        match();
+      } catch (error) {
+        return String((error as Error).message);
+      }
+      return 'nothing';
+    };
+
+    expect(messageOf(() => createSecureProxy(globalReadingAsNot).exec('a'))).toMatch(/read-only/);
+    expect(messageOf(() => createSecureProxy(globalTaggedAsString).exec('a'))).toMatch(/read-only/);
+    expect(messageOf(() => createSecureProxy(plainReadingAsGlobal)[Symbol.replace]('a', 'b'))).toMatch(/read-only/);
+    expect(createSecureProxy(plainReadingAsGlobal).exec('a')?.[0]).toBe('a');
+    expect([globalReadingAsNot.lastIndex, globalTaggedAsString.lastIndex, plainReadingAsGlobal.lastIndex]).toEqual([
+      0, 0, 2,
+    ]);
   });
 
   it('refuses growing a SharedArrayBuffer', () => {

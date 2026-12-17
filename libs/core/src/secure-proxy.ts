@@ -42,6 +42,9 @@ const ReflectDefineProperty = Reflect.defineProperty;
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectApply = Reflect.apply;
+const StringOf = String;
+const StringValueOf = String.prototype.valueOf;
+const StringIndexOf = String.prototype.indexOf;
 const ReflectHas = Reflect.has;
 const ReflectDeleteProperty = Reflect.deleteProperty;
 const ReflectPreventExtensions = Reflect.preventExtensions;
@@ -700,16 +703,18 @@ function refuseCompiling(): never {
 
 // The guard of an object a script passed to a host function (see guardObjectArgument in
 // createSecureProxy). A guard hands values on through the membrane that made it, so it is kept
-// the way that membrane's proxies are: per call gate (per execution), otherwise per
+// the way that membrane's proxies are: per call gate (per execution) and per mode, otherwise per
 // configuration. The same object passed through another membrane gets that membrane's guard.
 const argumentGuards = new WeakMap<object, Map<string, object>>();
 const gatedArgumentGuards = new WeakMap<object, WeakMap<object, object>>();
+const standaloneGatedArgumentGuards = new WeakMap<object, WeakMap<object, object>>();
 
-function gatedArgumentGuardCache(gate: object): WeakMap<object, object> {
-  let cache = gatedArgumentGuards.get(gate);
+function gatedArgumentGuardCache(gate: object, classifiesValues: boolean): WeakMap<object, object> {
+  const caches = classifiesValues ? gatedArgumentGuards : standaloneGatedArgumentGuards;
+  let cache = caches.get(gate);
   if (!cache) {
     cache = new WeakMap<object, object>();
-    gatedArgumentGuards.set(gate, cache);
+    caches.set(gate, cache);
   }
   return cache;
 }
@@ -831,6 +836,16 @@ function describedOnShell<U extends object>(handler: ProxyHandler<U>): ProxyHand
   };
 }
 
+const RegExpPrototype = RegExp.prototype;
+const RegExpGlobalFlag = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'global')?.get as (this: RegExp) => boolean;
+const RegExpStickyFlag = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'sticky')?.get as (this: RegExp) => boolean;
+
+// The matches that set `lastIndex` to 0 first where the RegExp's `global` or `flags` property reads as global
+const LAST_INDEX_RESETTING_MATCHES: ReadonlySet<unknown> = new Set([
+  RegExpPrototype[Symbol.match],
+  RegExpPrototype[Symbol.replace],
+]);
+
 /** Whether a built-in method writes to the value it is called on (a RegExp match writes `lastIndex`). */
 function changesReceiver(method: unknown, receiver: object): boolean {
   if (isMutatingBuiltinMethod(method)) {
@@ -839,17 +854,41 @@ function changesReceiver(method: unknown, receiver: object): boolean {
   if (!isRegExpMatchMethod(method)) {
     return false;
   }
-  const tag = builtinTag(receiver);
-  if (tag === '[object String]') {
-    return false;
+  const statefulFlag = regExpStatefulFlag(receiver);
+  if (statefulFlag === undefined) {
+    return !isStringObject(receiver);
   }
-  return tag !== '[object RegExp]' || readsAsSet(receiver, 'global') || readsAsSet(receiver, 'sticky');
+  return statefulFlag || (LAST_INDEX_RESETTING_MATCHES.has(method) && readsAsGlobal(receiver));
 }
 
-/** Whether a flag of a RegExp reads as true; a read that throws counts as true, and what it threw is dropped. */
-function readsAsSet(receiver: object, flag: string): boolean {
+/**
+ * Whether the RegExp's own `global` or `sticky` flag is set, the flags `exec` goes by, read from the
+ * RegExp itself and not through its properties; undefined where the value is not a RegExp.
+ */
+function regExpStatefulFlag(value: object): boolean | undefined {
   try {
-    return ReflectGet(receiver, flag) === true;
+    return ReflectApply(RegExpGlobalFlag, value, []) === true || ReflectApply(RegExpStickyFlag, value, []) === true;
+  } catch {
+    return undefined;
+  }
+}
+
+function isStringObject(value: object): boolean {
+  try {
+    ReflectApply(StringValueOf, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `global` or `flags` of a RegExp reads as global; a read that throws counts as global, and what it threw is dropped. */
+function readsAsGlobal(receiver: object): boolean {
+  try {
+    if (ReflectGet(receiver, 'global') === true) {
+      return true;
+    }
+    return ReflectApply(StringIndexOf, StringOf(ReflectGet(receiver, 'flags')), ['g']) !== -1;
   } catch {
     return true;
   }
@@ -879,7 +918,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     gateCache ? gateCache.get(obj) : proxyCache.get(obj)?.get(cacheKey);
 
   // The guards this membrane made for the objects that were passed to its host functions
-  const gateGuards = options.callGate ? gatedArgumentGuardCache(options.callGate) : undefined;
+  const gateGuards = options.callGate
+    ? gatedArgumentGuardCache(options.callGate, hasOwnershipHooks(options))
+    : undefined;
   const lookupGuard = (obj: object): object | undefined =>
     gateGuards ? gateGuards.get(obj) : argumentGuards.get(obj)?.get(cacheKey);
   const storeGuard = (obj: object, guard: object): void => {
