@@ -45,6 +45,34 @@ describe('a property described through createSecureProxy', () => {
     await expect(proxy.then((value) => value * 2)).resolves.toBe(14);
   });
 
+  it('hands a value thrown while a method of a promise is bound to the caller wrapped', () => {
+    const thrown = { detail: 'from the host' };
+    const method = new Proxy(function then() {}, {
+      get(target, key) {
+        if (key === 'name') throw thrown;
+        return Reflect.get(target, key);
+      },
+    });
+    const proxy = createSecureProxy(
+      Object.defineProperty(Promise.resolve(1), 'then', { value: method, writable: true }),
+    );
+
+    const caught: unknown[] = [];
+    for (const read of [() => Object.getOwnPropertyDescriptor(proxy, 'then'), () => proxy.then]) {
+      try {
+        read();
+      } catch (error) {
+        caught.push(error);
+      }
+    }
+
+    expect(caught).toHaveLength(2);
+    for (const error of caught) {
+      expect(error).not.toBe(thrown);
+      expect((error as typeof thrown).detail).toBe('from the host');
+    }
+  });
+
   it('keeps the attributes of the property and a primitive value', () => {
     const proxy = createSecureProxy(Object.seal({ name: 'sealed' }));
 
@@ -232,6 +260,15 @@ describe('the namespace createSafeReflect returns', () => {
     expect(safeReflect.construct).toBe(safeReflect.construct);
     expect(Object.getOwnPropertyDescriptor(safeReflect, 'construct')?.value).toBe(safeReflect.construct);
     expect(safeReflect.construct(Array, [2]).length).toBe(2);
+  });
+
+  it('does not let a caller change the construct function another caller gets', () => {
+    const construct = safeReflect.construct as unknown as Record<string, unknown>;
+
+    expect(() => {
+      construct['call'] = () => 'changed';
+    }).toThrow(TypeError);
+    expect(Object.prototype.hasOwnProperty.call(safeReflect.construct, 'call')).toBe(false);
   });
 
   it('does not describe a method it does not offer', () => {

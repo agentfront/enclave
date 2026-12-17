@@ -307,7 +307,7 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
   // `newTarget` is taken as a rest element, not an optional parameter: `Reflect.construct`
   // treats it as PRESENT as soon as a third argument is passed, so an explicit `undefined`
   // must still reach the native call (and throw) rather than be read as "omitted".
-  const safeConstruct = function (ctorTarget: unknown, args: unknown[], ...newTarget: unknown[]) {
+  const safeConstruct = (ctorTarget: unknown, args: unknown[], ...newTarget: unknown[]): unknown => {
     // Block Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction constructors
     if (
       ctorTarget === FunctionCtor ||
@@ -327,8 +327,8 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
     );
   };
 
-  // Wrapped once, so every read and the descriptor hand out this one function.
-  const guardedConstruct = createSecureProxy(safeConstruct);
+  // Frozen and wrapped once: every read and the descriptor hand out this one function, and no reader can change it.
+  const guardedConstruct = createSecureProxy(Object.freeze(safeConstruct));
 
   const safeReflect: typeof Reflect = new Proxy(ReflectObject, {
     set: refuseMutation,
@@ -1033,7 +1033,12 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     // This prevents attacks like: callTool(...).then.constructor
     const memberAsRead = (holder: object, member: object): unknown => {
       if (typeof member === 'function' && INTERNAL_SLOT_TYPES.has(builtinTag(holder))) {
-        const boundMethod = ReflectApply(FunctionBind, member, [holder]);
+        let boundMethod: object;
+        try {
+          boundMethod = ReflectApply(FunctionBind, member, [holder]);
+        } catch (error) {
+          throw thrownByAccessor(error);
+        }
         if (isBuiltinMethod(member)) {
           boundBuiltinMethods.add(boundMethod);
         }
