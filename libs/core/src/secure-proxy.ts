@@ -304,6 +304,32 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
     throw createSafeError('Reflect is read-only in the sandbox', 'SecurityError');
   };
 
+  // `newTarget` is taken as a rest element, not an optional parameter: `Reflect.construct`
+  // treats it as PRESENT as soon as a third argument is passed, so an explicit `undefined`
+  // must still reach the native call (and throw) rather than be read as "omitted".
+  const safeConstruct = function (ctorTarget: unknown, args: unknown[], ...newTarget: unknown[]) {
+    // Block Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction constructors
+    if (
+      ctorTarget === FunctionCtor ||
+      ctorTarget === AsyncFunctionCtor ||
+      ctorTarget === GeneratorFunctionCtor ||
+      ctorTarget === AsyncGeneratorFunctionCtor
+    ) {
+      throw createSafeError('Reflect.construct with function constructors is blocked', 'SecurityError');
+    }
+    if (newTarget.length === 0) {
+      return ReflectConstruct(ctorTarget as new (...args: unknown[]) => unknown, args as unknown[]);
+    }
+    return ReflectConstruct(
+      ctorTarget as new (...args: unknown[]) => unknown,
+      args as unknown[],
+      newTarget[0] as new (...args: unknown[]) => unknown,
+    );
+  };
+
+  // Wrapped once, so every read and the descriptor hand out this one function.
+  const guardedConstruct = createSecureProxy(safeConstruct);
+
   const safeReflect: typeof Reflect = new Proxy(ReflectObject, {
     set: refuseMutation,
     defineProperty: refuseMutation,
@@ -344,30 +370,7 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
 
       // Wrap Reflect.construct to block Function constructors
       if (typeof value === 'function' && prop === 'construct') {
-        // `newTarget` is taken as a rest element, not an optional parameter: `Reflect.construct`
-        // treats it as PRESENT as soon as a third argument is passed, so an explicit `undefined`
-        // must still reach the native call (and throw) rather than be read as "omitted".
-        const safeConstruct = function (ctorTarget: unknown, args: unknown[], ...newTarget: unknown[]) {
-          // Block Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction constructors
-          if (
-            ctorTarget === FunctionCtor ||
-            ctorTarget === AsyncFunctionCtor ||
-            ctorTarget === GeneratorFunctionCtor ||
-            ctorTarget === AsyncGeneratorFunctionCtor
-          ) {
-            throw createSafeError('Reflect.construct with function constructors is blocked', 'SecurityError');
-          }
-          if (newTarget.length === 0) {
-            return ReflectConstruct(ctorTarget as new (...args: unknown[]) => unknown, args as unknown[]);
-          }
-          return ReflectConstruct(
-            ctorTarget as new (...args: unknown[]) => unknown,
-            args as unknown[],
-            newTarget[0] as new (...args: unknown[]) => unknown,
-          );
-        };
-        // Wrap so the returned function cannot itself be walked to the host Function constructor.
-        return createSecureProxy(safeConstruct);
+        return guardedConstruct;
       }
 
       // SECURITY: never hand back the RAW native Reflect methods. Each is a host-realm function

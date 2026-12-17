@@ -94,6 +94,36 @@ describe('the prototype of a function behind createSecureProxy', () => {
     expect({ ...proxy }).toEqual({ label: 'bound' });
   });
 
+  describe('where prototype is not a blocked name', () => {
+    const levelConfig = {
+      blockConstructor: true,
+      blockPrototype: false,
+      blockLegacyAccessors: true,
+      proxyMaxDepth: 10,
+      throwOnBlocked: false,
+    };
+
+    it.each([
+      ['a bound function', () => plain.bind({})],
+      [
+        'a function whose prototype is a number',
+        () => Object.defineProperty(function made() {}, 'prototype', { value: 5 }),
+      ],
+    ])('is an empty frozen object for %s', (_title, make) => {
+      const answer = (createSecureProxy(make(), { levelConfig }) as unknown as { prototype: object }).prototype;
+
+      expect(Object.getPrototypeOf(answer)).toBeNull();
+      expect(Object.isFrozen(answer)).toBe(true);
+    });
+
+    it('is the proxy of the prototype object a function has', () => {
+      const answer = (createSecureProxy(plain, { levelConfig }) as unknown as { prototype: object }).prototype;
+
+      expect(Object.isFrozen(answer)).toBe(false);
+      expect(answer).not.toBe(plain.prototype);
+    });
+  });
+
   it('lets a class extend the function', () => {
     const Base = createSecureProxy(plain) as unknown as new () => { made?: boolean };
     class Extended extends Base {}
@@ -164,6 +194,12 @@ describe('the namespace createSafeReflect returns', () => {
       enumerable: false,
       configurable: true,
     });
+  });
+
+  it('hands out one construct function, read or described', () => {
+    expect(safeReflect.construct).toBe(safeReflect.construct);
+    expect(Object.getOwnPropertyDescriptor(safeReflect, 'construct')?.value).toBe(safeReflect.construct);
+    expect(safeReflect.construct(Array, [2]).length).toBe(2);
   });
 
   it('does not describe a method it does not offer', () => {

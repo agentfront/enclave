@@ -2222,6 +2222,45 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       guardScriptFunctionsOf(obj);
     }
 
+    // A function read off obj as the script gets it: a method of a host value is called on obj.
+    function memberFunction(value, propName) {
+      // A function of the script that sits on a value of this realm is the script's own: it
+      // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
+      if (foreign) {
+        if (guardedScriptFunctions.has(value)) {
+          return guardedScriptFunctions.get(value);
+        }
+        if (isScriptFunction(value)) {
+          return value;
+        }
+      }
+      // The text of a host function is a fixed form, never its source: toString (and
+      // toLocaleString, which calls it) read off a host function answer with that form. A
+      // forwarder stands for the host method it calls, and its own methods are this realm's.
+      if (host && typeof obj === 'function') {
+        var ownTextMethod = value === __ag_FunctionToString || value === __ag_ObjectToLocaleString;
+        var functionText = hostFunctionText(
+          ownTextMethod ? null : value,
+          forwardedMethods.has(obj) ? forwardedMethods.get(obj) : obj
+        );
+        if (typeof functionText === 'string') {
+          return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
+        }
+      }
+      var hostBuiltin = host && hostIsBuiltinMethod(value);
+      // push, sort, Map.prototype.set, ... called on host data would write to the host's
+      // own object without ever reaching the set trap.
+      var refusedMethod = hostBuiltin ? refusedHostBuiltin(value, propName, depth) : null;
+      if (refusedMethod) {
+        return refusedMethod;
+      }
+      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
+      if (hostBuiltin) {
+        ungatedHostFunctions.add(method);
+      }
+      return createSecureProxy(method, depth + 1, host);
+    }
+
     var handler = {
       get: function(_target, property, receiver) {
         var propName = String(property);
@@ -2297,41 +2336,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         // block constructor access. It is a closure rather than value.bind(obj): a bound
         // function keeps the realm of its target (see realmOwnedCallables).
         if (typeof value === 'function') {
-          // A function of the script that sits on a value of this realm is the script's own: it
-          // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
-          if (foreign) {
-            if (guardedScriptFunctions.has(value)) {
-              return guardedScriptFunctions.get(value);
-            }
-            if (isScriptFunction(value)) {
-              return value;
-            }
-          }
-          // The text of a host function is a fixed form, never its source: toString (and
-          // toLocaleString, which calls it) read off a host function answer with that form. A
-          // forwarder stands for the host method it calls, and its own methods are this realm's.
-          if (host && typeof obj === 'function') {
-            var ownTextMethod = value === __ag_FunctionToString || value === __ag_ObjectToLocaleString;
-            var functionText = hostFunctionText(
-              ownTextMethod ? null : value,
-              forwardedMethods.has(obj) ? forwardedMethods.get(obj) : obj
-            );
-            if (typeof functionText === 'string') {
-              return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
-            }
-          }
-          var hostBuiltin = host && hostIsBuiltinMethod(value);
-          // push, sort, Map.prototype.set, ... called on host data would write to the host's
-          // own object without ever reaching the set trap.
-          var refusedMethod = hostBuiltin ? refusedHostBuiltin(value, propName, depth) : null;
-          if (refusedMethod) {
-            return refusedMethod;
-          }
-          var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
-          if (hostBuiltin) {
-            ungatedHostFunctions.add(method);
-          }
-          return createSecureProxy(method, depth + 1, host);
+          return memberFunction(value, propName);
         }
 
         // Recursively proxy nested objects to maintain security barrier
@@ -2372,9 +2377,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         if (host) {
           return refuseHostWrite("Defining '" + propName + "'", true);
         }
-        // A shell cannot vouch for a non-configurable property (it has none), so the engine
-        // would reject the definition after it had already been applied to the real function.
-        if (shelled && descriptor && descriptor.configurable === false) {
+        // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
+        var definesFixed = descriptor && (descriptor.configurable === false ||
+          (!('configurable' in descriptor) && !__ag_hasOwnProperty.call(obj, property)));
+        if (shelled && definesFixed) {
           throw createSafeError(
             "Security violation: Defining non-configurable property '" + propName + "' on a function is blocked."
           );
@@ -2512,20 +2518,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         }
 
         // Wrap object/function values so a descriptor read cannot hand back a raw reference that
-        // the get trap would otherwise have proxied. A built-in method the get trap withholds on
-        // host data (one that changes its receiver, or runs a regular expression) is withheld
-        // here in the same way: a descriptor is another way to read the same property.
+        // the get trap would otherwise have proxied. A method of a host value is described as the
+        // get trap hands it out (see memberFunction), so one the get trap withholds on host data
+        // (one that changes its receiver, or runs a regular expression) is withheld here too.
         if (descriptor && 'value' in descriptor) {
           var value = descriptor.value;
           if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
             var wrapped = {};
             for (var dk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, dk)) wrapped[dk] = descriptor[dk]; }
-            var refusedValue = (host && typeof value === 'function' && hostIsBuiltinMethod(value))
-              ? refusedHostBuiltin(value, propName, depth)
-              : null;
-            wrapped.value = refusedValue || (guardedScriptFunctions.has(value)
-              ? guardedScriptFunctions.get(value)
-              : createSecureProxy(value, depth + 1, host));
+            if (host && typeof value === 'function') {
+              wrapped.value = memberFunction(value, propName);
+            } else {
+              wrapped.value = guardedScriptFunctions.has(value)
+                ? guardedScriptFunctions.get(value)
+                : createSecureProxy(value, depth + 1, host);
+            }
             return wrapped;
           }
         }

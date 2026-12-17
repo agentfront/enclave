@@ -101,6 +101,26 @@ describe('a property with a reserved name in the double VM', () => {
   });
 });
 
+function counters(): Record<string, unknown> {
+  const current = function (this: { count: number }): number {
+    return this.count;
+  };
+  return { counter: Object.seal({ count: 2, current }), plainCounter: { count: 2, current } };
+}
+
+describe('a method of a host value described in the double VM', () => {
+  it.each(['counter', 'plainCounter'])('is called on %s, as the method a read returns is', async (holder) => {
+    const answers = await run<number[]>(
+      `const described = Reflect.getOwnPropertyDescriptor(${holder}, 'current').value;
+       const read = ${holder}.current;
+       return [described(), described.call(undefined), read()];`,
+      { allowFunctionsInGlobals: true, globals: counters() },
+    );
+
+    expect(answers).toEqual([2, 2, 2]);
+  });
+});
+
 describe('Object as a constructor in the double VM', () => {
   it('makes an object a script can fill and serialize at PERMISSIVE', async () => {
     const text = await run<string>(
@@ -109,6 +129,20 @@ describe('Object as a constructor in the double VM', () => {
     );
 
     expect(JSON.parse(text)).toEqual([{ count: 1 }, ['count'], { given: true }]);
+  });
+
+  it('refuses a property it would keep non-configurable and defines one that can be deleted', async () => {
+    const answers = await run<string[]>(
+      `const define = (descriptor) => {
+         try { return Reflect.defineProperty(Object, 'extra', descriptor) ? 'defined' : 'not defined'; }
+         catch (error) { return /non-configurable/.test(error.message) ? 'refused' : error.message; }
+       };
+       const answers = [define({ value: 1 }), define({ value: 1, configurable: false }), define({ value: 2, configurable: true })];
+       return [...answers, String(delete Object.extra), typeof Object.extra];`,
+      { securityLevel: 'PERMISSIVE' },
+    );
+
+    expect(answers).toEqual(['refused', 'refused', 'defined', 'true', 'undefined']);
   });
 
   it.each(['SECURE', 'STANDARD', 'PERMISSIVE'] as const)(
