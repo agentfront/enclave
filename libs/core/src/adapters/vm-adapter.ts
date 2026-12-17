@@ -1245,6 +1245,7 @@ export class VmAdapter implements SandboxAdapter {
             var promiseThen = Promise.prototype.then;
             var settled = Promise.resolve();
             var reflectApply = Reflect.apply;
+            var defineProperty = Object.defineProperty;
             var isArray = Array.isArray;
             var StringOf = String;
             var stringValueOf = String.prototype.valueOf;
@@ -1314,7 +1315,8 @@ export class VmAdapter implements SandboxAdapter {
 
             function makeError(message, name) {
               var err = new Error(message);
-              if (name) err.name = name;
+              // Defined, not assigned: Error.prototype may be frozen
+              if (name) defineProperty(err, 'name', { value: name, writable: true, enumerable: true, configurable: true });
               return err;
             }
 

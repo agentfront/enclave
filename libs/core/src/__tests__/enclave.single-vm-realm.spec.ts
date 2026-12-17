@@ -5,7 +5,9 @@
  * object of its own.
  */
 
+import * as vm from 'node:vm';
 import { Enclave } from '../enclave';
+import { SANDBOX_CONSOLE_FACTORY_SOURCE, type InstallSandboxConsole } from '../sandbox-console';
 import type { CreateEnclaveOptions } from '../types';
 
 jest.setTimeout(30000);
@@ -93,5 +95,41 @@ describe('built-in prototypes with the default options in the single VM', () => 
     );
 
     expect(value).toEqual(['own', 1]);
+  });
+});
+
+describe('named errors where the built-in prototypes are frozen', () => {
+  it('the single VM keeps the name of a tool-limit refusal', async () => {
+    const value = await run(
+      `const names = [];
+       await callTool('first', {});
+       try { await callTool('second', {}); } catch (error) { names.push(error.name); }
+       return names;`,
+      {
+        securityLevel: 'STANDARD',
+        validate: false,
+        doubleVm: { enabled: false },
+        maxToolCalls: 1,
+        toolHandler: async () => ({ ok: true }),
+      },
+    );
+
+    expect(value).toEqual(['ToolLimitError']);
+  });
+
+  it('the sandbox console gives an error of the host console its name in a realm with a frozen Error.prototype', () => {
+    const realm = vm.createContext({});
+    vm.runInContext('Object.freeze(Error.prototype);', realm);
+    const install = vm.runInContext(SANDBOX_CONSOLE_FACTORY_SOURCE, realm) as InstallSandboxConsole;
+    const sandboxConsole = install(() => 'RangeError\nthe host console is full', ['log']) as { log: () => void };
+
+    let thrown: Error | undefined;
+    try {
+      sandboxConsole.log();
+    } catch (error) {
+      thrown = error as Error;
+    }
+
+    expect([thrown?.name, thrown?.message]).toEqual(['RangeError', 'the host console is full']);
   });
 });
