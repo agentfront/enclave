@@ -14,7 +14,7 @@
 import type { NormalizedToolNamespace } from '@enclave-vm/ast';
 import type { SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import type { SecurityLevel } from '../types';
-import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE } from '../global-function-gate';
+import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
@@ -1284,6 +1284,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
+    // Fail closed without the classifier: every host function read off a host value is refused.
+    const hostCompilesSource = typeof __host_compilesSource__ === 'function' ? __host_compilesSource__ : function() { return true; };
     const hostIsBoxedPrimitive = typeof __host_isBoxedPrimitive__ === 'function' ? __host_isBoxedPrimitive__ : null;
     const hostReceiveRealmAccounting = typeof __host_receiveRealmAccounting__ === 'function' ? __host_receiveRealmAccounting__ : null;
     // What a method of a host function answers in place of the function's source text, or
@@ -1310,6 +1312,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBoxedPrimitive__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_receiveRealmAccounting__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_functionText__; } catch (e) { /* ignore */ }
@@ -2124,6 +2127,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * not run for the script, whatever the security level; a result that is silently undefined
    * would read as "no match"). Null for every other method.
    */
+  // Handed out in place of a host function that compiles source text.
+  function refuseCompiling() {
+    throw createSafeError(${JSON.stringify(SOURCE_COMPILER_MESSAGE)}, 'TypeError');
+  }
+
   function refusedHostBuiltin(value, propName, depth) {
     var refusedOnHostData = hostIsMutatingBuiltin(value);
     if (refusedOnHostData === 'match') {
@@ -2224,6 +2232,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
     // A function read off obj as the script gets it: a method of a host value is called on obj.
     function memberFunction(value, propName) {
+      if (host && hostCompilesSource(value)) {
+        return createSecureProxy(refuseCompiling, depth + 1, false);
+      }
       // A function of the script that sits on a value of this realm is the script's own: it
       // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
       if (foreign) {
