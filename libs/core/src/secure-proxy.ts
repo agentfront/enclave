@@ -22,9 +22,12 @@ import {
   hostFunctionText,
   isBuiltinMethod,
   isFunctionTextMethod,
+  isMutatingBuiltinMethod,
+  isRegExpMatchMethod,
   isSourceCompiler,
   SOURCE_COMPILER_MESSAGE,
 } from './global-function-gate';
+import { createCallableShell } from './callable-shell';
 
 // SECURITY (GHSA-3279 defense-in-depth): pin pristine reflection intrinsics at module load so the
 // membrane traps below never re-read a global that could be overwritten to capture a raw target.
@@ -39,7 +42,11 @@ const ReflectDefineProperty = Reflect.defineProperty;
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectApply = Reflect.apply;
+const ObjectIs = Object.is;
+const StringValueOf = String.prototype.valueOf;
 const ReflectHas = Reflect.has;
+const ReflectDeleteProperty = Reflect.deleteProperty;
+const ReflectPreventExtensions = Reflect.preventExtensions;
 const ReflectConstruct = Reflect.construct;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const HostObjectPrototype: object = Object.prototype;
@@ -536,14 +543,21 @@ export interface SecureProxyOptions {
  * they go away with the gate) and never shared through the global cache.
  */
 const gatedProxyCaches = new WeakMap<object, WeakMap<object, object>>();
+const standaloneGatedProxyCaches = new WeakMap<object, WeakMap<object, object>>();
 
-function gatedProxyCache(gate: object): WeakMap<object, object> {
-  let cache = gatedProxyCaches.get(gate);
+function gatedProxyCache(gate: object, classifiesValues: boolean): WeakMap<object, object> {
+  const caches = classifiesValues ? gatedProxyCaches : standaloneGatedProxyCaches;
+  let cache = caches.get(gate);
   if (!cache) {
     cache = new WeakMap<object, object>();
-    gatedProxyCaches.set(gate, cache);
+    caches.set(gate, cache);
   }
   return cache;
+}
+
+/** Whether the ownedBySandbox or heldBySandbox hook is set: without them the membrane is read-only. */
+function hasOwnershipHooks(options: SecureProxyOptions): boolean {
+  return options.ownedBySandbox !== undefined || options.heldBySandbox !== undefined;
 }
 
 /**
@@ -608,6 +622,11 @@ function getFullCacheKey(options: SecureProxyOptions): string {
   // Throw on blocked (only include if true)
   if (options.throwOnBlocked) {
     parts.push('T:1');
+  }
+
+  // The hooks decide whether writes reach the host value
+  if (hasOwnershipHooks(options)) {
+    parts.push('H:1');
   }
 
   return parts.join('|') || 'default';
@@ -683,16 +702,18 @@ function refuseCompiling(): never {
 
 // The guard of an object a script passed to a host function (see guardObjectArgument in
 // createSecureProxy). A guard hands values on through the membrane that made it, so it is kept
-// the way that membrane's proxies are: per call gate (per execution), otherwise per
+// the way that membrane's proxies are: per call gate (per execution) and per mode, otherwise per
 // configuration. The same object passed through another membrane gets that membrane's guard.
 const argumentGuards = new WeakMap<object, Map<string, object>>();
 const gatedArgumentGuards = new WeakMap<object, WeakMap<object, object>>();
+const standaloneGatedArgumentGuards = new WeakMap<object, WeakMap<object, object>>();
 
-function gatedArgumentGuardCache(gate: object): WeakMap<object, object> {
-  let cache = gatedArgumentGuards.get(gate);
+function gatedArgumentGuardCache(gate: object, classifiesValues: boolean): WeakMap<object, object> {
+  const caches = classifiesValues ? gatedArgumentGuards : standaloneGatedArgumentGuards;
+  let cache = caches.get(gate);
   if (!cache) {
     cache = new WeakMap<object, object>();
-    gatedArgumentGuards.set(gate, cache);
+    caches.set(gate, cache);
   }
   return cache;
 }
@@ -802,8 +823,94 @@ function isConstructor(value: unknown): boolean {
   }
 }
 
+/** The traps of a proxy over a callable shell: the shell has none of the properties described, so each is configurable. */
+function describedOnShell<U extends object>(handler: ProxyHandler<U>): ProxyHandler<U> {
+  const describe = handler.getOwnPropertyDescriptor as (target: U, property: string | symbol) => PropertyDescriptor;
+  return {
+    ...handler,
+    getOwnPropertyDescriptor(shell: U, property: string | symbol): PropertyDescriptor | undefined {
+      const descriptor = describe(shell, property);
+      return descriptor && { ...descriptor, configurable: true };
+    },
+  };
+}
+
+const RegExpPrototype = RegExp.prototype;
+const RegExpGlobalFlag = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'global')?.get as (this: RegExp) => boolean;
+const RegExpStickyFlag = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'sticky')?.get as (this: RegExp) => boolean;
+const RegExpFlags = ObjectGetOwnPropertyDescriptor(RegExpPrototype, 'flags')?.get;
+const RegExpSearch = RegExpPrototype[Symbol.search];
+
+// The matches that set `lastIndex` to 0 first where the RegExp's `global` or `flags` property reads as global
+const LAST_INDEX_RESETTING_MATCHES: ReadonlySet<unknown> = new Set([
+  RegExpPrototype[Symbol.match],
+  RegExpPrototype[Symbol.replace],
+]);
+
+/** Whether a built-in method writes to the value it is called on (a RegExp match writes `lastIndex`). */
+function changesReceiver(method: unknown, receiver: object): boolean {
+  if (isMutatingBuiltinMethod(method)) {
+    return true;
+  }
+  if (!isRegExpMatchMethod(method)) {
+    return false;
+  }
+  const statefulFlag = regExpStatefulFlag(receiver);
+  if (statefulFlag === undefined) {
+    return !isStringObject(receiver);
+  }
+  if (statefulFlag) {
+    return true;
+  }
+  // search sets a lastIndex other than 0 to 0 while it runs
+  if (method === RegExpSearch) {
+    return !ObjectIs(ReflectGet(receiver, 'lastIndex'), 0);
+  }
+  return LAST_INDEX_RESETTING_MATCHES.has(method) && !hasBuiltinFlagProperties(receiver);
+}
+
+/**
+ * Whether the RegExp's own `global` or `sticky` flag is set, the flags `exec` goes by, read from the
+ * RegExp itself and not through its properties; undefined where the value is not a RegExp.
+ */
+function regExpStatefulFlag(value: object): boolean | undefined {
+  try {
+    return ReflectApply(RegExpGlobalFlag, value, []) === true || ReflectApply(RegExpStickyFlag, value, []) === true;
+  } catch {
+    return undefined;
+  }
+}
+
+function isStringObject(value: object): boolean {
+  try {
+    ReflectApply(StringValueOf, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `global` and `flags` of a RegExp are the built-in getters of `RegExp.prototype`, which read its own
+ * flags. Only own descriptors and the prototype of the RegExp are looked at, so no code of the host runs.
+ */
+function hasBuiltinFlagProperties(regExp: object): boolean {
+  if (ReflectGetOwnPropertyDescriptor(regExp, 'global') || ReflectGetOwnPropertyDescriptor(regExp, 'flags')) {
+    return false;
+  }
+  if (ObjectGetPrototypeOf(regExp) !== RegExpPrototype) {
+    return false;
+  }
+  return (
+    ReflectGetOwnPropertyDescriptor(RegExpPrototype, 'global')?.get === RegExpGlobalFlag &&
+    ReflectGetOwnPropertyDescriptor(RegExpPrototype, 'flags')?.get === RegExpFlags
+  );
+}
+
 /**
  * Create a secure proxy that blocks dangerous property access
+ *
+ * Without the `ownedBySandbox` and `heldBySandbox` hooks it is read-only and stands functions on shells (see ./callable-shell).
  *
  * @param target The object to wrap
  * @param options Configuration options
@@ -819,12 +926,14 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
   const cacheKey = getFullCacheKey(options);
 
   // Gated proxies are cached per gate (per execution), everything else in the global cache
-  const gateCache = options.callGate ? gatedProxyCache(options.callGate) : undefined;
+  const gateCache = options.callGate ? gatedProxyCache(options.callGate, hasOwnershipHooks(options)) : undefined;
   const lookupCached = (obj: object): object | undefined =>
     gateCache ? gateCache.get(obj) : proxyCache.get(obj)?.get(cacheKey);
 
   // The guards this membrane made for the objects that were passed to its host functions
-  const gateGuards = options.callGate ? gatedArgumentGuardCache(options.callGate) : undefined;
+  const gateGuards = options.callGate
+    ? gatedArgumentGuardCache(options.callGate, hasOwnershipHooks(options))
+    : undefined;
   const lookupGuard = (obj: object): object | undefined =>
     gateGuards ? gateGuards.get(obj) : argumentGuards.get(obj)?.get(cacheKey);
   const storeGuard = (obj: object, guard: object): void => {
@@ -871,10 +980,24 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
   // Whether this membrane can tell a value the sandbox may hold as it is from a value of the
   // host (see ownedBySandbox and heldBySandbox). Without either hook everything is wrapped.
   const { ownedBySandbox, heldBySandbox } = options;
-  const classifiesValues = ownedBySandbox !== undefined || heldBySandbox !== undefined;
+  const classifiesValues = hasOwnershipHooks(options);
   const passesAsItIs = (value: object): boolean =>
     (heldBySandbox !== undefined && heldBySandbox(value)) ||
     (ownedBySandbox !== undefined && !proxySet.has(value) && ownedBySandbox(value));
+
+  // Without the hooks no write through the membrane reaches a host value; it is refused as a blocked name is.
+  const readOnly = !classifiesValues;
+  const readOnlyError = (action: string): Error =>
+    createSafeError(
+      `Security violation: ${action} is blocked. Values behind the membrane are read-only.`,
+      throwOnBlocked ? 'SecurityError' : 'TypeError',
+    );
+  const refuseWrite = (action: string): boolean => {
+    if (throwOnBlocked) {
+      throw readOnlyError(action);
+    }
+    return false;
+  };
 
   // Create inner function for recursive proxying with depth tracking
   function proxyWithDepth<U extends object>(obj: U, depth: number): U {
@@ -921,6 +1044,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
     // Whether this object's own code reads internal slots (see INTERNAL_SLOT_BUILTINS)
     const hasInternalSlots = INTERNAL_SLOT_BUILTINS.has(builtinTag(obj));
+
+    // Without the hooks a function stands on a shell of another realm (see ./callable-shell).
+    const shell = !classifiesValues && typeof obj === 'function' ? createCallableShell(isConstructor(obj)) : undefined;
 
     /**
      * Arguments for a host function that calls its callbacks with host values (see
@@ -1103,8 +1229,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
      */
     const guardCallbackArguments = (args: unknown[]): unknown[] => args.map(guardArgument);
 
-    const proxy = new Proxy(obj, {
-      get(target: U, property: string | symbol, receiver: unknown): unknown {
+    const handler: ProxyHandler<U> = {
+      get(_shell: U, property: string | symbol, receiver: unknown): unknown {
         // Convert symbol to string for checking
         const propName = typeof property === 'symbol' ? property.toString() : property;
 
@@ -1114,10 +1240,10 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // slots pinned to undefined. An object or function cannot be handed back: it would
         // cross the barrier unwrapped and its prototype chain reaches the host Function
         // constructor, so deny the read instead. Throwing always satisfies the invariant.
-        const descriptor = ObjectGetOwnPropertyDescriptor(target, property);
+        const descriptor = ObjectGetOwnPropertyDescriptor(obj, property);
         if (descriptor && !descriptor.configurable && descriptor.writable === false && 'value' in descriptor) {
           const exactValue: unknown = descriptor.value;
-          if (isProxyable(exactValue) || lendsRealmPrototype(target, property, exactValue)) {
+          if (isProxyable(exactValue) || lendsRealmPrototype(obj, property, exactValue)) {
             throw createSafeError(
               `Security violation: Access to '${String(propName)}' is blocked. ` +
                 `This property cannot be exposed without breaking the sandbox barrier.`,
@@ -1131,7 +1257,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // return value has been handled above, so denying here is invariant-safe.
         if (typeof propName === 'string' && blockedSet.has(propName)) {
           if (options.onBlocked) {
-            options.onBlocked(target, propName);
+            options.onBlocked(obj, propName);
           }
 
           if (throwOnBlocked) {
@@ -1141,13 +1267,13 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
               'SecurityError',
             );
           }
-          return blockedAnswer(target, property);
+          return blockedAnswer(obj, property);
         }
 
         // Block function-specific properties if target is a function
-        if (typeof target === 'function' && typeof propName === 'string' && FUNCTION_BLOCKED_PROPERTIES.has(propName)) {
+        if (typeof obj === 'function' && typeof propName === 'string' && FUNCTION_BLOCKED_PROPERTIES.has(propName)) {
           if (options.onBlocked) {
-            options.onBlocked(target, propName);
+            options.onBlocked(obj, propName);
           }
 
           if (throwOnBlocked) {
@@ -1164,26 +1290,26 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // typed array's length) must run against the instance itself, not against this proxy.
         let value: unknown;
         try {
-          value = ReflectGet(target, property, hasInternalSlots ? target : receiver);
+          value = ReflectGet(obj, property, hasInternalSlots ? obj : receiver);
         } catch (error) {
           throw thrownByAccessor(error);
         }
 
         if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-          return memberAsRead(target, value as object);
+          return memberAsRead(obj, value as object);
         }
 
-        return lendsRealmPrototype(target, property, value) ? INERT_PROTOTYPE : value;
+        return lendsRealmPrototype(obj, property, value) ? INERT_PROTOTYPE : value;
       },
 
       // Block setting dangerous properties
-      set(target: U, property: string | symbol, value: unknown, receiver: unknown): boolean {
+      set(_shell: U, property: string | symbol, value: unknown, receiver: unknown): boolean {
         const propName = typeof property === 'symbol' ? property.toString() : property;
 
         // Block setting dangerous properties
         if (typeof propName === 'string' && blockedSet.has(propName)) {
           if (options.onBlocked) {
-            options.onBlocked(target, propName);
+            options.onBlocked(obj, propName);
           }
           if (throwOnBlocked) {
             throw createSafeError(
@@ -1195,20 +1321,24 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return false; // Silently fail
         }
 
+        if (readOnly) {
+          return refuseWrite(`Setting '${propName}'`);
+        }
+
         try {
-          return ReflectSet(target, property, value, receiver);
+          return ReflectSet(obj, property, value, receiver);
         } catch (error) {
           throw thrownByAccessor(error);
         }
       },
 
       // Block defining dangerous properties
-      defineProperty(target: U, property: string | symbol, descriptor: PropertyDescriptor): boolean {
+      defineProperty(_shell: U, property: string | symbol, descriptor: PropertyDescriptor): boolean {
         const propName = typeof property === 'symbol' ? property.toString() : property;
 
         if (typeof propName === 'string' && blockedSet.has(propName)) {
           if (options.onBlocked) {
-            options.onBlocked(target, propName);
+            options.onBlocked(obj, propName);
           }
           if (throwOnBlocked) {
             throw createSafeError(
@@ -1220,13 +1350,35 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return false;
         }
 
-        return ReflectDefineProperty(target, property, descriptor);
+        if (readOnly) {
+          return refuseWrite(`Defining '${propName}'`);
+        }
+
+        return ReflectDefineProperty(obj, property, descriptor);
+      },
+
+      deleteProperty(_shell: U, property: string | symbol): boolean {
+        if (readOnly) {
+          return refuseWrite(`Deleting '${String(property)}'`);
+        }
+        return ReflectDeleteProperty(obj, property);
+      },
+
+      preventExtensions(_shell: U): boolean {
+        if (readOnly) {
+          return refuseWrite('Preventing extensions');
+        }
+        return ReflectPreventExtensions(obj);
+      },
+
+      has(_shell: U, property: string | symbol): boolean {
+        return ReflectHas(obj, property);
       },
 
       // Filter blocked property names from enumeration (Object.keys, Object.entries, etc.)
       // Must respect proxy invariants: non-configurable own properties cannot be hidden
-      ownKeys(target: U): (string | symbol)[] {
-        const keys = ReflectOwnKeys(target);
+      ownKeys(_shell: U): (string | symbol)[] {
+        const keys = ReflectOwnKeys(obj);
         return keys.filter((key) => {
           const keyStr = typeof key === 'symbol' ? key.toString() : key;
           // Keep non-blocked properties
@@ -1234,7 +1386,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
             return true;
           }
           // Must keep non-configurable properties (proxy invariant)
-          const descriptor = ObjectGetOwnPropertyDescriptor(target, key);
+          const descriptor = ObjectGetOwnPropertyDescriptor(obj, key);
           if (descriptor && !descriptor.configurable) {
             return true;
           }
@@ -1245,9 +1397,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
       // Hide blocked properties from property descriptor queries (defense-in-depth)
       // Must respect proxy invariants: non-configurable properties must return actual descriptor
-      getOwnPropertyDescriptor(target: U, property: string | symbol): PropertyDescriptor | undefined {
+      getOwnPropertyDescriptor(_shell: U, property: string | symbol): PropertyDescriptor | undefined {
         const propName = typeof property === 'symbol' ? property.toString() : property;
-        const descriptor = ReflectGetOwnPropertyDescriptor(target, property);
+        const descriptor = ReflectGetOwnPropertyDescriptor(obj, property);
 
         // Mirror the get trap: a non-configurable, non-writable data property must be reported
         // with its exact value (proxy invariant), so an object/function value cannot be wrapped
@@ -1288,15 +1440,15 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           // A blocked name must stay listed (proxy invariant), so it is described without its value.
           if (typeof propName === 'string' && blockedSet.has(propName)) {
             if (options.onBlocked) {
-              options.onBlocked(target, propName);
+              options.onBlocked(obj, propName);
             }
-            return { ...descriptor, value: blockedAnswer(target, property) };
+            return { ...descriptor, value: blockedAnswer(obj, property) };
           }
           const writableValue: unknown = descriptor.value;
           if (isProxyable(writableValue)) {
-            return { ...descriptor, value: memberAsRead(target, writableValue) };
+            return { ...descriptor, value: memberAsRead(obj, writableValue) };
           }
-          if (lendsRealmPrototype(target, property, writableValue)) {
+          if (lendsRealmPrototype(obj, property, writableValue)) {
             return { ...descriptor, value: INERT_PROTOTYPE };
           }
           return descriptor;
@@ -1305,7 +1457,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // Return undefined (or throw) for blocked configurable properties
         if (typeof propName === 'string' && blockedSet.has(propName)) {
           if (options.onBlocked) {
-            options.onBlocked(target, propName);
+            options.onBlocked(obj, propName);
           }
           if (throwOnBlocked) {
             throw createSafeError(
@@ -1332,9 +1484,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         if (descriptor && 'value' in descriptor) {
           const value: unknown = descriptor.value;
           if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-            return { ...descriptor, value: memberAsRead(target, value as object) };
+            return { ...descriptor, value: memberAsRead(obj, value as object) };
           }
-          if (lendsRealmPrototype(target, property, value)) {
+          if (lendsRealmPrototype(obj, property, value)) {
             return { ...descriptor, value: INERT_PROTOTYPE };
           }
         }
@@ -1355,7 +1507,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
       // Intercept function calls to proxy return values
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Proxy handler signature requires any for compatibility
-      apply(target: any, thisArg: any, argArray: any[]): any {
+      apply(_shell: any, thisArg: any, argArray: any[]): any {
         // Preserve the ORIGINAL instance as `this`. When the sandbox calls `proxy.method()`,
         // thisArg is our proxy; running the method with the proxy as `this` breaks methods
         // that read `#private` fields (a Proxy lacks the class's private brand). Unwrap a
@@ -1368,15 +1520,15 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // The text of a host function is a fixed form, never its source: asked of a function
         // of the host, toString (and toLocaleString, which calls it) answer with that form.
         // Before the gate: the answer is not a call into the function.
-        if (classifiesValues && typeof wrappedReceiver === 'function' && isFunctionTextMethod(target)) {
+        if (classifiesValues && typeof wrappedReceiver === 'function' && isFunctionTextMethod(obj)) {
           return hostFunctionText(wrappedReceiver);
         }
 
         // Gated functions (host functions from `globals`) are called by the gate, which
         // enforces the limits and returns a value that is already safe for the sandbox.
         // A method bound to the value it was read from is gated as that method, on that value.
-        const boundMember = boundMembers.get(target);
-        const gatedFunction = boundMember ? boundMember.method : target;
+        const boundMember = boundMembers.get(obj);
+        const gatedFunction = boundMember ? boundMember.method : obj;
         if (options.callGate && options.callGate.gates(gatedFunction)) {
           // Only a receiver this membrane wrapped (the host object the method was read from) is
           // passed on. A script value as `this` never reaches a host function, for the same
@@ -1394,7 +1546,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // And on host data of its own kind: an array method on an array, a Date method on a
         // Date. What a method reads off its receiver, returns and reports in an error is what
         // the membrane expects of it only for the kind of value it is defined for.
-        const homes = builtinMethodHomes(target);
+        const homes = builtinMethodHomes(obj);
         const builtinMethod = homes !== undefined;
         if (builtinMethod && heldBySandbox !== undefined && receiverIsReference) {
           if (wrappedReceiver === undefined) {
@@ -1405,13 +1557,18 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           }
         }
 
+        // Without the hooks a built-in method that would change a host value is not run on one.
+        if (readOnly && wrappedReceiver !== undefined && changesReceiver(obj, wrappedReceiver)) {
+          throw readOnlyError('Calling a built-in method that changes the value');
+        }
+
         // Call the original function
         let result: unknown;
         try {
           result = ReflectApply(
-            target,
+            obj as unknown as (...args: unknown[]) => unknown,
             unwrappedThis,
-            passesHostValuesToCallbacks(target, builtinMethod) ? guardCallbackArguments(argArray) : argArray,
+            passesHostValuesToCallbacks(obj, builtinMethod) ? guardCallbackArguments(argArray) : argArray,
           );
         } catch (error) {
           throw thrownToSandbox(error);
@@ -1429,10 +1586,10 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       // `new (wrappedCtor)()` would return a RAW object whose prototype chain reaches the
       // host Function constructor — the same escape class the apply trap closes for calls.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Proxy handler signature requires any for compatibility
-      construct(target: any, argArray: any[], newTarget: any): any {
+      construct(_shell: any, argArray: any[], newTarget: any): any {
         // A gated host function is only ever called; constructing one would hand back a raw
         // host instance without going through the gate.
-        if (options.callGate && options.callGate.gates(boundMembers.get(target)?.method ?? target)) {
+        if (options.callGate && options.callGate.gates(boundMembers.get(obj)?.method ?? obj)) {
           throw createSafeError('Host functions cannot be called with new', 'TypeError');
         }
 
@@ -1440,7 +1597,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         // blocked `.prototype` would fail, so fall back to the original constructor.
         let instance: unknown;
         try {
-          instance = ReflectConstruct(target, argArray, newTarget === proxy ? target : newTarget);
+          const constructor = obj as unknown as new (...args: unknown[]) => unknown;
+          instance = ReflectConstruct(constructor, argArray, newTarget === proxy ? constructor : newTarget);
         } catch (error) {
           throw thrownToSandbox(error);
         }
@@ -1452,7 +1610,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         return instance;
       },
-    });
+    };
+    const proxy = new Proxy((shell ?? obj) as U, shell ? describedOnShell(handler) : handler);
 
     // Cache the proxy with config key
     if (gateCache) {

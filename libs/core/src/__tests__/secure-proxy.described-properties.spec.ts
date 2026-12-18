@@ -247,27 +247,22 @@ describe('a value thrown behind createSecureProxy', () => {
     expect(caught?.context.step).toBe('load');
   });
 
-  it('is a proxy of the object a getter or a setter throws', () => {
+  it('is a proxy of the object a getter throws', () => {
     const proxy = createSecureProxy({
       get value(): number {
         throw detail;
       },
-      set value(_next: number) {
-        throw detail;
-      },
     });
 
-    const caught: Array<typeof detail> = [];
-    for (const access of [() => proxy.value, () => (proxy.value = 1)]) {
-      try {
-        access();
-      } catch (thrown) {
-        caught.push(thrown as typeof detail);
-      }
+    let caught: typeof detail | undefined;
+    try {
+      void proxy.value;
+    } catch (thrown) {
+      caught = thrown as typeof detail;
     }
 
-    expect(caught.map((thrown) => thrown.code)).toEqual([7, 7]);
-    expect(caught.every((thrown) => thrown !== detail)).toBe(true);
+    expect(caught).not.toBe(detail);
+    expect(caught?.code).toBe(7);
   });
 
   it('is still an error with its message when a function throws an Error', () => {
