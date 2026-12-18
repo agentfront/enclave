@@ -22,7 +22,7 @@
  */
 
 import { types } from './value-brands';
-import { isBuiltinPrototype } from './global-function-gate';
+import { isBuiltinPrototype, isSourceCompiler } from './global-function-gate';
 
 /**
  * Options for globals validation
@@ -258,6 +258,14 @@ export function validateGlobalValue(
 
   // Functions need special handling
   if (type === 'function') {
+    // Refused whatever is allowed: a script that holds one could call it through call or apply.
+    if (isSourceCompiler(value)) {
+      throw new Error(
+        `Custom global "${key}" contains a host function that compiles code at ${path.join('.') || 'root'}. ` +
+          `Function, its async and generator forms and eval cannot be passed in globals.`,
+      );
+    }
+
     // Check if this specific function is allowed by name
     const funcName = (value as Function).name || 'anonymous';
 

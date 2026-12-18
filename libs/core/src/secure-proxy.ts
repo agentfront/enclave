@@ -17,7 +17,14 @@
 
 import type { SecureProxyLevelConfig, SecurityLevel } from './types';
 import { createSafeError, isSafeError } from './safe-error';
-import { builtinMethodHomes, hostFunctionText, isBuiltinMethod, isFunctionTextMethod } from './global-function-gate';
+import {
+  builtinMethodHomes,
+  hostFunctionText,
+  isBuiltinMethod,
+  isFunctionTextMethod,
+  isSourceCompiler,
+  SOURCE_COMPILER_MESSAGE,
+} from './global-function-gate';
 
 // SECURITY (GHSA-3279 defense-in-depth): pin pristine reflection intrinsics at module load so the
 // membrane traps below never re-read a global that could be overwritten to capture a raw target.
@@ -669,6 +676,11 @@ const boundBuiltinMethods = new WeakSet<object>();
 /** A method bound to the value it was read from (see memberAsRead) -> that method and that value. */
 const boundMembers = new WeakMap<object, { method: object; holder: object }>();
 
+/** Handed out in place of a host function that compiles source text (see isSourceCompiler). */
+function refuseCompiling(): never {
+  throw createSafeError(SOURCE_COMPILER_MESSAGE, 'TypeError');
+}
+
 // The guard of an object a script passed to a host function (see guardObjectArgument in
 // createSecureProxy). A guard hands values on through the membrane that made it, so it is kept
 // the way that membrane's proxies are: per call gate (per execution), otherwise per
@@ -1035,6 +1047,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     // 2. Proxy the bound method to block constructor access
     // This prevents attacks like: callTool(...).then.constructor
     const memberAsRead = (holder: object, member: object): unknown => {
+      if (isSourceCompiler(member)) {
+        return proxyWithDepth(refuseCompiling, depth + 1);
+      }
       if (typeof member === 'function' && INTERNAL_SLOT_TYPES.has(builtinTag(holder))) {
         let boundMethod: object;
         try {
