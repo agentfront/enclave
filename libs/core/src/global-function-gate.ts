@@ -36,6 +36,27 @@ const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ArrayIsArray = Array.isArray;
 const JsonStringify = JSON.stringify;
 
+/** The host's functions that compile source text: the sandbox never calls them. */
+const SOURCE_COMPILERS: ReadonlySet<unknown> = new Set<unknown>([
+  Function,
+  ObjectGetPrototypeOf(async () => undefined).constructor,
+  ObjectGetPrototypeOf(function* () {
+    yield undefined;
+  }).constructor,
+  ObjectGetPrototypeOf(async function* () {
+    yield undefined;
+  }).constructor,
+  globalThis.eval,
+]);
+
+/** What a script is told when it calls a host function that compiles source text */
+export const SOURCE_COMPILER_MESSAGE = 'A host function that compiles code cannot be called';
+
+/** Whether a value is one of the host's functions that compile source text (Function, eval, ...) */
+export function isSourceCompiler(value: unknown): boolean {
+  return SOURCE_COMPILERS.has(value);
+}
+
 /**
  * The methods of this realm's built-in prototypes (arrays, strings, numbers, dates, maps, sets,
  * promises, typed arrays, errors, iterators, and `Object.prototype`). `Function.prototype` is
@@ -177,6 +198,9 @@ const MUTATING_BUILTIN_METHODS: WeakSet<object> = (() => {
   add(ObjectGetPrototypeOf(Uint8Array.prototype), ['set', 'fill', 'sort', 'reverse', 'copyWithin']);
   add(DataView.prototype, settersOf(DataView.prototype));
   add(ArrayBuffer.prototype, ['resize', 'transfer', 'transferToFixedLength']);
+  if (typeof SharedArrayBuffer === 'function') {
+    add(SharedArrayBuffer.prototype, ['grow']);
+  }
   add(RegExp.prototype, ['compile']);
   add(Object.prototype, ['__defineGetter__', '__defineSetter__']);
   return methods;
@@ -477,6 +501,9 @@ function invokeGlobalFunction(
 ): GlobalCallOutcome | Promise<GlobalCallOutcome> {
   if (typeof fn !== 'function') {
     return { ok: false, name: 'TypeError', message: 'Global is not a function' };
+  }
+  if (SOURCE_COMPILERS.has(fn)) {
+    return { ok: false, name: 'TypeError', message: SOURCE_COMPILER_MESSAGE };
   }
 
   let safeArgs: unknown[];

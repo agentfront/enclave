@@ -14,7 +14,7 @@
 import type { NormalizedToolNamespace } from '@enclave-vm/ast';
 import type { SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import type { SecurityLevel } from '../types';
-import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE } from '../global-function-gate';
+import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
@@ -25,6 +25,9 @@ import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
+import { HOST_VALUE_READ_ONLY_MESSAGE } from '../realm-airlock';
+import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
+import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCall } from '../replayed-calls';
 
 /**
@@ -1062,6 +1065,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     : [];
 
   const sanitizeContextCode = generateSanitizeContextCode(securityLevel, hasRealmAllowlist);
+  // Where the realm keeps Reflect, the script gets the reduced one the single VM installs
+  const reducedReflectMethods = realmReflectBlockedMethods(securityLevel);
   const patternDetectorsCode = generatePatternDetectorsCode(suspiciousPatterns);
 
   // Patch code executed inside VM realms to prevent leaking host stack traces via error.stack.
@@ -1284,6 +1289,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
+    // Fail closed without the classifier: every host function read off a host value is refused.
+    const hostCompilesSource = typeof __host_compilesSource__ === 'function' ? __host_compilesSource__ : function() { return true; };
     const hostIsBoxedPrimitive = typeof __host_isBoxedPrimitive__ === 'function' ? __host_isBoxedPrimitive__ : null;
     const hostReceiveRealmAccounting = typeof __host_receiveRealmAccounting__ === 'function' ? __host_receiveRealmAccounting__ : null;
     // What a method of a host function answers in place of the function's source text, or
@@ -1310,6 +1317,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBoxedPrimitive__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_receiveRealmAccounting__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_functionText__; } catch (e) { /* ignore */ }
@@ -2124,6 +2132,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * not run for the script, whatever the security level; a result that is silently undefined
    * would read as "no match"). Null for every other method.
    */
+  // Handed out in place of a host function that compiles source text.
+  function refuseCompiling() {
+    throw createSafeError(${JSON.stringify(SOURCE_COMPILER_MESSAGE)}, 'TypeError');
+  }
+
   function refusedHostBuiltin(value, propName, depth) {
     var refusedOnHostData = hostIsMutatingBuiltin(value);
     if (refusedOnHostData === 'match') {
@@ -2133,23 +2146,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     if (refusedOnHostData) {
       return createSecureProxy(function() {
-        return refuseHostWrite("Calling '" + propName + "' on the value", undefined);
+        return refuseHostWrite("Calling '" + propName + "' on the value");
       }, depth + 1, false);
     }
     return null;
   }
 
-  function refuseHostWrite(action, whenIgnored) {
+  function refuseHostWrite(action) {
     if (throwOnBlocked) {
       throw createSafeError(
         "Security violation: " + action + " is blocked. " +
         "Values passed in globals are read-only inside the sandbox."
       );
     }
-    // Where blocked operations do not throw (PERMISSIVE), the write is dropped and the trap
-    // reports whenIgnored. For set, defineProperty and deleteProperty that is success: a false
-    // result is a TypeError in strict-mode code, which would not be "ignored".
-    return whenIgnored;
+    // Where blocked reads do not throw (PERMISSIVE), a write still does, as in the single VM
+    throw createSafeError(${JSON.stringify(HOST_VALUE_READ_ONLY_MESSAGE)}, 'TypeError');
   }
 
   /**
@@ -2224,6 +2235,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
     // A function read off obj as the script gets it: a method of a host value is called on obj.
     function memberFunction(value, propName) {
+      if (host && hostCompilesSource(value)) {
+        return createSecureProxy(refuseCompiling, depth + 1, false);
+      }
       // A function of the script that sits on a value of this realm is the script's own: it
       // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
       if (foreign) {
@@ -2359,7 +2373,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           return false;
         }
         if (host) {
-          return refuseHostWrite("Setting '" + propName + "'", true);
+          return refuseHostWrite("Setting '" + propName + "'");
         }
         return __ag_ReflectSet(obj, property, value, receiver);
       },
@@ -2375,7 +2389,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           return false;
         }
         if (host) {
-          return refuseHostWrite("Defining '" + propName + "'", true);
+          return refuseHostWrite("Defining '" + propName + "'");
         }
         // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
         var definesFixed = descriptor && (descriptor.configurable === false ||
@@ -2393,7 +2407,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       },
       deleteProperty: function(_target, property) {
         if (host) {
-          return refuseHostWrite("Deleting '" + String(property) + "'", true);
+          return refuseHostWrite("Deleting '" + String(property) + "'");
         }
         return __ag_ReflectDeleteProperty(obj, property);
       },
@@ -2404,8 +2418,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // execution. A shell must stay extensible, or the engine would start holding the traps
       // above to the shell's own (empty) shape instead of letting them answer for obj.
       preventExtensions: host ? function() {
-        // The engine checks a true result against the target, so this one cannot report success.
-        return refuseHostWrite('Freezing or sealing the value', false);
+        return refuseHostWrite('Freezing or sealing the value');
       } : (shelled ? function() { return false; } : undefined),
       getOwnPropertyDescriptor: function(_target, property) {
         var propName = String(property);
@@ -2568,7 +2581,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // chain is how the membrane tells it from a value of the script (see 'foreign' above).
       setPrototypeOf: (host || shelled || foreign) ? function() {
         if (host) {
-          return refuseHostWrite('Changing the prototype of the value', false);
+          return refuseHostWrite('Changing the prototype of the value');
         }
         return false;
       } : undefined,
@@ -3445,6 +3458,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     filename: 'inner-scrub.js'
   }).runInContext(innerContext);
 
+  // createSafeReflect(blocked) of the inner realm (see ../realm-safe-reflect), on its pristine Reflect.
+  var __ag_createSafeReflect = new vm.Script(${JSON.stringify(REALM_SAFE_REFLECT_SOURCE)}, {
+    filename: 'inner-reflect.js'
+  }).runInContext(innerContext);
+
   // The inner half of the membrane (see INNER_REALM_GUARD_SOURCE): makes the proxies, and wraps
   // every function of this realm or of the host that inner-realm code is handed directly.
   __ag_innerMembrane = new vm.Script(${JSON.stringify(INNER_REALM_GUARD_SOURCE)}, {
@@ -3834,27 +3852,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   Object.freeze(WeakSet.prototype);
   Object.freeze(WeakMap.prototype);
 
-  // Freeze INNER VM prototypes (used by literals like '', [], etc.)
-  (function() {
-    var freezeCode =
-      'Object.freeze(Object.prototype);' +
-      'Object.freeze(Array.prototype);' +
-      'Object.freeze(Function.prototype);' +
-      'Object.freeze(String.prototype);' +
-      'Object.freeze(Number.prototype);' +
-      'Object.freeze(Boolean.prototype);' +
-      'Object.freeze(Date.prototype);' +
-      'Object.freeze(Error.prototype);' +
-      'Object.freeze(TypeError.prototype);' +
-      'Object.freeze(RangeError.prototype);' +
-      'Object.freeze(SyntaxError.prototype);' +
-      'Object.freeze(ReferenceError.prototype);' +
-      'Object.freeze(URIError.prototype);' +
-      'Object.freeze(EvalError.prototype);' +
-      'Object.freeze(Promise.prototype);';
-    var freezeScript = new vm.Script(freezeCode);
-    freezeScript.runInContext(innerContext);
-  })();
+  // Freeze INNER VM prototypes (used by literals like '', [], etc.), the same list as the single VM
+  var freezeInnerPrototypes = new vm.Script(${JSON.stringify(REALM_PROTOTYPE_FREEZER_SOURCE)}, {
+    filename: 'inner-freeze-prototypes.js'
+  }).runInContext(innerContext);
+  freezeInnerPrototypes();
 
   // HARDENING 5: Wrap error constructors to freeze instances
   // V8-generated errors (like stack overflow RangeError) are created internally,
@@ -4228,6 +4230,20 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       '})();';
     try { var s = new vm.Script(neutralizeCode); s.runInContext(innerContext); } catch(e) { /* defense-in-depth */ }
   })();
+
+  // The script's Reflect, as in the single VM; not where the allowlist removes it, nor over a custom global
+  ${
+    reducedReflectMethods === undefined
+      ? ''
+      : `if ((!__ag_realmAllowed || __ag_realmAllowed.Reflect === true) && !__ag_hasOwnProperty.call(innerContext, 'Reflect')) {
+    __ag_defineProperty(innerContext, 'Reflect', {
+      value: __ag_createSafeReflect(${JSON.stringify(reducedReflectMethods)}),
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+  }`
+  }
 
   // Remove dangerous globals from the inner realm. This is the LAST setup step: the trusted
   // scripts above have captured the intrinsics they need (Proxy, Reflect, ...), and script code
