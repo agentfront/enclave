@@ -30,6 +30,7 @@ export const SANDBOX_CONSOLE_FACTORY_SOURCE = `
   var RealmObject = ({}).constructor;
   var getPrototypeOf = RealmObject.getPrototypeOf;
   var freeze = RealmObject.freeze;
+  var defineProperty = RealmObject.defineProperty;
   var RealmError = (function () {
     try {
       null.f;
@@ -44,7 +45,8 @@ export const SANDBOX_CONSOLE_FACTORY_SOURCE = `
       if (typeof failure === 'string') {
         var separator = failure.indexOf('\\n');
         var error = new RealmError(failure.slice(separator + 1));
-        error.name = failure.slice(0, separator);
+        // Defined, not assigned: the realm's Error.prototype may be frozen
+        defineProperty(error, 'name', { value: failure.slice(0, separator), writable: true, enumerable: true, configurable: true });
         throw error;
       }
     };

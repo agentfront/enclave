@@ -752,6 +752,12 @@ export interface ExecutionContext {
   realmGlobalAllowlist?: readonly string[];
 
   /**
+   * Freeze the realm's built-in prototypes in the single VM, as the double VM always does. The
+   * enclave sets it where no AgentScript validator checks the script.
+   */
+  freezeBuiltinPrototypes?: boolean;
+
+  /**
    * Statistics tracker
    */
   stats: ExecutionStats;

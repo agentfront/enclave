@@ -149,6 +149,26 @@ const DEFAULT_SECURITY_LEVEL: SecurityLevel = 'STANDARD';
  */
 const DEFAULT_TOOL_BRIDGE_MAX_PAYLOAD_BYTES = 5 * 1024 * 1024; // 5MB
 
+/** What `validate: false` and `transform: false` turn off, printed once per process each. */
+const SWITCHED_OFF_WARNINGS = {
+  validate:
+    "[SECURITY WARNING] validate: false: scripts are not validated or pre-scanned before they run, and the realm keeps the standard globals the security level does not remove (realmGlobals defaults to 'security-level'). Run code you do not trust with validation on.",
+  transform:
+    '[SECURITY WARNING] transform: false: loops are not counted against maxIterations, Set and Map entries are not charged to memoryLimit, and timeout does not stop the script after its first await. Run code you do not trust with the transform on.',
+} as const;
+
+const warnedSwitches = new Set<keyof typeof SWITCHED_OFF_WARNINGS>();
+
+function warnSwitchedOff(option: keyof typeof SWITCHED_OFF_WARNINGS): void {
+  if (warnedSwitches.has(option)) return;
+  try {
+    console.warn(SWITCHED_OFF_WARNINGS[option]);
+    warnedSwitches.add(option);
+  } catch {
+    // A console that throws does not stop the enclave from being created; the next one warns again
+  }
+}
+
 /**
  * Get merged configuration from security level and explicit options
  * Explicit options override security level defaults
@@ -288,6 +308,8 @@ export class Enclave {
   private readonly toolCallGraceMs: number;
   /** Global names the script's realm may hold (`realmGlobals: 'allowlist'`); absent otherwise. */
   private readonly realmGlobalAllowlist?: readonly string[];
+  /** Whether the single VM freezes the built-in prototypes (no AgentScript validator checks the script) */
+  private readonly freezeBuiltinPrototypes: boolean;
   private adapter?: SandboxAdapter;
   /** The adapter while it is being created: executions that start at once share it */
   private adapterCreation?: Promise<SandboxAdapter>;
@@ -476,6 +498,9 @@ export class Enclave {
     this.validateCode = options.validate !== false; // Default: true
     this.transformCode = options.transform !== false; // Default: true
     this.guardsReflectionKeys = presetName === 'agentscript' || presetName === 'babel';
+    this.freezeBuiltinPrototypes = !(this.guardsReflectionKeys && this.validateCode);
+    if (!this.validateCode) warnSwitchedOff('validate');
+    if (!this.transformCode) warnSwitchedOff('transform');
 
     // Realm globals: by default the script's realm holds exactly the names its validator accepts.
     // That only holds when this validator is the one checking the script (an allowlist preset,
@@ -956,6 +981,7 @@ export class Enclave {
         secureProxyConfig: this.config.secureProxyConfig,
         toolNamespaces: this.toolNamespaces,
         realmGlobalAllowlist: this.realmGlobalAllowlist,
+        freezeBuiltinPrototypes: this.freezeBuiltinPrototypes,
       };
 
       endExecution = () => {
