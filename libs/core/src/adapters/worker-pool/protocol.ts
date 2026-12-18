@@ -126,6 +126,8 @@ export interface SerializedConfig {
   maxGlobalFunctionCalls?: number;
   /** Global names the script's realm may hold (`realmGlobals: 'allowlist'`); absent otherwise */
   realmGlobalAllowlist?: string[];
+  /** Whether the single VM freezes the built-in prototypes */
+  freezeBuiltinPrototypes?: boolean;
   /** The run's checked `replayedCalls` */
   replayedCalls?: ReplayedCall[];
   /** The run's checked `replayedCallsResumeAtMs` */

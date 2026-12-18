@@ -256,6 +256,7 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
       secureProxyConfig: config.secureProxyConfig,
       toolNamespaces: config.toolNamespaces,
       realmGlobalAllowlist: config.realmGlobalAllowlist,
+      freezeBuiltinPrototypes: config.freezeBuiltinPrototypes === true,
       referenceConfig: config.referenceConfig,
       replayedCalls: config.replayedCalls,
       replayedCallsResumeAtMs: config.replayedCallsResumeAtMs,

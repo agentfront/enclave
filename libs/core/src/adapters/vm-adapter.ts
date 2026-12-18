@@ -42,6 +42,7 @@ import { realmJsonSource } from '../realm-json';
 import { JsonTooLargeError, stringifyWithin, textWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
+import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   INNER_REALM_GUARD_SOURCE,
@@ -250,7 +251,8 @@ const INTRINSIC_OBJECT_NEUTRALIZATION_SCRIPT = new ReusableSandboxScript(INTRINS
  * script's objects inherit from it. So do the objects the host's own machinery makes in the
  * realm, and what those are read as must not depend on a property a script added. The members
  * it has stay as they are, so an object can still override one of them for itself (the double VM
- * freezes this prototype, and the other built-in ones, outright).
+ * freezes this prototype, and the other built-in ones, outright; so does this adapter where no
+ * AgentScript validator checks the script, see PROTOTYPE_FREEZER_SCRIPT).
  *
  * It throws where the prototype is still open afterwards: the realm is then not set up.
  */
@@ -263,6 +265,11 @@ const CLOSE_OBJECT_PROTOTYPE_SCRIPT = new ReusableSandboxScript(
   })()`,
   { filename: 'close-object-prototype.js' },
 );
+
+/** Evaluated in a pristine sandbox realm, returns the function that freezes the prototypes the double VM freezes. */
+const PROTOTYPE_FREEZER_SCRIPT = new ReusableSandboxScript(REALM_PROTOTYPE_FREEZER_SOURCE, {
+  filename: 'freeze-prototypes.js',
+});
 
 /**
  * Evaluated in a pristine sandbox realm, returns a function that gives the realm's global object a
@@ -838,6 +845,9 @@ export class VmAdapter implements SandboxAdapter {
       const detachGlobalPrototype = DETACH_GLOBAL_PROTOTYPE_SCRIPT.runInContext(baseSandbox) as () => void;
       const realmRuntime = REALM_RUNTIME_FACTORY_SCRIPT.runInContext(baseSandbox) as RealmRuntimeFactories;
       const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (blocked: string) => unknown;
+      const freezePrototypes = executionContext.freezeBuiltinPrototypes
+        ? (PROTOTYPE_FREEZER_SCRIPT.runInContext(baseSandbox) as () => void)
+        : undefined;
 
       // What sanitizeValue and the call gate use to get from a value a script holds to the host
       // object behind it: through the airlock, then through the secure proxy.
@@ -1235,6 +1245,7 @@ export class VmAdapter implements SandboxAdapter {
             var promiseThen = Promise.prototype.then;
             var settled = Promise.resolve();
             var reflectApply = Reflect.apply;
+            var defineProperty = Object.defineProperty;
             var isArray = Array.isArray;
             var StringOf = String;
             var stringValueOf = String.prototype.valueOf;
@@ -1304,7 +1315,8 @@ export class VmAdapter implements SandboxAdapter {
 
             function makeError(message, name) {
               var err = new Error(message);
-              if (name) err.name = name;
+              // Defined, not assigned: Error.prototype may be frozen
+              if (name) defineProperty(err, 'name', { value: name, writable: true, enumerable: true, configurable: true });
               return err;
             }
 
@@ -1665,6 +1677,8 @@ export class VmAdapter implements SandboxAdapter {
       // everything above, which may still have had something to put there, and not optional: a
       // failure ends the execution.
       CLOSE_OBJECT_PROTOTYPE_SCRIPT.runInContext(baseSandbox);
+      // Where no AgentScript validator keeps a script off them, the built-in prototypes are frozen
+      freezePrototypes?.();
 
       // The last setup steps, once the trusted scripts above have captured the intrinsics they need
       // and before any script code runs.
