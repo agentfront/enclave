@@ -538,6 +538,108 @@ describe('host-function globals', () => {
       expect(value.message).toContain('boom');
       expect(value.stack).not.toMatch(HOST_LOCATION);
     });
+
+    describe('host functions that compile code', () => {
+      const COMPILE_REFUSED = 'A host function that compiles code cannot be called';
+      const callCompiler = (source: string) => `
+        try {
+          compile(${JSON.stringify(source)});
+          return 'called';
+        } catch (e) {
+          return e.message;
+        }
+      `;
+
+      it.each([
+        ['AsyncFunction', Object.getPrototypeOf(async () => undefined).constructor],
+        [
+          'GeneratorFunction',
+          Object.getPrototypeOf(function* () {
+            yield undefined;
+          }).constructor,
+        ],
+        [
+          'AsyncGeneratorFunction',
+          Object.getPrototypeOf(async function* () {
+            yield undefined;
+          }).constructor,
+        ],
+      ])('refuses the host %s in globals when the enclave is created, also nested', (_name, compiler) => {
+        const options = { ...adapter.options, allowFunctionsInGlobals: true };
+
+        expect(() => new Enclave({ ...options, globals: { compile: compiler } })).toThrow(
+          /host function that compiles code/,
+        );
+        expect(() => new Enclave({ ...options, globals: { tools: { compile: compiler } } })).toThrow(
+          /host function that compiles code/,
+        );
+      });
+
+      it('refuses a compiler that hangs on a function in globals, called through call', async () => {
+        const compiler = Object.getPrototypeOf(async () => undefined).constructor;
+        const enclave = makeEnclave(adapter, {
+          allowFunctionsInGlobals: true,
+          globals: { helper: Object.assign(() => 1, { compile: compiler }) },
+          validate: false,
+          transform: false,
+        });
+
+        const result = await enclave.run(`async function __ag_main() {
+          try {
+            helper.compile.call(null, 'return 1 +');
+            return 'called';
+          } catch (e) {
+            return e.message;
+          }
+        }`);
+
+        expect(result.value).toBe(COMPILE_REFUSED);
+      });
+
+      it.each([
+        ['a direct call', `compile('return 1 +')`],
+        ['call', `compile.call(null, 'return 1 +')`],
+        ['apply', `compile.apply(null, ['return 1 +'])`],
+        ['a callback of map', `['return 1 +'].map(compile)`],
+      ])('refuses the constructor of a host function at PERMISSIVE through %s', async (_route, call) => {
+        const enclave = makeEnclave(adapter, {
+          securityLevel: 'PERMISSIVE',
+          allowFunctionsInGlobals: true,
+          globals: { hostFn: () => 1 },
+          validate: false,
+          transform: false,
+        });
+
+        const result = await enclave.run(`async function __ag_main() {
+          const compile = hostFn.constructor;
+          try {
+            ${call};
+            return 'called';
+          } catch (e) {
+            return [typeof compile, e.message];
+          }
+        }`);
+
+        expect(result.value).toEqual(['function', COMPILE_REFUSED]);
+      });
+
+      it('refuses it with validation on when the key comes from a tool result', async () => {
+        const enclave = makeEnclave(adapter, {
+          securityLevel: 'PERMISSIVE',
+          allowFunctionsInGlobals: true,
+          globals: { hostFn: () => 1 },
+          toolHandler: async () => ({ key: 'constructor' }),
+        });
+
+        const result = await enclave.run(`
+          const reply = await callTool('key', {});
+          const compile = hostFn[reply.key];
+          ${callCompiler('return 1 +')}
+        `);
+
+        expect(result.value).toBe(COMPILE_REFUSED);
+      });
+    });
   });
 
   describe('double VM gate', () => {

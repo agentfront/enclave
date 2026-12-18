@@ -37,6 +37,7 @@ import {
   isFunctionTextMethod,
   isMutatingBuiltinMethod,
   isRegExpMatchMethod,
+  isSourceCompiler,
   resolveMaxGlobalFunctionCalls,
 } from '../global-function-gate';
 import type { DoubleVmConfig, SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
@@ -382,6 +383,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
     // host functions the parent VM lets through ungated; this tells it which ones they are.
     Object.defineProperty(parentContext, '__host_isBuiltinMethod__', {
       value: (fn: unknown) => isBuiltinMethod(fn),
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // The host's functions that compile source text: the parent VM hands out a refusal in their place.
+    Object.defineProperty(parentContext, '__host_compilesSource__', {
+      value: (fn: unknown) => isSourceCompiler(fn),
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
     });

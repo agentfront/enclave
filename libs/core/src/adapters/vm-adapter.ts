@@ -554,12 +554,6 @@ function createHandlerConsole(
 }
 
 /**
- * Protected identifier prefixes that cannot be modified from sandbox code
- * Security: Prevents runtime override attacks on safe functions
- */
-const PROTECTED_PREFIXES = ['__safe_', '__ag_'];
-
-/**
  * Console statistics for tracking I/O flood attacks
  * @internal
  */
@@ -648,62 +642,6 @@ function createSafeConsole(
     warn: wrap(console.warn.bind(console)),
     info: wrap(console.info.bind(console)),
   };
-}
-
-/**
- * Check if an identifier is protected
- */
-function isProtectedIdentifier(prop: string | symbol): boolean {
-  if (typeof prop !== 'string') return false;
-  return PROTECTED_PREFIXES.some((prefix) => prop.startsWith(prefix));
-}
-
-/**
- * Create a protected sandbox context using Proxy
- * Security: Prevents runtime reassignment of __safe_* and __ag_* functions
- *
- * @param sandbox The original VM context sandbox
- * @returns A proxy that protects reserved identifiers from modification
- */
-function createProtectedSandbox(sandbox: vm.Context): vm.Context {
-  return new Proxy(sandbox, {
-    set(target, prop, value) {
-      if (isProtectedIdentifier(prop)) {
-        throw createSafeError(
-          `Cannot modify protected identifier "${String(prop)}". ` +
-            `Identifiers starting with ${PROTECTED_PREFIXES.map((p) => `"${p}"`).join(
-              ', ',
-            )} are protected runtime functions.`,
-          'SecurityError',
-        );
-      }
-      return Reflect.set(target, prop, value);
-    },
-    defineProperty(target, prop, descriptor) {
-      if (isProtectedIdentifier(prop)) {
-        throw createSafeError(
-          `Cannot define protected identifier "${String(prop)}". ` +
-            `Identifiers starting with ${PROTECTED_PREFIXES.map((p) => `"${p}"`).join(
-              ', ',
-            )} are protected runtime functions.`,
-          'SecurityError',
-        );
-      }
-      return Reflect.defineProperty(target, prop, descriptor);
-    },
-    deleteProperty(target, prop) {
-      if (isProtectedIdentifier(prop)) {
-        throw createSafeError(
-          `Cannot delete protected identifier "${String(prop)}". ` +
-            `Identifiers starting with ${PROTECTED_PREFIXES.map((p) => `"${p}"`).join(
-              ', ',
-            )} are protected runtime functions.`,
-          'SecurityError',
-        );
-      }
-      return Reflect.deleteProperty(target, prop);
-    },
-  });
 }
 
 /**
@@ -1767,12 +1705,6 @@ export class VmAdapter implements SandboxAdapter {
       });
       // 3. Remove the dangerous globals from the sandbox realm.
       removeDangerousGlobals(baseSandbox, this.securityLevel);
-
-      // Wrap sandbox in protective Proxy to catch dynamic assignment attempts
-      // Security: Prevents dynamic assignment like `this['__safe_callTool'] = malicious`
-      // Note: Cannot use the Proxy as vm.runInContext requires the actual vm.Context
-      // The Proxy protection is applied but the underlying context is still used for execution
-      const _protectedSandbox = createProtectedSandbox(baseSandbox);
 
       // Store context reference for disposal
       // Note: Each execute() call creates a fresh context for isolation
