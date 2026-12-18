@@ -9,7 +9,7 @@
  */
 
 import { Enclave } from '../enclave';
-import type { ToolHandler } from '../types';
+import type { SecurityLevel, ToolHandler } from '../types';
 
 jest.setTimeout(30000);
 
@@ -20,10 +20,10 @@ const toolHandler: ToolHandler = async (name) => {
   throw new Error('unknown tool');
 };
 
-async function run<T>(script: string, options: { validate?: boolean } = {}): Promise<T> {
+async function run<T>(script: string, options: { validate?: boolean; securityLevel?: SecurityLevel } = {}): Promise<T> {
   const unvalidated = options.validate === false;
   const enclave = new Enclave({
-    securityLevel: 'SECURE',
+    securityLevel: options.securityLevel ?? 'SECURE',
     timeout: 5000,
     toolHandler,
     ...(unvalidated ? { validate: false, transform: false } : {}),
@@ -58,13 +58,13 @@ describe('a forwarded method hands its callback the collection the script holds'
     expect(same).toBe(true);
   });
 
-  it('through Reflect.apply (where validation is off)', async () => {
+  it('through Reflect.apply (where validation is off, at STANDARD)', async () => {
     const same = await run<boolean>(
       `const arr = await callTool('list', {});
        let self;
        Reflect.apply(arr.map, arr, [(value, index, all) => { if (index === 0) self = all; return value; }]);
        return self === arr;`,
-      { validate: false },
+      { validate: false, securityLevel: 'STANDARD' },
     );
     expect(same).toBe(true);
   });

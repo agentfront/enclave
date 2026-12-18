@@ -41,6 +41,7 @@ import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
 import { JsonTooLargeError, stringifyWithin, textWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
+import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   INNER_REALM_GUARD_SOURCE,
@@ -320,7 +321,6 @@ const REALM_SYMBOL_REGISTRY_SCRIPT = new ReusableSandboxScript(INNER_REALM_SYMBO
  * - `createParallel(isAborted)`: `__safe_parallel`.
  * - `createReporter(report)`: the policy-violation reporter of STRICT and SECURE.
  * - `createSafeObject()`: the `Object` global, without the methods that redefine properties.
- * - `createSafeReflect(blocked)`: the `Reflect` global of a level that has one.
  *
  * The host functions these close over are never visible to the script, and each of them is
  * wrapped by the realm's half of the membrane before it is passed in (see REALM_GUARD_SCRIPT).
@@ -331,11 +331,8 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
     var freeze = Object.freeze;
     var RealObject = Object;
     var objectCreate = Object.create;
-    var getOwnPropertyNames = Object.getOwnPropertyNames;
     var defineProperty = Object.defineProperty;
     var objectToString = Object.prototype.toString;
-    var RealmReflect = Reflect;
-    var realmConstruct = Reflect.construct;
     var apply = Reflect.apply;
     var RealmError = Error;
     var RealmTypeError = TypeError;
@@ -345,10 +342,6 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
     var isArray = Array.isArray;
     var mathMin = Math.min;
     var mathMax = Math.max;
-    var FunctionCtor = Function;
-    var AsyncFunctionCtor = (async function () {}).constructor;
-    var GeneratorFunctionCtor = (function* () {}).constructor;
-    var AsyncGeneratorFunctionCtor = (async function* () {}).constructor;
 
     function securityError(message) {
       var error = new RealmError(message);
@@ -485,30 +478,16 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
           })(dangerous[d]);
         }
         return SafeObject;
-      },
-      createSafeReflect: function (blocked) {
-        var safe = {};
-        var names = getOwnPropertyNames(RealmReflect);
-        for (var i = 0; i < names.length; i++) {
-          if ((',' + blocked + ',').indexOf(',' + names[i] + ',') < 0) safe[names[i]] = RealmReflect[names[i]];
-        }
-        safe.construct = function construct(target, args) {
-          if (
-            target === FunctionCtor ||
-            target === AsyncFunctionCtor ||
-            target === GeneratorFunctionCtor ||
-            target === AsyncGeneratorFunctionCtor
-          ) {
-            throw securityError('Reflect.construct with function constructors is blocked');
-          }
-          return arguments.length > 2 ? realmConstruct(target, args, arguments[2]) : realmConstruct(target, args);
-        };
-        return freeze(safe);
       }
     });
   })()`,
   { filename: 'realm-runtime.js' },
 );
+
+/** `createSafeReflect(blocked)` of the sandbox realm (see ../realm-safe-reflect). */
+const REALM_SAFE_REFLECT_SCRIPT = new ReusableSandboxScript(REALM_SAFE_REFLECT_SOURCE, {
+  filename: 'realm-reflect.js',
+});
 
 /** What {@link REALM_RUNTIME_FACTORY_SCRIPT} evaluates to. */
 interface RealmRuntimeFactories {
@@ -517,8 +496,6 @@ interface RealmRuntimeFactories {
   createParallel(isAborted: () => boolean): unknown;
   createReporter(report: (kind: string) => void): unknown;
   createSafeObject(): unknown;
-  /** @param blocked Comma-separated names of the Reflect methods the level does not get */
-  createSafeReflect(blocked: string): unknown;
 }
 
 /** Builds `toolNamespaces` objects inside the sandbox realm (see ../tool-namespaces). */
@@ -860,6 +837,7 @@ export class VmAdapter implements SandboxAdapter {
       )(realmMembrane.own);
       const detachGlobalPrototype = DETACH_GLOBAL_PROTOTYPE_SCRIPT.runInContext(baseSandbox) as () => void;
       const realmRuntime = REALM_RUNTIME_FACTORY_SCRIPT.runInContext(baseSandbox) as RealmRuntimeFactories;
+      const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (blocked: string) => unknown;
 
       // What sanitizeValue and the call gate use to get from a value a script holds to the host
       // object behind it: through the airlock, then through the secure proxy.
@@ -1550,11 +1528,10 @@ export class VmAdapter implements SandboxAdapter {
       // methods the level does not get. (STRICT has none; removeDangerousGlobals deletes it.)
       // Installed after the tool bridge above: that script captures the realm's own
       // Reflect.apply, which the namespace of SECURE does not have.
-      if (this.securityLevel !== 'STRICT') {
+      const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
+      if (blockedReflectMethods !== undefined) {
         Object.defineProperty(baseSandbox, 'Reflect', {
-          value: realmRuntime.createSafeReflect(
-            this.securityLevel === 'SECURE' ? 'setPrototypeOf,apply,defineProperty' : 'setPrototypeOf',
-          ),
+          value: createSafeReflect(blockedReflectMethods),
           writable: false,
           configurable: false,
           enumerable: true,
