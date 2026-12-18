@@ -71,6 +71,9 @@ function isReference(value: unknown): value is object {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+/** What a write to a value from `globals` throws, in both VMs. */
+export const HOST_VALUE_READ_ONLY_MESSAGE = 'Values provided by the host are read-only in the sandbox';
+
 /**
  * Create the airlock of one execution.
  *
@@ -81,7 +84,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
   const inward = new WeakMap<object, object>();
 
   const refuseWrite = (): never => {
-    throw createSafeError('Values provided by the host are read-only in the sandbox', 'TypeError');
+    throw createSafeError(HOST_VALUE_READ_ONLY_MESSAGE, 'TypeError');
   };
   // What a script gets for push, sort, Map.prototype.set, ... read off a host object: called on
   // host data they would write to it without ever reaching the set trap.
