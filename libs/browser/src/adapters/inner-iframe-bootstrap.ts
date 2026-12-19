@@ -26,8 +26,21 @@ export const CONNECTION_REFUSED_MESSAGE = 'Network connections are not available
 /** What a script gets when it uses the document of the frame it runs in. */
 export const DOCUMENT_REFUSED_MESSAGE = 'The document of this sandbox frame is not available';
 
+/** What a script gets when it calls a function that compiles source text. */
+export const SOURCE_COMPILER_REFUSED_MESSAGE = 'Code cannot be compiled from a string in this sandbox';
+
 /** Error code of a run whose sandbox could not be set up; the script was not started. */
 export const SANDBOX_SETUP_FAILED_CODE = 'SANDBOX_SETUP_FAILED';
+
+/** The runtime helpers the script reaches through the membrane, by the names transformed code calls. */
+const WRAPPED_HELPER_NAMES = [
+  '__safe_callTool',
+  '__safe_forOf',
+  '__safe_for',
+  '__safe_while',
+  '__safe_doWhile',
+  '__safe_parallel',
+];
 
 /** Bytes a new entry of a script's Set or Map is charged, as in @enclave-vm/core. */
 const COLLECTION_ENTRY_BYTES = 16;
@@ -132,12 +145,89 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
 
   // Save built-in references BEFORE they get neutralized/replaced
   var _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-  var _ReflectGet = typeof Reflect !== 'undefined' ? Reflect.get : function(t,p) { return t[p]; };
-  var _ReflectSet = typeof Reflect !== 'undefined' ? Reflect.set : function(t,p,v) { t[p]=v; return true; };
-  var _Proxy = typeof Proxy !== 'undefined' ? Proxy : undefined;
+  var _ReflectGet = Reflect.get;
+  var _ReflectSet = Reflect.set;
+  var _ReflectHas = Reflect.has;
+  var _ReflectConstruct = Reflect.construct;
+  var _proxyApply = Reflect.apply;
+  var _proxyIsArray = Array.isArray;
+  var _proxyCreate = Object.create;
+  var _proxyFilter = Array.prototype.filter;
+  var _bind = Function.prototype.bind;
+  var _Proxy = Proxy;
+  var _proxyString = String;
+  // The membrane's own tables are read through these, never through methods a script can replace
+  var _setHasMember = Set.prototype.has;
+  var _weakMapGetEntry = WeakMap.prototype.get;
+  var _weakMapSetEntry = WeakMap.prototype.set;
+  var _weakSetHasMember = WeakSet.prototype.has;
+  var _weakSetAddMember = WeakSet.prototype.add;
 
   var blockedPropertiesSet = new Set(${blockedProperties});
   var proxyCache = new WeakMap();
+  var membraneProxies = new WeakSet();
+
+  // What a constructor answers for 'prototype' where a blocked read does not throw
+  var INERT_PROTOTYPE = _freeze(_proxyCreate(null));
+
+  // The functions of this realm that compile source text: refused, never handed out
+  var sourceCompilers = new WeakSet([
+    Function,
+    (async function() {}).constructor,
+    (function*() {}).constructor,
+    (async function*() {}).constructor
+  ]);
+  if (typeof eval === 'function') _proxyApply(_weakSetAddMember, sourceCompilers, [eval]);
+
+  function isBlockedName(propName) {
+    return _proxyApply(_setHasMember, blockedPropertiesSet, [propName]);
+  }
+
+  function isSourceCompiler(value) {
+    return _proxyApply(_weakSetHasMember, sourceCompilers, [value]);
+  }
+
+  function refuseCompiling() {
+    throw createSafeError(${JSON.stringify(SOURCE_COMPILER_REFUSED_MESSAGE)}, 'TypeError');
+  }
+
+  // A write through the membrane: values it hands out are read-only
+  function refuseChange(action, propName) {
+    if (isBlockedName(propName)) {
+      ${
+        throwOnBlocked
+          ? `throw createSafeError("Security violation: " + action + " '" + propName + "' is blocked.");`
+          : `return false;`
+      }
+    }
+    throw createSafeError(action + " '" + propName + "' is not allowed: values provided by the sandbox are read-only", 'TypeError');
+  }
+
+  var constructProbe = { construct: function() { return INERT_PROTOTYPE; } };
+  function isConstructor(value) {
+    try {
+      _ReflectConstruct(new _Proxy(value, constructProbe), []);
+      return true;
+    } catch(e) {
+      return false;
+    }
+  }
+
+  // The proxy target: a fresh value of the same kind with no fixed properties of its own, so no
+  // proxy invariant ever makes a trap answer with a raw value of the wrapped object
+  function createShadow(obj) {
+    if (typeof obj === 'function') {
+      return isConstructor(obj) ? _proxyApply(_bind, function() {}, [null]) : () => {};
+    }
+    return _proxyIsArray(obj) ? [] : _proxyCreate(null);
+  }
+
+  // A call that returns a value the membrane guards (Math.valueOf() returns Math) returns its proxy
+  function guardedResult(result) {
+    if (result === null || (typeof result !== 'object' && typeof result !== 'function')) return result;
+    var guarded = _proxyApply(_weakMapGetEntry, proxyCache, [result]);
+    return guarded === undefined ? result : guarded;
+  }
 
   function createSecureProxy(obj, depth) {
     if (depth === undefined) depth = 0;
@@ -150,52 +240,102 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
       throw createSafeError('Security violation: secure-proxy recursion depth exceeded.');
     }
     if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return obj;
-    if (proxyCache.has(obj)) return proxyCache.get(obj);
+    if (_proxyApply(_weakSetHasMember, membraneProxies, [obj])) return obj;
+    var cached = _proxyApply(_weakMapGetEntry, proxyCache, [obj]);
+    if (cached !== undefined) return cached;
+    if (isSourceCompiler(obj)) return createSecureProxy(refuseCompiling, depth);
 
-    var proxy = new _Proxy(obj, {
-      get: function(target, property, receiver) {
-        var propName = String(property);
-        var descriptor = _getOwnPropertyDescriptor(target, property);
-        var isNonConfigurable = descriptor && !descriptor.configurable;
+    var constructible = typeof obj === 'function' && isConstructor(obj);
 
-        if (descriptor && isNonConfigurable && 'value' in descriptor && descriptor.writable === false) {
-          return descriptor.value;
+    // A value read off obj, as the script gets it: a method bound to obj, every reference wrapped
+    function wrapMember(value) {
+      if (typeof value === 'function') {
+        if (isSourceCompiler(value)) return createSecureProxy(refuseCompiling, depth + 1);
+        return createSecureProxy(_proxyApply(_bind, value, [obj]), depth + 1);
+      }
+      return createSecureProxy(value, depth + 1);
+    }
+
+    function blockedAnswer(property) {
+      return property === 'prototype' && constructible ? INERT_PROTOTYPE : undefined;
+    }
+
+    var proxy = new _Proxy(createShadow(obj), {
+      get: function(shadow, property) {
+        var propName = _proxyString(property);
+        if (isBlockedName(propName)) {
+          ${
+            throwOnBlocked
+              ? `throw createSafeError("Security violation: Access to '" + propName + "' is blocked.");`
+              : `return blockedAnswer(property);`
+          }
         }
-
-        if (blockedPropertiesSet.has(propName)) {
-          if (isNonConfigurable) return _ReflectGet(target, property, receiver);
+        // The receiver is obj: an accessor that checks its receiver's internal slot rejects a Proxy
+        return wrapMember(_ReflectGet(obj, property, obj));
+      },
+      set: function(shadow, property, value, receiver) {
+        var propName = _proxyString(property);
+        // An object whose prototype is this proxy gets its own property, as with an ordinary prototype
+        if (receiver !== proxy && !isBlockedName(propName)) {
+          return _ReflectSet(_proxyCreate(null), property, value, receiver);
+        }
+        return refuseChange('Setting', propName);
+      },
+      defineProperty: function(shadow, property) {
+        return refuseChange('Defining', _proxyString(property));
+      },
+      deleteProperty: function(shadow, property) {
+        return refuseChange('Deleting', _proxyString(property));
+      },
+      has: function(shadow, property) {
+        return _ReflectHas(obj, property);
+      },
+      ownKeys: function() {
+        var keys = _ReflectOwnKeys(obj);
+        return _proxyApply(_proxyFilter, keys, [function(key) { return !isBlockedName(_proxyString(key)); }]);
+      },
+      getOwnPropertyDescriptor: function(shadow, property) {
+        var propName = _proxyString(property);
+        var descriptor = _getOwnPropertyDescriptor(obj, property);
+        if (!descriptor) return undefined;
+        if (isBlockedName(propName)) {
           ${
             throwOnBlocked
               ? `throw createSafeError("Security violation: Access to '" + propName + "' is blocked.");`
               : `return undefined;`
           }
         }
-
-        var value = _ReflectGet(target, property, receiver);
-        if (typeof value === 'function') {
-          var boundMethod = value.bind(target);
-          return createSecureProxy(boundMethod, depth + 1);
+        var described = { __proto__: null, enumerable: descriptor.enumerable };
+        if ('value' in descriptor) {
+          described.value = wrapMember(descriptor.value);
+          described.writable = descriptor.writable;
+        } else {
+          described.get = descriptor.get === undefined ? undefined : createSecureProxy(descriptor.get, depth + 1);
+          described.set = descriptor.set === undefined ? undefined : createSecureProxy(descriptor.set, depth + 1);
         }
-        if (value !== null && typeof value === 'object') {
-          return createSecureProxy(value, depth + 1);
+        // Only a property the shadow itself fixes (an array's length) may be described as fixed
+        var fixed = _getOwnPropertyDescriptor(shadow, property);
+        if (fixed && !fixed.configurable) {
+          described.configurable = false;
+          if ('value' in described) described.writable = fixed.writable;
+        } else {
+          described.configurable = true;
         }
-        return value;
+        return described;
       },
-      set: function(target, property, value, receiver) {
-        var propName = String(property);
-        if (blockedPropertiesSet.has(propName)) {
-          ${
-            throwOnBlocked
-              ? `throw createSafeError("Security violation: Setting '" + propName + "' is blocked.");`
-              : `return false;`
-          }
-        }
-        return _ReflectSet(target, property, value, receiver);
+      getPrototypeOf: function() { return null; },
+      setPrototypeOf: function() { return false; },
+      preventExtensions: function() { return false; },
+      apply: function(shadow, thisArg, args) {
+        return guardedResult(_proxyApply(obj, thisArg, args));
       },
-      getPrototypeOf: function() { return null; }
+      construct: function(shadow, args, newTarget) {
+        return guardedResult(_ReflectConstruct(obj, args, newTarget === proxy ? obj : newTarget));
+      }
     });
 
-    proxyCache.set(obj, proxy);
+    _proxyApply(_weakSetAddMember, membraneProxies, [proxy]);
+    _proxyApply(_weakMapSetEntry, proxyCache, [obj, proxy]);
     return proxy;
   }
 
@@ -881,6 +1021,12 @@ ${CONNECTION_BACKSTOP_SOURCE}
     for (var i = 0; i < dangerous.length; i++) { try { delete RealObject[dangerous[i]]; } catch(e) {} }
   })();
 
+  // The built-ins the script reaches and this code calls during a run: frozen once set up
+  var handedOutBuiltIns = [
+    Math, JSON, Array, Object, SafeObject, String, Number, Date, Boolean, RegExp,
+    Error, TypeError, RangeError, Promise, (function() {}).constructor
+  ];
+
   // Define all safe globals as non-writable, non-configurable, non-enumerable
   var safeGlobals = {
     __safe_callTool: createSecureProxy(__safe_callTool),
@@ -1001,6 +1147,10 @@ ${config.blockRegExp ? REGEXP_BACKSTOP_SOURCE : ''}
 
 ${DOCUMENT_BACKSTOP_SOURCE}
 
+  for (var hb = 0; hb < handedOutBuiltIns.length; hb++) {
+    try { _freeze(handedOutBuiltIns[hb]); } catch(e) { failSetup('the built-in values could not be frozen'); }
+  }
+
   // ============================================================
   // Execute User Code
   // ============================================================
@@ -1029,12 +1179,16 @@ ${DOCUMENT_BACKSTOP_SOURCE}
       // names the host configured: custom globals and tool namespaces. A parameter is the
       // innermost binding of its name, so it is what the script reaches, not a property of this
       // window or a variable of this code that has the same name. The transformed code defines
-      // __ag_main as a function declaration; that function is what is run.
-      var __ag_entry = await (async function(${bindingNames.join(', ')}) {
+      // __ag_main as a function declaration; that function is what is run. The runtime helpers
+      // are parameters too, so the script calls their wrapped form, not this code's functions.
+      var __ag_entry = await (async function(${[...WRAPPED_HELPER_NAMES, ...bindingNames].join(', ')}) {
         ${generateUserCodeExecution(userCode)}
 
         return typeof __ag_main === 'function' ? __ag_main : undefined;
-      })(${bindingNames.map((name) => `scriptBindings[${safeJsonStringify(name)}]`).join(', ')});
+      })(${[
+        ...WRAPPED_HELPER_NAMES.map((name) => `safeGlobals.${name}`),
+        ...bindingNames.map((name) => `scriptBindings[${safeJsonStringify(name)}]`),
+      ].join(', ')});
 
       var result = typeof __ag_entry === 'function' ? await __ag_entry() : undefined;
 
