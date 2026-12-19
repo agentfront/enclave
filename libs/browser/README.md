@@ -12,7 +12,7 @@ It is the browser runtime of [Enclave](https://github.com/agentfront/enclave), w
 Each `run()` creates two iframes:
 
 - **Outer iframe**: a barrier between your page and the script. It relays messages, rate-limits tool calls, checks tool names against your patterns and looks for suspicious sequences of calls.
-- **Inner iframe**: runs the script, after removing dangerous globals, freezing the built-in prototypes, wrapping values in secure proxies and installing the loop and memory counters.
+- **Inner iframe**: runs the script, after removing dangerous globals, freezing the built-in prototypes, `Math`, `JSON` and the built-in constructors, wrapping values in read-only secure proxies and installing the loop and memory counters.
 
 Both iframes use `sandbox="allow-scripts"` without `allow-same-origin`, and a Content Security Policy in a `<meta>` tag: `default-src 'none'`, and a `script-src` that names, by its hash, the one script this package wrote into each document. There is no `'unsafe-eval'`, so `eval`, `new Function` and string timers are refused by the browser. The peer-connection constructors, which open a connection the policy does not govern, are removed from the inner frame, and its document is emptied and closed before the script starts.
 
