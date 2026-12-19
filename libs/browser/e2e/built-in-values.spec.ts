@@ -56,6 +56,22 @@ test.describe('built-ins and custom globals in the script', () => {
     });
   });
 
+  test('a custom global key named __proto__ stays a plain key', async ({ page }) => {
+    const result = await page.evaluate(async (code) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const EB = (window as any).EnclaveBrowser;
+      const globals = { data: JSON.parse('{"__proto__":{"items":[1,2]},"label":"x"}') };
+      const enclave = new EB.BrowserEnclave({ timeout: 5000, securityLevel: 'SECURE', globals });
+      try {
+        return await enclave.run(code);
+      } finally {
+        enclave.dispose();
+      }
+    }, 'return [typeof data.items, data.label];');
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual(['undefined', 'x']);
+  });
+
   for (const securityLevel of LEVELS) {
     test.describe(`at ${securityLevel}`, () => {
       test('Object.getOwnPropertyNames(Array) lists the static members of Array', async ({ page }) => {

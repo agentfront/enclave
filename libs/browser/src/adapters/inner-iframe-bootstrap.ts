@@ -1106,7 +1106,8 @@ ${CONNECTION_BACKSTOP_SOURCE}
   }
 
   // Inject custom globals if provided. They are read-only, through methods as well: frozen all the way down.
-  var customGlobals = ${safeJsonStringify(config.globals || {})};
+  // Parsed, not embedded as a literal, so a key named __proto__ stays a plain key.
+  var customGlobals = JSON.parse(${safeJsonStringify(JSON.stringify(config.globals || {}))});
   var unfrozen = [customGlobals];
   while (unfrozen.length > 0) {
     var nextValue = unfrozen.pop();
