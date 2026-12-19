@@ -162,9 +162,12 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
   var _weakMapSetEntry = WeakMap.prototype.set;
   var _weakSetHasMember = WeakSet.prototype.has;
   var _weakSetAddMember = WeakSet.prototype.add;
+  var _WeakMap = WeakMap;
 
   var blockedPropertiesSet = new Set(${blockedProperties});
   var proxyCache = new WeakMap();
+  // object -> (method -> wrapped bound method), so a member read twice is the same function
+  var memberCache = new WeakMap();
   var membraneProxies = new WeakSet();
 
   // What a constructor answers for 'prototype' where a blocked read does not throw
@@ -251,7 +254,17 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
     function wrapMember(value) {
       if (typeof value === 'function') {
         if (isSourceCompiler(value)) return createSecureProxy(refuseCompiling, depth + 1);
-        return createSecureProxy(_proxyApply(_bind, value, [obj]), depth + 1);
+        var methods = _proxyApply(_weakMapGetEntry, memberCache, [obj]);
+        if (methods === undefined) {
+          methods = new _WeakMap();
+          _proxyApply(_weakMapSetEntry, memberCache, [obj, methods]);
+        }
+        var member = _proxyApply(_weakMapGetEntry, methods, [value]);
+        if (member === undefined) {
+          member = createSecureProxy(_proxyApply(_bind, value, [obj]), depth + 1);
+          _proxyApply(_weakMapSetEntry, methods, [value, member]);
+        }
+        return member;
       }
       return createSecureProxy(value, depth + 1);
     }
@@ -1092,8 +1105,16 @@ ${CONNECTION_BACKSTOP_SOURCE}
     }
   }
 
-  // Inject custom globals if provided
+  // Inject custom globals if provided. They are read-only, through methods as well: frozen all the way down.
   var customGlobals = ${safeJsonStringify(config.globals || {})};
+  var unfrozen = [customGlobals];
+  while (unfrozen.length > 0) {
+    var nextValue = unfrozen.pop();
+    if (nextValue === null || typeof nextValue !== 'object') continue;
+    _freeze(nextValue);
+    var nestedKeys = _objectKeys(nextValue);
+    for (var nk = 0; nk < nestedKeys.length; nk++) unfrozen.push(nextValue[nestedKeys[nk]]);
+  }
   var customGlobalNames = _objectKeys(customGlobals);
   for (var cg = 0; cg < customGlobalNames.length; cg++) {
     addConfiguredGlobal(customGlobalNames[cg], createSecureProxy(customGlobals[customGlobalNames[cg]]));

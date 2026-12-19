@@ -161,7 +161,8 @@ The proxy behavior is configurable per security level. At `STRICT` and `SECURE` 
 Every value read through a proxy is wrapped in turn, whatever the shape of the property it comes from: each proxy stands on a target of its own with no fixed properties, so the engine never makes it answer with the object behind it. Besides reads:
 
 - Blocked names are not listed by `Object.getOwnPropertyNames`, `Object.keys` or `Reflect.ownKeys`, and a property descriptor describes the wrapped value, getter or setter.
-- The values are read-only: assigning, defining or deleting a member, freezing the value and changing its prototype are refused.
+- The values are read-only: assigning, defining or deleting a member, freezing the value and changing its prototype are refused. Custom `globals` are frozen all the way down as well, so a method that changes its array or object (`push`, `sort`, `splice`) or a callback that sets a member of an element throws, as in `@enclave-vm/core`.
+- A member read twice is the same function (`Math.max === Math.max`), bound to the object it was read from.
 - A call that returns the value the script called it on (`Math.valueOf()`) returns the proxy, not the object behind it.
 - A function that compiles source text (`Function` and its async and generator forms, `eval`) is never handed out: where `constructor` is not blocked, it reads as a function that throws `TypeError: Code cannot be compiled from a string in this sandbox`.
 - The runtime helpers transformed code calls (`__safe_callTool`, the loop helpers, `__safe_parallel`) are the wrapped ones too.

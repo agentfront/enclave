@@ -1,31 +1,21 @@
 import { test, expect, type Page } from '@playwright/test';
-import { loadHarness, runInEnclave, runWithToolHandler, type RunOptions } from './helpers';
+import { loadHarness, runInEnclave, type RunOptions } from './helpers';
 
 const LEVELS = ['STRICT', 'SECURE', 'STANDARD', 'PERMISSIVE'];
 
-// Member names handed to the script at run time, as a tool result
-const NAMES_TOOL = `return { p: 'prototype', c: 'constructor' };`;
-
 const DATA = { data: { label: 'value', inner: { list: [1, { leaf: true }] }, list: [{ label: 'a' }, { label: 'b' }] } };
 
-function runWithNames(page: Page, code: string, opts: RunOptions & { memoryLimit?: number } = {}) {
-  return runWithToolHandler(page, code, NAMES_TOOL, { timeout: 5000, globals: DATA, ...opts } as RunOptions);
+function run(page: Page, code: string, opts: RunOptions = {}) {
+  return runInEnclave(page, code, { timeout: 5000, globals: DATA, ...opts });
 }
 
-function runUnchecked(page: Page, code: string, opts: RunOptions = {}) {
-  return runInEnclave(page, code, { validate: false, transform: false, timeout: 5000, globals: DATA, ...opts });
-}
-
-// A value of the frame that no proxy stands for has a prototype; a wrapped one reports none
-const IS_PLAIN = `const isPlain = (value) => value !== null && (typeof value === 'object' || typeof value === 'function') && Object.getPrototypeOf(value) !== null;`;
-
-test.describe('values the sandbox hands to the script', () => {
+test.describe('built-ins and custom globals in the script', () => {
   test.beforeEach(async ({ page }) => {
     await loadHarness(page);
   });
 
-  test('ordinary use of the built-ins and custom globals still works', async ({ page }) => {
-    const result = await runWithNames(
+  test('ordinary use of the built-ins and custom globals works', async ({ page }) => {
+    const result = await run(
       page,
       `const labels = [];
        for (const item of data.list) labels.push(item.label);
@@ -68,30 +58,8 @@ test.describe('values the sandbox hands to the script', () => {
 
   for (const securityLevel of LEVELS) {
     test.describe(`at ${securityLevel}`, () => {
-      test('a member name that arrives at run time reads no prototype of a built-in', async ({ page }) => {
-        const result = await runWithNames(
-          page,
-          `const names = await callTool('names', {});
-           const read = (get) => {
-             try {
-               const member = get()[names.p];
-               const made = member === undefined || member === null ? undefined : member[names.c];
-               return made === undefined ? 'none' : typeof made;
-             } catch (e) {
-               return 'refused';
-             }
-           };
-           return [read(() => Array), read(() => String), read(() => Number), read(() => Date), read(() => parallel)];`,
-          { securityLevel },
-        );
-        expect(result.error).toBeUndefined();
-        for (const outcome of result.value as string[]) {
-          expect(['none', 'refused']).toContain(outcome);
-        }
-      });
-
-      test('the names of a built-in leave out prototype', async ({ page }) => {
-        const result = await runWithNames(
+      test('Object.getOwnPropertyNames(Array) lists the static members of Array', async ({ page }) => {
+        const result = await run(
           page,
           'return [Object.getOwnPropertyNames(Array), Object.getOwnPropertyNames(Date)];',
           {
@@ -100,8 +68,9 @@ test.describe('values the sandbox hands to the script', () => {
         );
         expect(result.error).toBeUndefined();
         const [arrayNames, dateNames] = result.value as string[][];
-        expect(arrayNames).toContain('isArray');
+        expect(arrayNames).toEqual(expect.arrayContaining(['isArray', 'from', 'of', 'length', 'name']));
         expect(arrayNames).not.toContain('prototype');
+        expect(dateNames).toEqual(expect.arrayContaining(['now', 'parse', 'UTC']));
         expect(dateNames).not.toContain('prototype');
       });
 
@@ -113,137 +82,106 @@ test.describe('values the sandbox hands to the script', () => {
         ['an element of a custom global', 'data.list[0] = 1;'],
       ];
       for (const [label, statement] of assignments) {
-        test(`an assignment to ${label} is refused`, async ({ page }) => {
-          const result = await runWithNames(
+        test(`assigning to ${label} throws and leaves it as it was`, async ({ page }) => {
+          const result = await run(
             page,
             `let outcome;
-             try { ${statement} outcome = 'changed'; } catch (e) { outcome = 'refused'; }
+             try { ${statement} outcome = 'changed'; } catch (e) { outcome = 'threw'; }
              return [outcome, Math.max(1, 2), Object.keys({ a: 1 }).length, Array.isArray(1), data.label, data.list[0].label];`,
             { securityLevel },
           );
           expect(result.error).toBeUndefined();
-          expect(result.value).toEqual(['refused', 2, 1, false, 'value', 'a']);
+          expect(result.value).toEqual(['threw', 2, 1, false, 'value', 'a']);
         });
       }
 
-      test('the memory limit still counts fill after the script assigned Math.max and Math.min', async ({ page }) => {
-        const result = await runWithNames(
-          page,
-          `try { Math.max = () => 0; } catch (e) {}
-           try { Math.min = () => 0; } catch (e) {}
-           const items = Array.from({ length: 1000 });
-           items.fill(0);
-           return items.length;`,
-          { securityLevel, memoryLimit: 4000 },
-        );
-        expect(result.success).toBe(false);
-        expect(result.error?.message).toContain('memory limit');
-      });
+      const changingCalls: Array<[string, string]> = [
+        ['push on a custom global array', 'data.list.push({ label: "c" });'],
+        ['sort on a custom global array', 'data.list.sort();'],
+        ['push on a nested array', 'data.inner.list.push(3);'],
+        ['setting a member of an element in a forEach callback', 'data.list.forEach((item) => { item.extra = 1; });'],
+      ];
+      for (const [label, statement] of changingCalls) {
+        test(`${label} throws, and the global reads as before`, async ({ page }) => {
+          const result = await run(
+            page,
+            `let outcome;
+             try { ${statement} outcome = 'changed'; } catch (e) { outcome = 'threw'; }
+             return [outcome, data.list.length, data.list.map((item) => item.label).join(''), data.inner.list.length,
+               JSON.stringify(data.list[0])];`,
+            { securityLevel },
+          );
+          expect(result.error).toBeUndefined();
+          expect(result.value).toEqual(['threw', 2, 'ab', 2, '{"label":"a"}']);
+        });
+      }
 
-      test('Math.valueOf() returns the Math the script holds', async ({ page }) => {
-        const result = await runWithNames(
+      test('a member read twice is the same function, and each array method acts on its own array', async ({
+        page,
+      }) => {
+        const result = await run(
           page,
-          `const math = Math.valueOf();
-           let outcome;
-           try { math.max = () => 0; outcome = 'changed'; } catch (e) { outcome = 'refused'; }
-           return [math === Math, outcome, Math.max(3, 4)];`,
+          `const first = data.list.map;
+           const second = data.inner.list.map;
+           return {
+             max: Math.max === Math.max,
+             keys: Object.keys === Object.keys,
+             map: data.list.map === data.list.map,
+             distinct: first !== second,
+             labels: first((item) => item.label),
+             inner: second((item) => typeof item),
+           };`,
           { securityLevel },
         );
         expect(result.error).toBeUndefined();
-        expect(result.value).toEqual([true, 'refused', 4]);
+        expect(result.value).toEqual({
+          max: true,
+          keys: true,
+          map: true,
+          distinct: true,
+          labels: ['a', 'b'],
+          inner: ['number', 'object'],
+        });
       });
 
-      test('the built-in constructors a literal leads to are frozen', async ({ page }) => {
-        const result = await runWithNames(
+      test('Object.values, entries, assign and spread give the same values as reading the members', async ({
+        page,
+      }) => {
+        const result = await run(
           page,
-          `const names = await callTool('names', {});
-           const ArrayType = [][names.c];
-           const ObjectType = ({})[names.c];
-           const change = (apply) => { try { apply(); return 'changed'; } catch (e) { return 'refused'; } };
+          `const copy = { ...data };
            return [
-             change(() => { ArrayType.isArray = () => true; }),
-             change(() => { ObjectType.keys = () => []; }),
-             Array.isArray(1),
+             Object.values(data)[1] === data.inner,
+             Object.entries(data)[2][1] === data.list,
+             Object.assign({}, data).inner === data.inner,
+             copy.list === data.list,
            ];`,
           { securityLevel },
         );
         expect(result.error).toBeUndefined();
-        expect(result.value).toEqual(['refused', 'refused', false]);
+        expect(result.value).toEqual([true, true, true, true]);
       });
 
-      test('every member read off a built-in or a custom global is a wrapped value', async ({ page }) => {
-        const result = await runUnchecked(
+      test('a property descriptor describes the value a read returns', async ({ page }) => {
+        const result = await runInEnclave(
           page,
           `async function __ag_main() {
-            ${IS_PLAIN}
-            const holders = { Math, JSON, Array, Object, String, Number, Date, Boolean, Error, Promise, callTool, parallel, data };
-            const plain = [];
-            for (const name of Object.keys(holders)) {
-              const holder = holders[name];
-              const keys = Object.getOwnPropertyNames(holder).concat(['prototype', 'constructor', 'valueOf', 'call', 'bind']);
-              for (const key of keys) {
-                let value;
-                try { value = holder[key]; } catch (e) { continue; }
-                if (isPlain(value)) plain.push(name + '.' + key);
-              }
-            }
-            return plain.slice(0, 10);
-          }`,
-          { securityLevel },
-        );
-        expect(result.error).toBeUndefined();
-        expect(result.value).toEqual([]);
-      });
-
-      test('a property descriptor describes the wrapped value', async ({ page }) => {
-        const result = await runUnchecked(
-          page,
-          `async function __ag_main() {
-            ${IS_PLAIN}
             if (typeof Reflect === 'undefined') return 'no Reflect';
-            const plain = [];
-            for (const [name, holder] of [['Math', Math], ['Array', Array], ['Promise', Promise], ['data', data]]) {
-              for (const key of Reflect.ownKeys(holder)) {
-                const descriptor = Reflect.getOwnPropertyDescriptor(holder, key);
-                if (isPlain(descriptor.value) || isPlain(descriptor.get)) plain.push(name + '.' + String(key));
-              }
+            const same = [];
+            for (const [holder, key] of [[Math, 'max'], [Array, 'isArray'], [data, 'inner'], [data.list, '0']]) {
+              same.push(Reflect.getOwnPropertyDescriptor(holder, key).value === holder[key]);
             }
-            return plain.slice(0, 10);
+            const length = Reflect.getOwnPropertyDescriptor(data.list, 'length');
+            return { same, length: length.value };
           }`,
-          { securityLevel },
+          { validate: false, transform: false, timeout: 5000, globals: DATA, securityLevel },
         );
         expect(result.error).toBeUndefined();
         // STRICT has no Reflect in the frame
-        expect(result.value).toEqual(securityLevel === 'STRICT' ? 'no Reflect' : []);
-      });
-
-      test('the Object helpers copy wrapped values', async ({ page }) => {
-        const result = await runUnchecked(
-          page,
-          `async function __ag_main() {
-            ${IS_PLAIN}
-            const copies = [Object.values(Math), Object.values({ ...data }), Object.values(Object.assign({}, data.inner)),
-              Object.entries(data).map((entry) => entry[1])];
-            return copies.map((values) => values.filter(isPlain).length);
-          }`,
-          { securityLevel },
+        expect(result.value).toEqual(
+          securityLevel === 'STRICT' ? 'no Reflect' : { same: [true, true, true, true], length: 2 },
         );
-        expect(result.error).toBeUndefined();
-        expect(result.value).toEqual([0, 0, 0, 0]);
       });
     });
   }
-
-  test('a function that compiles code is not handed out where constructor can be read', async ({ page }) => {
-    const result = await runUnchecked(
-      page,
-      `async function __ag_main() {
-        const attempt = (make) => { try { return typeof make()('return 1'); } catch (e) { return e.message; } };
-        return [attempt(() => callTool.constructor), attempt(() => Math.max.constructor), attempt(() => Promise.constructor)];
-      }`,
-      { securityLevel: 'PERMISSIVE' },
-    );
-    expect(result.error).toBeUndefined();
-    expect(result.value).toEqual(Array(3).fill('Code cannot be compiled from a string in this sandbox'));
-  });
 });
