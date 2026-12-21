@@ -14,7 +14,8 @@
 import type { NormalizedToolNamespace } from '@enclave-vm/ast';
 import type { SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import type { SecurityLevel } from '../types';
-import { globalFunctionLimitMessage, HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
+import { HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
+import { globalFunctionLimitMessage } from '../tool-bridge';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
