@@ -225,6 +225,7 @@ function consoleText(value: unknown): string {
 
 export class InterpreterAdapter implements SandboxAdapter {
   readonly reportsStatements = true;
+  readonly timeoutError = { name: 'TimeoutError', code: 'EXECUTION_TIMEOUT' };
 
   constructor(private readonly options: InterpreterAdapterOptions = {}) {}
 
@@ -349,8 +350,8 @@ export class InterpreterAdapter implements SandboxAdapter {
         stats.toolCallCount,
         running.stepCount,
         sanitizeStacks,
-        'TimeoutError',
-        'EXECUTION_TIMEOUT',
+        this.timeoutError.name,
+        this.timeoutError.code,
       );
 
     try {

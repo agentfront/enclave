@@ -434,14 +434,13 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
       ],
       ['a further tool call is refused', `await callTool('slow', {}); return await callTool('slow', {});`],
       ['a further host function is refused', `await callTool('slow', {}); return report('q4');`],
-      ['a tool call that never ends is given up', `return await callTool('hangs', {});`],
     ])('%s', async (_name, code) => {
       const options = {
         ...OPTIONS,
         timeout: 300,
         allowFunctionsInGlobals: true,
         globals: { report: () => later([1, 2]) },
-        toolHandler: ((name) => (name === 'hangs' ? new Promise(() => undefined) : later([1, 2, 3]))) as ToolHandler,
+        toolHandler: () => later([1, 2, 3]),
       };
       const reference = new Enclave(options);
       const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
@@ -454,6 +453,20 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
         reference.dispose();
         interpreted.dispose();
       }
+    });
+
+    it('a tool call that never ends is given up with the same message, as EXECUTION_TIMEOUT', async () => {
+      const options = { ...OPTIONS, timeout: 300, toolHandler: () => new Promise(() => undefined) };
+      const reference = new Enclave(options);
+      const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
+      const code = `return await callTool('hangs', {});`;
+
+      const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
+      reference.dispose();
+      interpreted.dispose();
+
+      expect(actual.error).toEqual({ ...expected.error, name: 'TimeoutError', code: 'EXECUTION_TIMEOUT' });
+      expect(actual.error?.data).toEqual({ pendingHostCalls: 1 });
     });
 
     it('a script that keeps computing is ended with the same message', async () => {
