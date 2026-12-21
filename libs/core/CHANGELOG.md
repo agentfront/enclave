@@ -15,6 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Run option `replayedCalls`.** A host that resumes a run by running the script again and answering the recorded tool calls from its record passes those calls as `replayedCalls: [{ callIndex, toolName, elapsedMs }]`, `elapsedMs` being when the call reached the host in the first run. The operation rate limit and the suspicious-sequence detectors read the system clock and could refuse a replay that answers in milliseconds what took minutes. A listed call skips them and enters their history at its original time, moved so that the latest replayed call is now, so the live calls after the replay are judged against what the first run did. The first call that is not the next one listed (the same `callIndex` and tool), and every call after it, is live. A list that is not ordered, holds a value that is not finite, or is longer than `maxToolCalls` is a `TypeError`. On the worker pool listed calls do not count against `maxMessagesPerSecond` either. Double VM, worker pool and `PortableEnclave`; a host detects support with the new export `ENCLAVE_RUN_FEATURES` (from `@enclave-vm/core` and `@enclave-vm/core/worker`), which includes `'replayed-calls'`, as does `AgentScriptRunner.capabilities`. Without the option nothing changes.
 
+### Changed
+
+- **Interpreter adapter, the same answers as the VM adapters.** A script gets the same values, errors and order of calls from `InterpreterAdapter` (also in the browser entry, `PortableEnclave` and `AgentScriptRunner`) as from the double VM. The conformance suite compares error names as well as messages now. What a host or a script may notice:
+  - `Array.from` takes a mapping function, and `replace` / `replaceAll` take a function as the replacement. `apply` takes an object with a `length`.
+  - A script's own mistakes have the engine's names and messages: `ReferenceError: total is not defined`, `TypeError: Cannot read properties of undefined (reading 'id')`, `TypeError: order.cancel is not a function`. They were an `InterpreterError` with other texts. `InterpreterError` remains for what the interpreter refuses.
+  - A `let` or `const` read before its declaration is a `ReferenceError`. The script used to read an outer variable of the same name, if there was one.
+  - `parallel()` throws the first failure as it was thrown, while the other calls go on. It used to wait for all of them and throw `N of M parallel operations failed: ...`. The calls of a batch reach the host in the order they reach it from the double VM, so `callIndex` is the same.
+  - In an `Enclave`, a tool call or async host function in progress at the deadline gets `toolCallGraceMs`, and what it returns is delivered; the run used to end at the deadline. `AgentScriptRunner` and `PortableEnclave` still end at the deadline. The message of a timeout is `Script execution timed out after Nms` (was `Execution timed out after Nms`); the code is still `EXECUTION_TIMEOUT`, which an adapter of your own can set with the new `timeoutError` of `SandboxAdapter`.
+  - Host functions run in the async context of the caller of `run()`.
+  - A thrown value without a name is reported as `DoubleVMExecutionError`, and a `code` that a script puts on an object it throws is not reported as the code of the failure. Too deep recursion is `RangeError: Maximum call stack size exceeded`, and the limits on calls of host functions, `repeat`, `padStart` and `padEnd` have the texts of the VM adapters.
+
+  Not the same on purpose: calls are awaited as they are made (only `parallel()` runs calls side by side), a host function that throws gives `Global function failed`, and a caught error of a tool keeps its `code`. See "The Interpreter Adapter" in the configuration docs.
+
 ## [2.21.0] - 2026-11-24
 
 ### Changed

@@ -49,6 +49,18 @@
 
 import type * as ESTree from 'estree';
 
+import {
+  expressionText,
+  notDestructurableText,
+  notIterableText,
+  notReadableText,
+  notSearchableText,
+  notWritableText,
+  valueText,
+} from './error-text';
+import type { PatternSource } from './error-text';
+import { Turns } from './turns';
+
 /**
  * Keys that must never be readable/writable — they bridge to host intrinsics.
  * Beyond the obvious prototype-escape trio, the four legacy
@@ -151,6 +163,9 @@ export const MAX_ARRAY_LENGTH = 1_000_000;
 
 /** Steps between two looks at the clock while a script computes */
 const CLOCK_CHECK_STEPS = 256;
+
+/** How many steps a script gets to finish with what the host delivered, whatever the clock says */
+const DELIVERY_GRACE_STEPS = 10_000;
 
 /** What a copied variable of a scope is charged, as a property of an object is */
 const BINDING_BYTES = 16;
@@ -389,6 +404,20 @@ export function takesArraysAsData<F extends object>(fn: F): F {
   return fn;
 }
 
+const ITEM_MAPPERS = new WeakSet<object>();
+
+/** Declare that the interpreter calls the second argument of `fn` itself, for each item `fn` returns. */
+export function mapsItems<F extends object>(fn: F): F {
+  ITEM_MAPPERS.add(fn);
+  return fn;
+}
+
+/** The string methods that take a function for the replacement, as their second argument */
+const REPLACE_METHODS = new Set(['replace', 'replaceAll']);
+
+/** What each match holds until a text with replacements is put together */
+const MATCH_BYTES = 16;
+
 const CONVERTED_ARGUMENTS = new WeakMap<object, number>();
 
 /**
@@ -556,7 +585,7 @@ export class DeadlineError extends Error {
   }
 }
 
-/** Thrown on any disallowed operation (blocked key, unknown identifier, bad call). */
+/** Thrown on an operation the interpreter refuses (a blocked key, a built-in it does not provide). */
 export class InterpreterError extends Error {
   constructor(message: string) {
     super(message);
@@ -629,6 +658,9 @@ export function createScriptError(name: string, message: string, code?: string):
 export function isScriptError(value: unknown): boolean {
   return typeof value === 'object' && value !== null && SCRIPT_ERRORS.has(value);
 }
+
+/** The value of a `let` or `const` whose declaration has not run yet */
+const UNINITIALIZED = Symbol('uninitialized');
 
 /** A variable of a script. */
 interface Slot {
@@ -707,6 +739,11 @@ class Scope {
     this.vars.set(name, { value, mutable, owed: 0 });
   }
 
+  /** Reserve the names a block declares: until the declaration runs, using one is an error. */
+  hoist(names: readonly string[]): void {
+    for (const name of names) this.vars.set(name, { value: UNINITIALIZED, mutable: true, owed: 0 });
+  }
+
   has(name: string): boolean {
     return this.vars.has(name) || (this.parent?.has(name) ?? false);
   }
@@ -720,10 +757,17 @@ class Scope {
     return this.vars.get(name) ?? this.parent?.slot(name);
   }
 
+  /** The variable as it is stored, which has to exist and to have a value. */
+  initialized(name: string): Slot {
+    const slot = this.slot(name);
+    if (!slot) throw new ReferenceError(`${name} is not defined`);
+    if (slot.value === UNINITIALIZED) throw new ReferenceError(`Cannot access '${name}' before initialization`);
+    return slot;
+  }
+
   /** The value of a variable, for any use: what is still owed for it is charged first. */
   get(name: string): unknown {
-    const slot = this.slot(name);
-    if (!slot) throw new InterpreterError(`'${name}' is not defined`);
+    const slot = this.initialized(name);
     if (slot.owed > 0) {
       const owed = slot.owed;
       slot.owed = 0;
@@ -738,12 +782,46 @@ class Scope {
 
   /** Assign a variable a text that was appended to its value, with what a reader still owes for it. */
   append(name: string, value: unknown, owed: number): void {
-    const slot = this.slot(name);
-    if (!slot) throw new InterpreterError(`'${name}' is not defined`);
-    if (!slot.mutable) throw new InterpreterError(`Assignment to constant '${name}'`);
+    const slot = this.initialized(name);
+    if (!slot.mutable) throw new TypeError('Assignment to constant variable.');
     slot.value = value;
     slot.owed = owed;
   }
+}
+
+function boundNames(pattern: ESTree.Pattern): string[] {
+  switch (pattern.type) {
+    case 'Identifier':
+      return [pattern.name];
+    case 'AssignmentPattern':
+      return boundNames(pattern.left);
+    case 'RestElement':
+      return boundNames(pattern.argument);
+    case 'ArrayPattern':
+      return pattern.elements.flatMap((element) => (element ? boundNames(element) : []));
+    case 'ObjectPattern':
+      return pattern.properties.flatMap((property) =>
+        boundNames(property.type === 'RestElement' ? property : property.value),
+      );
+    default:
+      return [];
+  }
+}
+
+const LEXICAL_NAMES = new WeakMap<ESTree.Statement[], readonly string[]>();
+
+/** The names the `let` and `const` statements of a block declare, read from the program once. */
+function lexicalNames(body: ESTree.Statement[]): readonly string[] {
+  let names = LEXICAL_NAMES.get(body);
+  if (names === undefined) {
+    names = body.flatMap((statement) =>
+      statement.type === 'VariableDeclaration' && statement.kind !== 'var'
+        ? statement.declarations.flatMap((declaration) => boundNames(declaration.id))
+        : [],
+    );
+    LEXICAL_NAMES.set(body, names);
+  }
+  return names;
 }
 
 /** The operands that `node` appends to the variable `name` when it is `name + a + b…`, in order. */
@@ -798,6 +876,8 @@ export interface InterpreterOptions {
    * cannot be caught by the script.
    */
   charge?: (bytes: number) => void;
+  /** Whether the host keeps the run open past the deadline for what it has in flight; it then ends the run itself */
+  pastDeadline?: () => boolean;
   /** Called as each statement starts, with the steps taken so far including its own; a throw ends the run */
   onStatement?: (statement: ESTree.Statement, step: number) => void;
 }
@@ -869,6 +949,12 @@ export class Interpreter {
   readonly fatalError = new Promise<unknown>((settle) => {
     this.reportFatal = settle;
   });
+  /** Which chain of calls runs now */
+  private readonly turns = new Turns();
+  /** The step count until which the clock is not read: the script was just delivered something */
+  private graceEnds = 0;
+  /** What an async function or a host promise failed with: a rejection, not a throw */
+  private readonly rejections = new WeakSet<object>();
   private readonly interpretedFunctions = new WeakSet<object>();
   /** The functions the host provides: the globals, their members, and what `bind` made of them */
   private readonly provided = new WeakSet<object>();
@@ -901,8 +987,8 @@ export class Interpreter {
 
   /**
    * Call a function for a script, with the checks that apply to a call the script writes itself.
-   * For a host helper that is handed a callback (`parallel(items, fn)`): `fn` may be a function
-   * of the script, or a built-in or host function the script passed along.
+   * For a host helper that is handed a callback: `fn` may be a function of the script, or a
+   * built-in or host function the script passed along.
    */
   async call(fn: unknown, args: unknown[]): Promise<unknown> {
     try {
@@ -923,12 +1009,44 @@ export class Interpreter {
   async callCallback(fn: unknown, args: unknown[]): Promise<unknown> {
     // A helper that is still going when the run has been ended starts nothing more for the script
     if (this.fatal !== undefined) throw this.fatal;
-    if (typeof fn !== 'function') throw new InterpreterError('Attempted to call a non-function');
+    if (typeof fn !== 'function') throw new TypeError(`${valueText(fn)} is not a function`);
     // The call continues the chain of the helper that makes it, one call deeper, when the helper
     // makes it while its own call is starting (`parallel` starts every task that way). A call a
     // helper makes later, after an `await`, starts a chain of its own.
     if (this.interpretedFunctions.has(fn)) return await (fn as (...a: unknown[]) => unknown)(...args);
     return await this.callFunction(fn, undefined, args, this.callerDepth);
+  }
+
+  /** Run the calls of a `parallel` batch: each starts once the one before it waits; the first failure is thrown. */
+  async runBatch(calls: ReadonlyArray<{ fn: unknown; args: unknown[] }>): Promise<unknown[]> {
+    const depth = this.callerDepth;
+    const results: Array<Promise<unknown>> = [];
+    for (const { fn, args } of calls) {
+      const thrown: unknown[] = [];
+      const call = async (): Promise<unknown> => {
+        try {
+          return await this.withCallerDepth(depth, () => this.callCallback(fn, args));
+        } catch (reason) {
+          if (!this.rejections.has(reason as object)) thrown.push(reason);
+          throw reason;
+        }
+      };
+      const { result } = await this.turns.start(call);
+      if (thrown.length > 0) throw thrown[0];
+      results.push(result);
+    }
+    return this.turns.waitFor(Promise.all(results));
+  }
+
+  /** Wait for the host while the other calls of a batch run; what was asked in time may be used past the deadline. */
+  async waitForHost<T>(pending: Promise<T>): Promise<T> {
+    const { deadline, pastDeadline } = this.options;
+    const wasAskedInTime = pastDeadline !== undefined && deadline !== undefined && Date.now() < deadline;
+    try {
+      return await this.turns.waitFor(pending);
+    } finally {
+      if (wasAskedInTime) this.graceEnds = this.steps + DELIVERY_GRACE_STEPS;
+    }
   }
 
   /** Number of AST nodes evaluated so far (for execution stats). */
@@ -997,7 +1115,9 @@ export class Interpreter {
 
   private tick(): void {
     if (this.fatal !== undefined) throw this.fatal;
-    if (this.options.signal?.aborted) this.end(new InterpreterError('Execution aborted'));
+    if (this.options.signal?.aborted && !this.options.pastDeadline?.()) {
+      this.end(new InterpreterError('Execution aborted'));
+    }
     if (++this.steps > this.options.maxSteps) this.end(new StepLimitError(this.options.maxSteps));
     if (this.steps >= this.nextClockCheck) this.checkClock();
   }
@@ -1015,6 +1135,7 @@ export class Interpreter {
   /** End the run when its deadline has passed. */
   private checkClock(): void {
     this.nextClockCheck = this.steps + CLOCK_CHECK_STEPS;
+    if (this.steps < this.graceEnds) return;
     const deadline = this.options.deadline;
     if (deadline !== undefined && Date.now() >= deadline) this.end(new DeadlineError());
   }
@@ -1131,8 +1252,8 @@ export class Interpreter {
       case 'VariableDeclaration': {
         const mode: PatternMode = node.kind === 'const' ? 'const' : 'let';
         for (const d of node.declarations) {
-          const value = d.init ? await this.evalExpr(d.init, scope) : undefined;
-          await this.applyPattern(d.id, value, scope, mode);
+          const value = d.init ? await this.evalInitializer(d.init, d.id, scope) : undefined;
+          await this.applyPattern(d.id, value, scope, mode, d.init ?? undefined);
         }
         return undefined;
       }
@@ -1191,7 +1312,17 @@ export class Interpreter {
     }
   }
 
+  /** What a variable is declared with: a function without a name of its own takes the variable's. */
+  private async evalInitializer(node: ESTree.Expression, target: ESTree.Pattern, scope: Scope): Promise<unknown> {
+    const isUnnamedFunction =
+      node.type === 'ArrowFunctionExpression' || (node.type === 'FunctionExpression' && !node.id);
+    if (!isUnnamedFunction || target.type !== 'Identifier') return this.evalExpr(node, scope);
+    this.tick();
+    return this.makeFunction(node, scope, target.name);
+  }
+
   private async execBlock(body: ESTree.Statement[], scope: Scope): Promise<unknown> {
+    scope.hoist(lexicalNames(body));
     // Hoist nested function declarations within the block.
     for (const stmt of body) {
       if (stmt.type === 'FunctionDeclaration' && stmt.id) {
@@ -1212,9 +1343,10 @@ export class Interpreter {
     scope: Scope,
   ): Promise<void> {
     if (left.type === 'VariableDeclaration') {
-      await this.applyPattern(left.declarations[0].id, value, scope, left.kind === 'const' ? 'const' : 'let');
+      const mode: PatternMode = left.kind === 'const' ? 'const' : 'let';
+      await this.applyPattern(left.declarations[0].id, value, scope, mode, 'loop');
     } else {
-      await this.applyPattern(left, value, scope, 'assign');
+      await this.applyPattern(left, value, scope, 'assign', 'loop');
     }
   }
 
@@ -1232,7 +1364,7 @@ export class Interpreter {
   private async execForOf(node: ESTree.ForOfStatement, scope: Scope): Promise<void> {
     if (node.await) throw new InterpreterError('for await is not supported');
     const iterable = await this.evalExpr(node.right, scope);
-    if (!isIterable(iterable)) throw new InterpreterError('for-of target is not iterable');
+    if (!isIterable(iterable)) throw new TypeError(notIterableText(iterable, node.right));
     for (const item of iterable as Iterable<unknown>) {
       this.tick();
       const inner = scope.child();
@@ -1293,6 +1425,7 @@ export class Interpreter {
   private async execSwitch(node: ESTree.SwitchStatement, scope: Scope): Promise<void> {
     const value = await this.evalExpr(node.discriminant, scope);
     const inner = scope.child();
+    for (const clause of node.cases) inner.hoist(lexicalNames(clause.consequent));
     let start = -1;
     for (let i = 0; i < node.cases.length && start === -1; i++) {
       const test = node.cases[i].test;
@@ -1455,8 +1588,11 @@ export class Interpreter {
         return this.evalCall(node, scope);
       case 'NewExpression':
         return this.evalNew(node, scope);
-      case 'AwaitExpression':
-        return await this.evalExpr(node.argument, scope);
+      case 'AwaitExpression': {
+        const awaited = await this.evalExpr(node.argument, scope);
+        await this.turns.yield();
+        return awaited;
+      }
       case 'AssignmentExpression':
         return this.evalAssignment(node, scope);
       case 'ArrowFunctionExpression':
@@ -1495,8 +1631,7 @@ export class Interpreter {
     operands: ESTree.Expression[],
     scope: Scope,
   ): Promise<{ sum: unknown; owed: number }> {
-    const variable = scope.slot(name);
-    if (!variable) throw new InterpreterError(`'${name}' is not defined`);
+    const variable = scope.initialized(name);
     // Read as it is, without paying what is owed: the sum below is all that gets hold of it
     const start: unknown = variable.value;
     const owedAtStart = variable.owed;
@@ -1668,14 +1803,18 @@ export class Interpreter {
     const l = await this.evalExpr(node.left, scope);
     const r = await this.evalExpr(node.right, scope);
     if (node.operator === 'in') {
-      if (r === null || (typeof r !== 'object' && typeof r !== 'function')) {
-        throw new InterpreterError("Cannot use 'in' on a value that is not an object");
-      }
       const key = this.keyText(l);
+      if (r === null || (typeof r !== 'object' && typeof r !== 'function')) {
+        throw new TypeError(notSearchableText(r, key));
+      }
       if (BLOCKED_KEYS.has(key)) throw new InterpreterError(`Forbidden property access: ${key}`);
       return key in (r as object);
     }
     if (node.operator === 'instanceof') {
+      if (typeof r !== 'function') {
+        const isObject = typeof r === 'object' && r !== null;
+        throw new TypeError(`Right-hand side of 'instanceof' is not ${isObject ? 'callable' : 'an object'}`);
+      }
       const check = this.options.instanceChecks?.get(r);
       if (!check) throw new InterpreterError('instanceof works with the built-in types the sandbox provides only');
       return check(l);
@@ -1794,9 +1933,14 @@ export class Interpreter {
 
   /**
    * Resolve a member expression to the object and the key it names, blocking escape keys.
-   * Inside an optional chain, a `?.` on `null` or `undefined` ends the chain.
+   * Inside an optional chain, a `?.` on `null` or `undefined` ends the chain. With `isWritten`
+   * the write refuses `null` and `undefined`, after the value was worked out.
    */
-  private async evalMemberTarget(node: ESTree.MemberExpression, scope: Scope): Promise<MemberTarget> {
+  private async evalMemberTarget(
+    node: ESTree.MemberExpression,
+    scope: Scope,
+    isWritten = false,
+  ): Promise<MemberTarget> {
     if (node.object.type === 'Super') throw new InterpreterError('super is not supported');
     // The length of an appended text is read off the variable (a text has no other member that
     // can be read without looking into it, and none that can be written)
@@ -1815,7 +1959,9 @@ export class Interpreter {
       ? this.keyText(await this.evalExpr(node.property, scope))
       : (node.property as ESTree.Identifier).name;
     if (BLOCKED_KEYS.has(key)) throw new InterpreterError(`Forbidden property access: ${key}`);
-    if (object == null) throw new InterpreterError(`Cannot read '${key}' of ${String(object)}`);
+    if ((object === null || object === undefined) && !isWritten) {
+      throw new TypeError(notReadableText(object, key));
+    }
     return { object, key };
   }
 
@@ -1847,10 +1993,13 @@ export class Interpreter {
     if (!isScriptData(object)) {
       throw new InterpreterError('Only objects and arrays the script created can be changed');
     }
-    if (Object.isFrozen(object)) throw new InterpreterError('Cannot change a read-only value');
+    if (Object.isFrozen(object)) throw new TypeError('Cannot change a read-only value');
   }
 
   private writeMember(object: unknown, key: string, value: unknown): void {
+    if (object === null || (typeof object !== 'object' && typeof object !== 'function')) {
+      throw new TypeError(notWritableText(object, key));
+    }
     this.assertChangeable(object);
     assertKeyAllowed(key);
     assertStorable(object, key, value);
@@ -1863,8 +2012,12 @@ export class Interpreter {
   }
 
   /** Append what an iterable yields to an array, one step and one length check per item. */
-  private spreadInto(target: unknown[], iterable: unknown): void {
-    if (!isIterable(iterable)) throw new InterpreterError('Spread target is not iterable');
+  private spreadInto(
+    target: unknown[],
+    iterable: unknown,
+    refusal = 'Spread syntax requires ...iterable[Symbol.iterator] to be a function',
+  ): void {
+    if (!isIterable(iterable)) throw new TypeError(refusal);
     for (const value of iterable as Iterable<unknown>) {
       this.tick();
       if (target.length >= MAX_ARRAY_LENGTH) {
@@ -1889,9 +2042,12 @@ export class Interpreter {
   private async evalNew(node: ESTree.NewExpression, scope: Scope): Promise<unknown> {
     if (node.callee.type === 'Super') throw new InterpreterError('super is not supported');
     const callee = await this.evalExpr(node.callee, scope);
+    const args = await this.evalArguments(node.arguments, scope);
+    if (typeof callee !== 'function' || this.interpretedFunctions.has(callee)) {
+      throw new TypeError(`${expressionText(node.callee)} is not a constructor`);
+    }
     const construct = this.options.constructors?.get(callee);
     if (!construct) throw new InterpreterError('new works with the built-in types the sandbox provides only');
-    const args = await this.evalArguments(node.arguments, scope);
     if (!ARRAY_DATA_FUNCTIONS.has(callee as object)) {
       this.arrayOperands(...args);
       // A date or an error is made from a text by reading it
@@ -1922,7 +2078,7 @@ export class Interpreter {
     }
 
     const args = await this.evalArguments(node.arguments, scope);
-    if (typeof fn !== 'function') throw new InterpreterError('Attempted to call a non-function');
+    if (typeof fn !== 'function') throw new TypeError(`${expressionText(node.callee)} is not a function`);
     return this.callFunction(fn, thisArg, args, scope.depth);
   }
 
@@ -1955,7 +2111,7 @@ export class Interpreter {
       args = fn === FunctionProtoCall ? args.slice(1) : this.argumentList(args[1]);
       fn = target;
     }
-    if (typeof fn !== 'function') throw new InterpreterError('Attempted to call a non-function');
+    if (typeof fn !== 'function') throw new TypeError(`${valueText(fn)} is not a function`);
 
     // A function of the script counts itself as it starts (see makeFunction): it is told the
     // depth it is called from. What it returns was charged when it was made.
@@ -1976,12 +2132,21 @@ export class Interpreter {
       if (arrayMethod !== undefined && HIGHER_ORDER_ARRAY_METHODS.has(arrayMethod) && typeof args[0] === 'function') {
         return await this.callArrayMethod(thisArg as unknown[], arrayMethod, args, own);
       }
+      if (ITEM_MAPPERS.has(fn) && typeof args[1] === 'function') {
+        const items = (fn as (source: unknown) => unknown[])(args[0]);
+        this.work(items.length);
+        this.chargeValue(items);
+        return await this.mapItems(items, args[1], own);
+      }
       if (arrayMethod === 'toLocaleString') {
         const text = this.arrayLocaleText(thisArg as unknown[], args, new Set(), { length: 0 }, 0);
         this.chargeValue(text);
         return text;
       }
       const stringMethod = arrayMethod === undefined ? STRING_METHODS.get(fn) : undefined;
+      if (stringMethod !== undefined && REPLACE_METHODS.has(stringMethod) && typeof args[1] === 'function') {
+        return await this.replaceMatches(stringMethod, thisArg as string, String(args[0]), args[1], own);
+      }
       this.countRead(fn, arrayMethod, stringMethod, thisArg, args);
 
       let result = this.searchInPieces(arrayMethod, stringMethod, thisArg, args);
@@ -1992,7 +2157,8 @@ export class Interpreter {
         // A function of the script that the built-in invokes while it starts is its callee
         const builtin = (asIndex ? StringProtoIndexOf : fn) as (...a: unknown[]) => unknown;
         const builtinArgs = args;
-        result = await this.withCallerDepth(own, () => builtin.apply(thisArg, builtinArgs));
+        const returned = this.withCallerDepth(own, () => builtin.apply(thisArg, builtinArgs));
+        result = returned instanceof Promise ? await this.settled(returned) : await returned;
         this.countSearched(arrayMethod, stringMethod, thisArg, args, result);
         if (asIndex) result = result !== -1;
       }
@@ -2008,6 +2174,19 @@ export class Interpreter {
     } finally {
       this.pendingCalls--;
     }
+  }
+
+  private async settled(promise: Promise<unknown>): Promise<unknown> {
+    try {
+      return await promise;
+    } catch (reason) {
+      this.markRejection(reason);
+      throw reason;
+    }
+  }
+
+  private markRejection(reason: unknown): void {
+    if (typeof reason === 'object' && reason !== null) this.rejections.add(reason);
   }
 
   /**
@@ -2250,7 +2429,7 @@ export class Interpreter {
   private enterCall(callerDepth: number): number {
     const depth = callerDepth + 1;
     if (depth > this.options.maxCallDepth) {
-      throw new InterpreterError(`Max call depth exceeded (${this.options.maxCallDepth})`);
+      throw new RangeError('Maximum call stack size exceeded');
     }
     if (this.pendingCalls >= this.maxPendingCalls) {
       throw new InterpreterError(`Too many calls in progress at once (${this.maxPendingCalls})`);
@@ -2273,12 +2452,13 @@ export class Interpreter {
     }
   }
 
-  /** The argument list of `apply`: an array, or nothing. */
+  /** The argument list of `apply`: an array, an object with a length, or nothing. */
   private argumentList(value: unknown): unknown[] {
     if (value === null || value === undefined) return [];
-    if (!Array.isArray(value)) throw new InterpreterError("'apply' takes its arguments as an array");
-    this.charge(value.length * 8);
-    return [...value];
+    if (typeof value !== 'object') throw new TypeError('CreateListFromArrayLike called on non-object');
+    const list = arrayLikeItems(value);
+    this.charge(list.length * 8);
+    return list;
   }
 
   /**
@@ -2360,7 +2540,13 @@ export class Interpreter {
     const callbackTaken =
       arrayMethod !== undefined && HIGHER_ORDER_ARRAY_METHODS.has(arrayMethod) && typeof args[0] === 'function';
     if (engineMethod && !callbackTaken) {
-      const isData = arrayMethod === undefined ? undefined : ARRAY_DATA_ARGUMENTS.get(arrayMethod);
+      const isReplacer = (index: number): boolean => index === 1;
+      const isData =
+        arrayMethod !== undefined
+          ? ARRAY_DATA_ARGUMENTS.get(arrayMethod)
+          : stringMethod !== undefined && REPLACE_METHODS.has(stringMethod)
+            ? isReplacer
+            : undefined;
       for (let i = 0; i < args.length; i++) {
         if (typeof args[i] !== 'function' || isData?.(i)) continue;
         const kind = arrayMethod !== undefined ? 'Array' : stringMethod !== undefined ? 'String' : otherMethod?.kind;
@@ -2393,16 +2579,9 @@ export class Interpreter {
       if (pattern !== args[0]) args = [pattern, ...args.slice(1)];
     }
 
-    if (name === 'replace' || name === 'replaceAll') {
-      const replacement: unknown = args[1];
-      // The engine would call the function for every match and use the promise it returns.
-      if (typeof replacement === 'function') {
-        throw new InterpreterError(`String '${name}' does not take a function in the sandbox`);
-      }
-      if (typeof replacement === 'object' && replacement !== null) {
-        throw new InterpreterError(`String '${name}' takes a text as the replacement`);
-      }
-      const text = String(replacement);
+    if (REPLACE_METHODS.has(name)) {
+      if (typeof args[1] === 'function') return args;
+      const text = String(convertedOnce(args[1], String));
       // The replacement is written once per match, and each `$` in it can stand for a part of
       // the receiver as long as the receiver itself (`$&`, the text before or after the match).
       const search: unknown = args[0];
@@ -2417,7 +2596,7 @@ export class Interpreter {
           `String '${name}' could produce more than ${MAX_STRING_OP_LENGTH} chars with this replacement`,
         );
       }
-      return args;
+      return [args[0], text];
     }
 
     // Cap string-amplifying ops whose allocation the step budget can't see.
@@ -2427,9 +2606,8 @@ export class Interpreter {
       const n = Number(count);
       const produced = name === 'repeat' ? receiver.length * (n > 0 ? n : 0) : Math.max(receiver.length, n > 0 ? n : 0);
       if (produced > MAX_STRING_OP_LENGTH) {
-        throw new InterpreterError(
-          `String '${name}' would produce ${produced} chars, exceeding the ${MAX_STRING_OP_LENGTH} limit`,
-        );
+        const sizes = name === 'repeat' ? `: ${megabytesOf(produced)}MB > ${megabytesOf(MAX_STRING_OP_LENGTH)}MB` : '';
+        throw new RangeError(`String.${name} would exceed memory limit${sizes}`);
       }
       return args.length === 0 ? args : [count, ...args.slice(1)];
     }
@@ -2605,6 +2783,58 @@ export class Interpreter {
     return parts.join(',');
   }
 
+  private callbackInvoker(callback: unknown, depth: number): (...args: unknown[]) => Promise<unknown> {
+    if (!this.interpretedFunctions.has(callback as object)) {
+      return (...args) => this.callFunction(callback, undefined, args, depth);
+    }
+    const interpreted = callback as (...args: unknown[]) => Promise<unknown>;
+    return (...args) => this.withCallerDepth(depth, () => interpreted(...args));
+  }
+
+  private async mapItems(items: unknown[], callback: unknown, depth: number): Promise<unknown[]> {
+    const invoke = this.callbackInvoker(callback, depth);
+    const mapped: unknown[] = [];
+    this.charge(items.length * 8);
+    for (let index = 0; index < items.length; index++) {
+      this.tick();
+      mapped.push(await invoke(items[index], index));
+    }
+    return mapped;
+  }
+
+  private async replaceMatches(
+    name: string,
+    text: string,
+    pattern: string,
+    callback: unknown,
+    depth: number,
+  ): Promise<string> {
+    const invoke = this.callbackInvoker(callback, depth);
+    const parts: string[] = [];
+    let length = text.length;
+    let copied = 0;
+    let match = this.findForward(text, pattern, 0);
+    while (match !== -1) {
+      this.tick();
+      this.charge(MATCH_BYTES);
+      const replacement = this.keyText(await invoke(pattern, match, text));
+      length += replacement.length - pattern.length;
+      if (length > MAX_STRING_OP_LENGTH && length > text.length) {
+        throw new InterpreterError(
+          `String '${name}' could produce more than ${MAX_STRING_OP_LENGTH} chars with this replacement`,
+        );
+      }
+      parts.push(text.substring(copied, match), replacement);
+      copied = match + pattern.length;
+      match = name === 'replace' ? -1 : this.findForward(text, pattern, match + Math.max(pattern.length, 1));
+    }
+    parts.push(text.substring(copied));
+    const result = parts.join('');
+    this.work(result.length * WRITE_WORK);
+    this.chargeValue(result);
+    return result;
+  }
+
   /**
    * Async implementations of the higher-order array methods, so interpreter
    * callbacks (which are async — they may `await` tool calls) are awaited. Each
@@ -2620,10 +2850,7 @@ export class Interpreter {
     const interpreted = this.interpretedFunctions.has(callback as object)
       ? (callback as (...callbackArgs: unknown[]) => unknown)
       : undefined;
-    const invoke: (...callbackArgs: unknown[]) => unknown = interpreted
-      ? (...callbackArgs: unknown[]) => this.withCallerDepth(depth, () => interpreted(...callbackArgs))
-      : (...callbackArgs: unknown[]) => this.callFunction(callback, undefined, callbackArgs, depth);
-    const cb = invoke as (value: unknown, index: number, array: unknown[]) => Promise<unknown>;
+    const cb = this.callbackInvoker(callback, depth);
     const each = (i: number): Promise<unknown> => {
       this.tick();
       return cb(arr[i], i, arr);
@@ -2681,7 +2908,7 @@ export class Interpreter {
         let start = 0;
         if (args.length > 1) acc = args[1];
         else {
-          if (arr.length === 0) throw new InterpreterError('Reduce of empty array with no initial value');
+          if (arr.length === 0) throw new TypeError('Reduce of empty array with no initial value');
           acc = arr[order[0]];
           start = 1;
         }
@@ -2756,13 +2983,13 @@ export class Interpreter {
     if (node.operator === '=') {
       if (node.left.type === 'MemberExpression') {
         // The target is worked out before the value, as in ECMAScript.
-        const { object, key } = await this.evalMemberTarget(node.left, scope);
+        const { object, key } = await this.evalMemberTarget(node.left, scope, true);
         const assigned = await this.evalExpr(node.right, scope);
         this.writeMember(object, key, assigned);
         return assigned;
       }
       const value = await this.evalExpr(node.right, scope);
-      await this.applyPattern(node.left, value, scope, 'assign');
+      await this.applyPattern(node.left, value, scope, 'assign', node.right);
       return value;
     }
 
@@ -2791,7 +3018,13 @@ export class Interpreter {
    * Give the names in a pattern their values: a declaration (`const` / `let`), a parameter list
    * or an assignment (`[a, o.b] = …`). Defaults and rest elements are handled here.
    */
-  private async applyPattern(pattern: ESTree.Pattern, value: unknown, scope: Scope, mode: PatternMode): Promise<void> {
+  private async applyPattern(
+    pattern: ESTree.Pattern,
+    value: unknown,
+    scope: Scope,
+    mode: PatternMode,
+    source?: PatternSource,
+  ): Promise<void> {
     switch (pattern.type) {
       case 'Identifier':
         if (mode === 'assign') scope.set(pattern.name, value);
@@ -2799,7 +3032,7 @@ export class Interpreter {
         return;
       case 'MemberExpression': {
         if (mode !== 'assign') throw new InterpreterError('Unsupported binding pattern: MemberExpression');
-        const { object, key } = await this.evalMemberTarget(pattern, scope);
+        const { object, key } = await this.evalMemberTarget(pattern, scope, true);
         this.writeMember(object, key, value);
         return;
       }
@@ -2809,38 +3042,43 @@ export class Interpreter {
           value === undefined ? await this.evalExpr(pattern.right, scope) : value,
           scope,
           mode,
+          source,
         );
         return;
       case 'ArrayPattern': {
         const items: unknown[] = [];
-        this.spreadInto(items, value);
+        this.spreadInto(
+          items,
+          value,
+          notIterableText(value, mode === 'assign' && source !== 'loop' ? undefined : source),
+        );
         for (let i = 0; i < pattern.elements.length; i++) {
           const element = pattern.elements[i];
           if (!element) continue;
           if (element.type === 'RestElement') {
-            await this.applyPattern(element.argument, items.slice(i), scope, mode);
+            await this.applyPattern(element.argument, items.slice(i), scope, mode, 'nested');
             break;
           }
-          await this.applyPattern(element, items[i], scope, mode);
+          await this.applyPattern(element, items[i], scope, mode, 'nested');
         }
         return;
       }
       case 'ObjectPattern': {
         if (value === null || value === undefined) {
-          throw new InterpreterError(`Cannot destructure ${String(value)}`);
+          throw new TypeError(notDestructurableText(pattern, value, source));
         }
-        const source = value as Record<string, unknown>;
+        const members = value as Record<string, unknown>;
         const taken = new Set<string>();
         for (const prop of pattern.properties) {
           if (prop.type === 'RestElement') {
             const rest: Record<string, unknown> = {};
-            for (const key of Object.keys(source)) {
+            for (const key of Object.keys(members)) {
               this.tick();
               if (taken.has(key) || BLOCKED_KEYS.has(key)) continue;
-              assertStorable(rest, key, source[key]);
-              rest[key] = source[key];
+              assertStorable(rest, key, members[key]);
+              rest[key] = members[key];
             }
-            await this.applyPattern(prop.argument, rest, scope, mode);
+            await this.applyPattern(prop.argument, rest, scope, mode, 'nested');
             continue;
           }
           // Resolve the key for BOTH identifier (`{ constructor: x }`) and string/number literal
@@ -2853,7 +3091,7 @@ export class Interpreter {
           else throw new InterpreterError('Unsupported destructuring key');
           if (BLOCKED_KEYS.has(key)) throw new InterpreterError(`Forbidden destructured key: ${key}`);
           taken.add(key);
-          await this.applyPattern(prop.value, readProperty(source, key), scope, mode);
+          await this.applyPattern(prop.value, readProperty(members, key), scope, mode, 'nested');
         }
         return;
       }
@@ -2863,7 +3101,11 @@ export class Interpreter {
   }
 
   /** Build an interpreter-backed function (declaration / arrow / expression). */
-  private makeFunction(node: FunctionNode, closure: Scope): (...args: unknown[]) => Promise<unknown> {
+  private makeFunction(
+    node: FunctionNode,
+    closure: Scope,
+    name = node.type === 'ArrowFunctionExpression' ? '' : (node.id?.name ?? ''),
+  ): (...args: unknown[]) => Promise<unknown> {
     if (node.generator) throw new InterpreterError('Generator functions are not supported');
     // A named function expression can call itself by its name, which only its own body sees.
     const selfName = node.type === 'FunctionExpression' && node.id ? node.id.name : undefined;
@@ -2903,6 +3145,7 @@ export class Interpreter {
         return await this.evalReturned(node.body, fnScope); // arrow shorthand
       } catch (e) {
         if (e instanceof ReturnSignal) return e.value;
+        if (node.async) this.markRejection(e);
         throw e;
       } finally {
         this.pendingCalls--;
@@ -2924,6 +3167,7 @@ export class Interpreter {
       result.then(undefined, ignoreRejection);
       return result;
     };
+    Object.defineProperty(interpreted, 'name', { value: name });
     this.interpretedFunctions.add(interpreted);
     if (selfName !== undefined) outer.declare(selfName, interpreted, false);
     return interpreted;
@@ -2948,7 +3192,7 @@ export class Interpreter {
   private readGlobal(name: string): unknown {
     // `__proto__` is never a global, whatever the object that holds the globals was built from
     if (name !== '__proto__' && Object.prototype.hasOwnProperty.call(this.globals, name)) return this.globals[name];
-    throw new InterpreterError(`'${name}' is not defined`);
+    throw new ReferenceError(`${name} is not defined`);
   }
 }
 
@@ -3024,6 +3268,19 @@ function operandSize(value: unknown): number {
   return typeof value === 'string' || Array.isArray(value) ? value.length : 0;
 }
 
+/** The size of a text of `chars` chars, in whole megabytes. */
+function megabytesOf(chars: number): number {
+  return Math.round((chars * 2) / 1024 / 1024);
+}
+
+/** The items of an object that has a `length`, as the engine lists them, up to the longest array a script may make. */
+export function arrayLikeItems(source: object): unknown[] {
+  if (Array.isArray(source)) return [...source];
+  const length = Math.max(integerOf((source as { length?: unknown }).length), 0);
+  if (length > MAX_ARRAY_LENGTH) throw new RangeError(`An array cannot be longer than ${MAX_ARRAY_LENGTH} items`);
+  return Array.from({ length }, (_, index) => (source as Record<number, unknown>)[index]);
+}
+
 /** A position or count as the engine reads it: a whole number, 0 when it is not a number. */
 function integerOf(value: unknown): number {
   const number = Number(value);
@@ -3088,7 +3345,7 @@ export function checkArrayWrite(
 function arrayLengthAfterWrite(currentLength: number, key: string, value: unknown): number {
   if (key === 'length') {
     const length = Number(value);
-    if (!Number.isInteger(length) || length < 0) throw new InterpreterError('Invalid array length');
+    if (!Number.isInteger(length) || length < 0) throw new RangeError('Invalid array length');
     return length;
   }
   const index = Number(key);

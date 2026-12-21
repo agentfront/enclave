@@ -84,7 +84,7 @@ describe('InterpreterAdapter (SandboxAdapter)', () => {
 
     const deep = await shallow.execute(main(`${down} return down(1, 30);`), makeContext({ toolHandler }));
     expect(deep.success).toBe(false);
-    expect(deep.error?.message).toContain('Max call depth exceeded (20)');
+    expect(deep.error).toMatchObject({ name: 'RangeError', message: 'Maximum call stack size exceeded' });
   });
 
   it.each([
@@ -99,7 +99,9 @@ describe('InterpreterAdapter (SandboxAdapter)', () => {
     const res = await new InterpreterAdapter({ maxCallDepth: 20 }).execute(main(body), makeContext());
 
     expect(res.success).toBe(false);
-    expect(res.error?.message).toContain('Max call depth exceeded (20)');
+    expect(res.error).toMatchObject({ name: 'RangeError', message: 'Maximum call stack size exceeded' });
+    // The limit of the interpreter, long before the engine's own
+    expect(res.stats.iterationCount).toBeLessThan(500);
   });
 
   it('bounds the calls in progress over all chains with maxPendingCalls', async () => {

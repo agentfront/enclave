@@ -871,6 +871,9 @@ export interface SandboxAdapter {
 
   /** Whether the adapter reports statements to `context.onStatement`, reading the markers the enclave puts in the code */
   readonly reportsStatements?: boolean;
+
+  /** The name and code of a timeout on this adapter, for the enclave when it ends a script that waits */
+  readonly timeoutError?: Readonly<{ name: string; code: string }>;
 }
 
 /** A statement the interpreter is about to run: where it is in the script, its kind, and the steps taken so far */

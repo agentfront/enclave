@@ -431,7 +431,7 @@ The interpreter behind the adapter is exported as well, for a host that drives i
 
 | Error | `name` | When |
 |-------|--------|------|
-| `InterpreterError` | `InterpreterError` | The script used something the interpreter does not allow: a blocked key, an unknown identifier, a call it refuses |
+| `InterpreterError` | `InterpreterError` | The script used something the interpreter does not allow: a blocked key, unsupported syntax, a call it refuses. The script's own mistakes (a name that is not declared, a member of `undefined`) are the engine's `ReferenceError`, `TypeError` and `RangeError` |
 | `StepLimitError` | `StepLimitError` | The step budget (`maxSteps`) is used up |
 | `DeadlineError` | `TimeoutError` | The `deadline` option (a time as `Date.now()` gives it) has passed while the script was computing. The interpreter reads the clock every few hundred steps and before each built-in or host function it calls |
 | `StatementHookError` | `StatementHookError` | The `onStatement` hook threw (`code: 'STATEMENT_HOOK_FAILED'`) |
