@@ -11,10 +11,10 @@
     "runtime": "ts-node src/runtime-server.ts"
   },
   "dependencies": {
-    "@enclave-vm/broker": "2.21.8",
-    "@enclave-vm/client": "2.21.8",
-    "@enclave-vm/core": "2.21.8",
-    "@enclave-vm/types": "2.21.8",
+    "@enclave-vm/broker": "2.21.9",
+    "@enclave-vm/client": "2.21.9",
+    "@enclave-vm/core": "2.21.9",
+    "@enclave-vm/types": "2.21.9",
     "express": "^4.21.0",
     "zod": "^4.6.6"
   },
