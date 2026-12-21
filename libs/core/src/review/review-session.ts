@@ -142,6 +142,13 @@ function refusalError(target: ReviewTarget, refusal: Refusal): Error {
   return error;
 }
 
+function abortError(): Error {
+  const error = new Error('Execution aborted') as Error & { code?: string };
+  error.name = 'AbortError';
+  error.code = 'EXECUTION_ABORTED';
+  return error;
+}
+
 function pending(): Promise<never> {
   return new Promise<never>(() => undefined);
 }
@@ -188,8 +195,8 @@ export class ReviewSession {
     return this.stopError;
   }
 
-  /** The tool handler with `pre` before and `post` after each call */
-  wrapToolHandler(handler: ToolHandler | undefined): ToolHandler | undefined {
+  /** The tool handler with `pre` before and `post` after each call; none starts once `isAborted` */
+  wrapToolHandler(handler: ToolHandler | undefined, isAborted: () => boolean): ToolHandler | undefined {
     if (!handler) return undefined;
     return async (toolName, args, call) => {
       if (this.isOver()) return pending();
@@ -221,6 +228,7 @@ export class ReviewSession {
           return pending();
         }
         if (decision.decision !== 'allow') throw refusalError(target, decision);
+        if (isAborted()) throw abortError();
       }
       const result = await handler(toolName, args, call);
       const post = this.options.post;

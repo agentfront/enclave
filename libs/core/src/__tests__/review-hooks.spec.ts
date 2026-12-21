@@ -247,6 +247,30 @@ describe.each(PATHS)('review hooks on the %s', (_path, create) => {
     expect(result.error?.message).toBe('Review failed: The review hook did not answer within 30 ms');
   });
 
+  it('starts no handler when pre allows the call after the deadline', async () => {
+    const handler = recordingHandler();
+    let answered: () => void = () => undefined;
+    const lateAnswer = new Promise<void>((resolve) => {
+      answered = resolve;
+    });
+    const review: ReviewOptions = {
+      pre: async (input) => {
+        if (input.phase === 'script') return allow();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        answered();
+        return allow();
+      },
+    };
+
+    const result = await runner({ review, timeout: 400 }).run("return await callTool('echo', {});", handler);
+    await lateAnswer;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toMatch(/Execution aborted|timed out/);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it('ends the run before its first statement when pre fails on the script', async () => {
     const handler = recordingHandler();
     const pre = (): ReviewDecision => {
