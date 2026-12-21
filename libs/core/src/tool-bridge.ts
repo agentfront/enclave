@@ -270,6 +270,11 @@ export function toolCallLimitMessage(maxToolCalls: number): string {
   return `Maximum tool call limit exceeded (${maxToolCalls}). This limit prevents runaway script execution.`;
 }
 
+/** Error message for an exceeded `maxGlobalFunctionCalls` (the same on every sandbox). */
+export function globalFunctionLimitMessage(max: number): string {
+  return `Maximum global function call limit exceeded (${max}). This limit prevents runaway calls into host functions.`;
+}
+
 export interface HostToolBridgeOptions {
   /** Count the call in `stats.toolCallCount` here (false when the caller counted it already) */
   updateStats: boolean;

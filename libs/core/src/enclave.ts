@@ -1035,9 +1035,8 @@ export class Enclave {
           const timedOut: ExecutionResult<T> = {
             success: false,
             error: {
-              name: 'VMExecutionError',
+              ...(adapter.timeoutError ?? { name: 'VMExecutionError', code: 'VM_EXECUTION_ERROR' }),
               message: `Script execution timed out after ${this.config.timeout}ms`,
-              code: 'VM_EXECUTION_ERROR',
               ...(pendingHostCalls > 0 ? { data: { pendingHostCalls } } : {}),
             },
             stats: {

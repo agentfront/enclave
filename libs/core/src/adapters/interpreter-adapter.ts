@@ -40,8 +40,8 @@ import { MemoryTracker } from '../memory-tracker';
 import { isReferenceId } from '../sidecar/reference-config';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
 import { sanitizeStackTrace } from '../stack-trace';
-import { MAX_THROWN_MESSAGE_LENGTH } from '../thrown-value';
-import { createHostToolBridge, encodeToolBridgeRequest } from '../tool-bridge';
+import { describeThrown, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { createHostToolBridge, encodeToolBridgeRequest, globalFunctionLimitMessage } from '../tool-bridge';
 import { numberToolCalls } from '../tool-call-order';
 import { CLOCK_FAILED, RANDOM_FAILED } from '../realm-clock';
 import { stringifyWithin, utf8Length } from '../bounded-json';
@@ -84,10 +84,18 @@ function certainlyLargerThan(value: unknown, bytes: number): boolean {
   return !checkSerializedSize(value, bytes, { mapsAsEntries: true }).ok;
 }
 
+/** The refusals of the enclave that reach a script as a plain `Error` */
+const PLAIN_REFUSAL_CODES: ReadonlySet<string | undefined> = new Set(['MAX_TOOL_CALLS_EXCEEDED', 'EXECUTION_ABORTED']);
+
+/** The name reported for a thrown value that has none, the same on every sandbox */
+const UNNAMED_THROWN_VALUE = 'DoubleVMExecutionError';
+
 /** What the runtime helpers know of the execution they belong to */
 interface CallbackInvoker {
-  /** How a helper calls a function a script handed it (see `Interpreter.call`) */
-  call(fn: unknown, args: unknown[]): unknown;
+  /** How `parallel` calls the functions a script handed it (see `Interpreter.runBatch`) */
+  runBatch(calls: ReadonlyArray<{ fn: unknown; args: unknown[] }>): Promise<unknown[]>;
+  /** How a helper waits for the host (see `Interpreter.waitForHost`) */
+  waitForHost<R>(pending: Promise<R>): Promise<R>;
   /** Set when the execution has returned: from then on a helper reaches nothing of the host */
   over?: boolean;
   /** How a helper has a BigInt it made counted like one an operator of the script made */
@@ -217,6 +225,7 @@ function consoleText(value: unknown): string {
 
 export class InterpreterAdapter implements SandboxAdapter {
   readonly reportsStatements = true;
+  readonly timeoutError = { name: 'TimeoutError', code: 'EXECUTION_TIMEOUT' };
 
   constructor(private readonly options: InterpreterAdapterOptions = {}) {}
 
@@ -260,15 +269,17 @@ export class InterpreterAdapter implements SandboxAdapter {
     // The interpreter reads the clock itself while a script computes: a timer cannot fire then.
     const timeout = context.config.timeout;
     const deadlineAt = timeout && timeout > 0 ? Date.now() + timeout : undefined;
+    // An enclave ends a script that waits past the deadline itself (see ../execution-deadline)
+    const { hostActivity } = context;
+    const waitLimit = hostActivity === undefined ? timeout : undefined;
 
     let interpreter: Interpreter;
     // How a helper calls a function it was handed: through the interpreter, which applies the
     // checks of a call the script writes itself. Bound below, once the interpreter exists.
-    const callbacks: CallbackInvoker = {
-      call: () => {
-        throw sandboxError('The interpreter is not running');
-      },
+    const notRunning = (): never => {
+      throw sandboxError('The interpreter is not running');
     };
+    const callbacks: CallbackInvoker = { runBatch: notRunning, waitForHost: notRunning };
     try {
       const safe = createSafeGlobals(
         {
@@ -297,11 +308,13 @@ export class InterpreterAdapter implements SandboxAdapter {
         maxPendingCalls: this.options.maxPendingCalls,
         signal: context.abortController.signal,
         deadline: deadlineAt,
+        pastDeadline: hostActivity && (() => hostActivity.pastDeadline),
         charge,
         onStatement: context.onStatement && statementReporter(program, context.onStatement),
       });
       const running = interpreter;
-      callbacks.call = (fn, args) => running.call(fn, args);
+      callbacks.runBatch = (calls) => running.runBatch(calls);
+      callbacks.waitForHost = (pending) => running.waitForHost(pending);
       callbacks.countBigInt = (value) => running.countBigInt(value);
       chargeForHelper = (bytes) => running.chargeAllocation(bytes);
       callForCollection = (fn, args) => running.callCallback(fn, args);
@@ -310,7 +323,7 @@ export class InterpreterAdapter implements SandboxAdapter {
     }
 
     // Wall-clock timeout drives the AbortSignal the interpreter checks per step.
-    const timer = timeout && timeout > 0 ? setTimeout(() => context.abortController.abort(), timeout) : undefined;
+    const timer = waitLimit && waitLimit > 0 ? setTimeout(() => context.abortController.abort(), waitLimit) : undefined;
 
     // The per-step signal check can't fire while the interpreter is parked on an
     // `await` (e.g. a tool call that never settles), so the step budget alone
@@ -319,21 +332,26 @@ export class InterpreterAdapter implements SandboxAdapter {
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const TIMED_OUT = Symbol('timeout');
     const deadline =
-      timeout && timeout > 0
+      waitLimit && waitLimit > 0
         ? new Promise<typeof TIMED_OUT>((resolve) => {
-            timeoutHandle = setTimeout(() => resolve(TIMED_OUT), timeout);
+            timeoutHandle = setTimeout(() => resolve(TIMED_OUT), waitLimit);
           })
         : undefined;
     const running = interpreter;
+    const endRun = (): void => {
+      callbacks.over = true;
+      running.stop();
+    };
+    void hostActivity?.over.then(endRun);
     const timedOut = (): ExecutionResult<T> =>
       this.fail<T>(
-        new Error(`Execution timed out after ${timeout}ms`),
+        new Error(`Script execution timed out after ${timeout}ms`),
         startTime,
         stats.toolCallCount,
         running.stepCount,
         sanitizeStacks,
-        'TimeoutError',
-        'EXECUTION_TIMEOUT',
+        this.timeoutError.name,
+        this.timeoutError.code,
       );
 
     try {
@@ -367,8 +385,7 @@ export class InterpreterAdapter implements SandboxAdapter {
       // The execution is over: nothing of the script runs from here on, and nothing of it
       // reaches the host (a run that timed out while it waited for a tool and goes on when the
       // tool answers). The interpreter makes no further call; the helpers refuse by themselves.
-      callbacks.over = true;
-      interpreter.stop();
+      endRun();
     }
   }
 
@@ -461,48 +478,20 @@ export class InterpreterAdapter implements SandboxAdapter {
       }
     }
 
-    // parallel(items, fn) and parallel([fn, fn, ...]): everything is started, all of it is
-    // awaited, and the tool calls made on the way share the execution's tool-call limit.
+    // parallel(items, fn), and parallel([fn, fn, ...]) for the scripts that already use it
     const parallel = observed(async (first: unknown, second?: unknown): Promise<unknown[]> => {
-      // Every task is called through the interpreter: a task need not be a function of the
-      // script (`parallel(items, String)`), and a built-in gets the checks of a direct call.
-      let tasks: Array<() => unknown>;
-      if (typeof second === 'function') {
-        if (!Array.isArray(first)) throw sandboxError('parallel requires an array of items', 'TypeError');
-        const items = first;
-        tasks = items.map((item, index) => () => callbacks.call(second, [item, index, items]));
-      } else {
-        if (!Array.isArray(first) || !first.every((task) => typeof task === 'function')) {
-          throw sandboxError('parallel requires an array of functions', 'TypeError');
-        }
-        tasks = first.map((task: unknown) => () => callbacks.call(task, []));
+      if (!Array.isArray(first)) throw sandboxError('parallel() requires an array', 'TypeError');
+      const items: unknown[] = first;
+      const isTaskList = second === undefined && items.every((item) => typeof item === 'function');
+      if (!isTaskList && typeof second !== 'function') {
+        throw sandboxError('parallel() requires a callback function as second argument', 'TypeError');
       }
-      if (tasks.length > MAX_PARALLEL_ITEMS) {
-        throw sandboxError(
-          `Cannot execute more than ${MAX_PARALLEL_ITEMS} operations in parallel. Split into smaller batches.`,
-        );
+      if (items.length > MAX_PARALLEL_ITEMS) {
+        throw sandboxError(`parallel() is limited to ${MAX_PARALLEL_ITEMS} items`);
       }
-      const settled = await Promise.allSettled(tasks.map(async (task) => task()));
-      const failures = settled.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
-      if (failures.length > 0) {
-        // The text is bounded whatever the failures say (a script decides how long each is):
-        // messages are listed while they fit, and the rest are counted.
-        let messages = '';
-        let listed = 0;
-        for (const failure of failures) {
-          const room = MAX_THROWN_MESSAGE_LENGTH - messages.length - (listed === 0 ? 0 : 1);
-          if (room <= 0) break;
-          const message = this.describe(failure.reason).message;
-          messages += (listed === 0 ? '' : '\n') + (message.length > room ? message.slice(0, room) : message);
-          listed++;
-        }
-        const unlisted = failures.length - listed;
-        throw sandboxError(
-          `${failures.length} of ${tasks.length} parallel operations failed:\n${messages}` +
-            (unlisted > 0 ? `\n(${unlisted} more not shown)` : ''),
-        );
-      }
-      return settled.map((result) => (result as PromiseFulfilledResult<unknown>).value);
+      return callbacks.runBatch(
+        items.map((item, index) => (isTaskList ? { fn: item, args: [] } : { fn: second, args: [item, index, items] })),
+      );
     });
 
     const globals: Record<string, unknown> = {
@@ -576,6 +565,9 @@ export class InterpreterAdapter implements SandboxAdapter {
       const maxGlobalCalls = config.maxGlobalFunctionCalls ?? Math.max(10, config.maxToolCalls * 10);
       const payloadLimit = config.toolBridge?.maxPayloadBytes ?? DEFAULT_MAX_TOOL_PAYLOAD_BYTES;
       let globalCalls = 0;
+      const { hostActivity } = context;
+      const isOver = (): boolean =>
+        callbacks.over === true || (hostActivity ? signal.aborted && !hostActivity.pastDeadline : context.aborted);
       const serialize = (value: unknown): string | undefined => {
         const sanitized = sanitizeValue(value, {
           maxDepth: config.maxSanitizeDepth,
@@ -595,9 +587,9 @@ export class InterpreterAdapter implements SandboxAdapter {
       const safeHostCall =
         (name: string, fn: (...args: unknown[]) => unknown) =>
         (...args: unknown[]): unknown => {
-          if (callbacks.over || context.aborted) throw executionOver();
-          if (++globalCalls > maxGlobalCalls)
-            throw sandboxError(`Global function call limit exceeded (${maxGlobalCalls})`);
+          if (isOver()) throw executionOver();
+          if (context.aborted) throw sandboxError('Execution aborted');
+          if (++globalCalls > maxGlobalCalls) throw sandboxError(globalFunctionLimitMessage(maxGlobalCalls));
           if (context.beforeGlobalCall && context.beforeGlobalCall() !== true) {
             throw sandboxError('Global function policy refused the call');
           }
@@ -609,13 +601,14 @@ export class InterpreterAdapter implements SandboxAdapter {
           }
           let outcome: unknown;
           try {
-            outcome = fn(...safeArgs);
+            const callHost = (): unknown => fn(...safeArgs);
+            outcome = hostActivity?.inHostContext ? hostActivity.inHostContext(callHost) : callHost();
           } catch {
             // Host rejection details, including non-Error objects, never become script data.
             throw sandboxError('Global function failed');
           }
           const settle = (value: unknown): unknown => {
-            if (callbacks.over || context.aborted) throw executionOver();
+            if (isOver()) throw executionOver();
             let json: string | undefined;
             try {
               json = serialize(value);
@@ -636,10 +629,12 @@ export class InterpreterAdapter implements SandboxAdapter {
               throw sandboxError(`Global function ${name} returned an unsupported value`);
             }
             if (typeof then === 'function') {
+              const settled = hostActivity?.begin();
+              const pending = Promise.resolve(outcome).finally(settled);
               return observed(async () => {
                 let value: unknown;
                 try {
-                  value = await Promise.resolve(outcome);
+                  value = await callbacks.waitForHost(pending);
                 } catch {
                   throw sandboxError('Global function failed');
                 }
@@ -727,7 +722,7 @@ export class InterpreterAdapter implements SandboxAdapter {
       let response: unknown;
       let responseJson: string;
       try {
-        responseJson = await bridge(requestJson);
+        responseJson = await execution.waitForHost(bridge(requestJson));
         response = JSON.parse(responseJson);
       } catch {
         throw sandboxError('Tool bridge returned invalid JSON');
@@ -756,10 +751,12 @@ export class InterpreterAdapter implements SandboxAdapter {
         const message = typeof reply.error['message'] === 'string' ? reply.error['message'] : 'Tool call failed';
         const name = typeof reply.error['name'] === 'string' ? reply.error['name'] : 'Error';
         const code = typeof reply.error['code'] === 'string' ? reply.error['code'] : undefined;
-        if (!throwOnError && reply.error['toolError'] === true) {
+        const isToolError = reply.error['toolError'] === true;
+        if (!throwOnError && isToolError) {
           return { success: false, error: { name, message, toolName, ...(code !== undefined ? { code } : {}) } };
         }
-        throw sandboxError(message, name, code);
+        const isPlainRefusal = !isToolError && PLAIN_REFUSAL_CODES.has(code);
+        throw sandboxError(message, isPlainRefusal ? 'Error' : name, code);
       }
       throw sandboxError('Tool bridge returned invalid response');
     };
@@ -822,7 +819,7 @@ export class InterpreterAdapter implements SandboxAdapter {
 
   /**
    * What ended an execution, as a name and a message. A script can throw any value: a string is
-   * the message, an object contributes its `name`, `message` and `code` when they are strings.
+   * the message, an object its `name` and `message` when they are strings. Only an error has a code.
    */
   private describe(thrown: unknown): { name: string; message: string; code?: string; stack?: string } {
     if (thrown instanceof Error) {
@@ -834,16 +831,10 @@ export class InterpreterAdapter implements SandboxAdapter {
         ...(typeof code === 'string' ? { code } : {}),
       };
     }
-    if (typeof thrown === 'string') return { name: 'Error', message: thrown };
-    if (thrown !== null && typeof thrown === 'object') {
-      const value = thrown as { name?: unknown; message?: unknown; code?: unknown };
-      return {
-        name: typeof value.name === 'string' ? value.name : 'Error',
-        message: typeof value.message === 'string' ? value.message : 'The script threw a value that is not an error',
-        ...(typeof value.code === 'string' ? { code: value.code } : {}),
-      };
-    }
-    return { name: 'Error', message: `The script threw ${String(thrown)}` };
+    if (typeof thrown === 'function') return { name: UNNAMED_THROWN_VALUE, message: THROWN_WITHOUT_MESSAGE };
+    const { name = UNNAMED_THROWN_VALUE, message = THROWN_WITHOUT_MESSAGE } = describeThrown(thrown);
+    const code = isScriptError(thrown) ? (thrown as { code?: unknown }).code : undefined;
+    return { name, message, ...(typeof code === 'string' ? { code } : {}) };
   }
 
   private fail<T>(

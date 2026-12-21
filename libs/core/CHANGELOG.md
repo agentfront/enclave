@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Interpreter adapter, the same answers as the VM adapters.** A script gets the same values, errors and order of calls from `InterpreterAdapter` (also in the browser entry, `PortableEnclave` and `AgentScriptRunner`) as from the double VM. The conformance suite compares error names as well as messages now. What a host or a script may notice:
+  - `Array.from` takes a mapping function, and `replace` / `replaceAll` take a function as the replacement. `apply` takes an object with a `length`.
+  - A script's own mistakes have the engine's names and messages: `ReferenceError: total is not defined`, `TypeError: Cannot read properties of undefined (reading 'id')`, `TypeError: order.cancel is not a function`. They were an `InterpreterError` with other texts. `InterpreterError` remains for what the interpreter refuses.
+  - A `let` or `const` read before its declaration is a `ReferenceError`. The script used to read an outer variable of the same name, if there was one.
+  - `parallel()` throws the first failure as it was thrown, while the other calls go on. It used to wait for all of them and throw `N of M parallel operations failed: ...`. The calls of a batch reach the host in the order they reach it from the double VM, so `callIndex` is the same.
+  - In an `Enclave`, a tool call or async host function in progress at the deadline gets `toolCallGraceMs`, and what it returns is delivered; the run used to end at the deadline. `AgentScriptRunner` and `PortableEnclave` still end at the deadline. The message of a timeout is `Script execution timed out after Nms` (was `Execution timed out after Nms`); the code is still `EXECUTION_TIMEOUT`, which an adapter of your own can set with the new `timeoutError` of `SandboxAdapter`.
+  - Host functions run in the async context of the caller of `run()`.
+  - A thrown value without a name is reported as `DoubleVMExecutionError`, and a `code` that a script puts on an object it throws is not reported as the code of the failure. Too deep recursion is `RangeError: Maximum call stack size exceeded`, and the limits on calls of host functions, `repeat`, `padStart` and `padEnd` have the texts of the VM adapters.
+
+  Not the same on purpose: calls are awaited as they are made (only `parallel()` runs calls side by side), a host function that throws gives `Global function failed`, and a caught error of a tool keeps its `code`. See "The Interpreter Adapter" in the configuration docs.
+
 - **Interpreter adapter, call depth.** `maxCallDepth` (default 256) is counted along each chain of calls, not over the whole execution. The tasks of a `parallel` batch each continue the chain that started the batch, so a batch whose tasks call helper functions no longer adds up to the limit. A callback counts as a call of the function that invokes it (an array method, `parallel`, a bound function), and a chain keeps its depth across what it awaits.
 - **Interpreter adapter, calls in progress.** New option `maxPendingCalls` (default 4096): how many calls of an execution may be unfinished at once, running or waiting, over all its chains. A script that goes over it gets `Too many calls in progress at once (4096)`. Before, the call depth was that bound too, at 256.
 

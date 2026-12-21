@@ -5,7 +5,7 @@
  * accepts has to behave the same on both. Each case here is run twice, through an `Enclave` with
  * its default sandbox (the double VM) and through an `Enclave` whose `sandboxAdapter` is the
  * `InterpreterAdapter`, and the two outcomes are compared: the same value, or a failure with the
- * same message.
+ * same name and message.
  *
  * The default sandbox is the reference. A difference means the interpreter is wrong, or that the
  * language grew a construct the interpreter does not have yet: both are caught here rather than
@@ -173,6 +173,103 @@ const CORPUS: Array<[string, string]> = [
   ],
   ['returning a function', `return { label: 'x', run: () => 1 };`],
   ['returning nothing', `const x = 1;`],
+  [
+    'Array.from with a function: value and index only',
+    `return Array.from({ length: 2.7 }, (v, i, more) => [v, i, more]);`,
+  ],
+  [
+    'Array.from with a function: every kind of source',
+    `return [Array.from('abc', (c) => c + c), Array.from(new Set([1, 1, 2]), (v) => v * 2), Array.from(new Map([['a', 1]]), ([k, v]) => k + v), Array.from([1.5, 2.5], Math.floor), Array.from(5, (v) => v), Array.from({ length: '2' }, (v, i) => i), Array.from({ length: -1 }, (v, i) => i)];`,
+  ],
+  [
+    'Array.from with a function that calls a tool',
+    `const calls = Array.from([1, 2], (n) => callTool('math:add', { a: n, b: 1 })); const out = []; for (const call of calls) { out.push(await call); } return out;`,
+  ],
+  ['Array.from with a function that throws', `return Array.from([1], () => { throw 'stop'; });`],
+  ['Array.from with something else than a function', `return Array.from([1], 5);`],
+  ['Array.from without a source', `return Array.from(null);`],
+  [
+    'replace with a function',
+    `let calls = 0; const count = () => { calls++; return 'y'; }; return ['a-b-a'.replaceAll('a', (match, at, whole) => match + at + whole.length), 'abc'.replace('b', () => '$&$&'), 'ab'.replaceAll('', (match, at) => at), 'abc'.replace('b', () => undefined), 'abc'.replace('b', String), 'abc'.replace('x', count), calls];`,
+  ],
+  [
+    'replace with a value that is not a text',
+    `return ['abc'.replace('b'), 'abc'.replace('b', null), 'abc'.replace('b', {}), 'abc'.replace('b', [1, 2])];`,
+  ],
+  ['apply with an object that has a length', `return Math.max.apply(null, { length: 2, 0: 3, 1: 4 });`],
+  ['apply with something else', `return Math.max.apply(null, 5);`],
+  ['the name of a function', `const named = () => 1; function declared() {} return [named.name, declared.name];`],
+  ['a name that is not declared', `return missingName;`],
+  ['a write to a name that is not declared', `missingName = 1; return 1;`],
+  ['a write to a constant', `const total = 1; const change = () => { total = 2; }; change(); return total;`],
+  [
+    'a constant read before its declaration',
+    `const early = () => later; const seen = early(); const later = 1; return seen;`,
+  ],
+  [
+    'an inner constant read before its declaration, where an outer one has the name',
+    `const rate = 1; const read = () => { const seen = rate; const rate = 2; return seen; }; return read();`,
+  ],
+  ['typeof a constant before its declaration', `const kind = typeof later; const later = 1; return kind;`],
+  ['a member of undefined', `const order = {}; return order.customer.name;`],
+  ['a member of null by a computed key', `const order = null; const key = 'id'; return order[key];`],
+  ['a write to a member of undefined', `const order = {}; order.customer.name = 'x'; return order;`],
+  [
+    'a write to a member of undefined works out the value first',
+    `const seen = []; const order = {}; const value = () => { seen.push('value'); return 1; }; try { order.customer.name = value(); } catch (e) { seen.push(e.message); } return seen;`,
+  ],
+  ['a compound write to a member of undefined', `const order = {}; order.total.net += 1; return order;`],
+  ['a write to an index of a text', `const text = 'abc'; text[0] = 'x'; return text;`],
+  ['a write to a member of a number', `const count = 5; count.unit = 'kg'; return count;`],
+  ['a call of a missing method', `const order = {}; return order.cancel();`],
+  ['a call of a missing method of a result', `const load = () => ({}); return load().cancel();`],
+  ['a call of a result that is not a function', `const load = () => 5; return load()();`],
+  ['a call of an item', `const list = [1]; return list[0]();`],
+  ['a call of a missing method of a text', `return 'abc'.nope();`],
+  ['a call of a missing method of an awaited value', `return (await callTool('math:add', { a: 1, b: 1 })).nope();`],
+  ['an array method without a function', `return [1].map({});`],
+  ['new of a function of the script', `const Order = () => 1; return new Order();`],
+  ['instanceof a value that is not a function', `return {} instanceof 5;`],
+  ['in of a text', `const text = 'abc'; return 'a' in text;`],
+  ['destructuring null', `const order = null; const { id, name } = order; return id;`],
+  ['destructuring a missing member', `const order = {}; const { name } = order.customer; return name;`],
+  ['destructuring the result of a call', `const load = () => undefined; const { id } = load(); return id;`],
+  ['destructuring a missing argument', `const read = ({ id }) => id; return read();`],
+  ['destructuring a missing member twice', `const order = {}; const { customer: { name } } = order; return name;`],
+  ['destructuring null in a loop', `for (const { id } of [null]) { return id; } return 1;`],
+  ['destructuring an object as an array', `const order = {}; const [first] = order; return first;`],
+  ['destructuring a missing array argument', `const read = ([first]) => first; return read();`],
+  ['reduce of nothing', `return [].reduce((sum, n) => sum + n);`],
+  ['an array length that is not one', `const list = []; list.length = -1; return list;`],
+  ['a function that never stops calling itself', `const again = () => again(); return again();`],
+  [
+    'mistakes as the script catches them',
+    `const seen = []; const note = (e) => { seen.push([e.name, e.message, e instanceof Error]); }; try { missingName; } catch (e) { note(e); } try { const none = null; none.x; } catch (e) { note(e); } try { [].reduce((a, b) => a); } catch (e) { note(e); } return seen;`,
+  ],
+  ['a thrown number', `throw 5;`],
+  ['a thrown null', `throw null;`],
+  ['a thrown array', `throw [1, 2];`],
+  ['a thrown function', `throw () => 1;`],
+  ['a thrown object without a name', `throw { message: 'no overdue invoices' };`],
+  ['a thrown object with a name', `throw { name: 'NoInvoices', message: 'none' };`],
+  [
+    'parallel: the first failure as it was thrown',
+    `return await parallel([1, 2], async (n) => { throw 'failed ' + n; });`,
+  ],
+  [
+    'parallel: a failed tool as the script catches it',
+    `try { await parallel([1, 2], (n) => callTool('always:fails', { n })); } catch (e) { return [e.name, e.message]; } return 'no';`,
+  ],
+  [
+    'parallel: which items start when one fails',
+    `const run = async (fail) => { const seen = []; try { await parallel([1, 2, 3], (n) => { seen.push(n); return n === 2 ? fail() : n; }); } catch (e) { seen.push(e); } return seen; }; return [await run(() => { throw 'now'; }), await run(async () => { throw 'later'; })];`,
+  ],
+  ['parallel: without an array', `return await parallel(5, (n) => n);`],
+  ['parallel: without a function', `return await parallel([1, 2]);`],
+  [
+    'parallel: the order the calls run in',
+    `const seen = []; await parallel([1, 2], async (n) => { for (const step of [1, 2, 3]) { seen.push([n, step]); } await parallel([1, 2], async (m) => { seen.push([n, 'inner', m]); await callTool('math:add', { a: n, b: m }); seen.push([n, 'added', m]); }); seen.push([n, 'done']); }); return seen;`,
+  ],
 ];
 
 const toolHandler: ToolHandler = async (name, args) => {
@@ -183,10 +280,10 @@ const toolHandler: ToolHandler = async (name, args) => {
 
 const OPTIONS = { toolHandler, maxToolCalls: 20, maxIterations: 5000, timeout: 5000 };
 
-/** What an execution came to: its value, or the first line of its error. */
-function outcome(result: ExecutionResult<unknown>): { value: unknown } | { failure: string } {
+/** What an execution came to: its value, or the name and the first line of its error. */
+function outcome(result: ExecutionResult<unknown>): { value: unknown } | { failure: string; name?: string } {
   if (result.success) return { value: result.value };
-  return { failure: (result.error?.message ?? '').split('\n')[0] };
+  return { failure: (result.error?.message ?? '').split('\n')[0], name: result.error?.name };
 }
 
 describe('Interpreter Conformance: the interpreter adapter runs AgentScript like the default sandbox', () => {
@@ -291,6 +388,107 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
     });
   });
 
+  describe('the calls of a batch', () => {
+    it('reach the host in the same order, whatever leads up to each', async () => {
+      const code = `
+        await parallel([3, 1, 2], async (n) => {
+          let sum = 0;
+          for (let i = 0; i < n * 20; i++) { sum += i; }
+          await callTool('first', { n });
+          for (let i = 0; i < n * 20; i++) { sum += i; }
+          await callTool('second', { n });
+        });
+        return 1;`;
+      const callsOf = async (sandboxAdapter?: InterpreterAdapter): Promise<unknown[]> => {
+        const calls: unknown[] = [];
+        const recorder: ToolHandler = async (name, args) => {
+          calls.push([name, args['n']]);
+          return calls.length;
+        };
+        const enclave = new Enclave({ ...OPTIONS, toolHandler: recorder, ...(sandboxAdapter && { sandboxAdapter }) });
+        await enclave.run(code);
+        enclave.dispose();
+        return calls;
+      };
+
+      const reference = await callsOf();
+
+      expect(reference.slice(0, 3)).toEqual([
+        ['first', 3],
+        ['first', 1],
+        ['first', 2],
+      ]);
+      expect(await callsOf(new InterpreterAdapter())).toEqual(reference);
+    });
+  });
+
+  describe('once the deadline has passed', () => {
+    const later = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 450));
+
+    it.each([
+      ['a tool call in progress delivers its result', `const rows = await callTool('slow', {}); return rows.length;`],
+      ['a host function in progress delivers its result', `const rows = await report('q3'); return rows.length;`],
+      [
+        'the script can finish with the result',
+        `const rows = await callTool('slow', {}); return rows.map((n) => n * 2);`,
+      ],
+      ['a further tool call is refused', `await callTool('slow', {}); return await callTool('slow', {});`],
+      ['a further host function is refused', `await callTool('slow', {}); return report('q4');`],
+    ])('%s', async (_name, code) => {
+      const options = {
+        ...OPTIONS,
+        timeout: 300,
+        allowFunctionsInGlobals: true,
+        globals: { report: () => later([1, 2]) },
+        toolHandler: () => later([1, 2, 3]),
+      };
+      const reference = new Enclave(options);
+      const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
+      try {
+        const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
+
+        expect(outcome(actual)).toEqual(outcome(expected));
+        expect(actual.error?.data).toEqual(expected.error?.data);
+      } finally {
+        reference.dispose();
+        interpreted.dispose();
+      }
+    });
+
+    it('a tool call that never ends is given up with the same message, as EXECUTION_TIMEOUT', async () => {
+      const options = { ...OPTIONS, timeout: 300, toolHandler: () => new Promise(() => undefined) };
+      const reference = new Enclave(options);
+      const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
+      const code = `return await callTool('hangs', {});`;
+
+      const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
+      reference.dispose();
+      interpreted.dispose();
+
+      expect(actual.error).toEqual({ ...expected.error, name: 'TimeoutError', code: 'EXECUTION_TIMEOUT' });
+      expect(actual.error?.data).toEqual({ pendingHostCalls: 1 });
+    });
+
+    it('a script that keeps computing is ended with the same message', async () => {
+      const code = `const rows = await callTool('slow', {}); let sum = 0;
+        for (let i = 0; i < 4000; i++) { for (let j = 0; j < 4000; j++) { sum += j; } } return sum + rows.length;`;
+      const enclave = new Enclave({
+        ...OPTIONS,
+        timeout: 300,
+        toolHandler: () => later([1]),
+        sandboxAdapter: new InterpreterAdapter(),
+      });
+
+      const result = await enclave.run(code);
+      enclave.dispose();
+
+      expect(result.error).toMatchObject({
+        code: 'EXECUTION_TIMEOUT',
+        message: 'Script execution timed out after 300ms',
+      });
+    });
+  });
+
   describe('without an Enclave (transform + adapter, as on a runtime without node:vm)', () => {
     function context(): ExecutionContext {
       return {
@@ -308,7 +506,7 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
         const differences: string[] = [];
         for (const [name, code] of CORPUS) {
           // The limits of the Enclave do not exist on this path, and `parallel` is its global.
-          if (name.endsWith('limit') || name === 'parallel') continue;
+          if (name.endsWith('limit') || name.startsWith('parallel')) continue;
           const reference = new Enclave(OPTIONS);
           const expected = outcome(await reference.run(code));
           reference.dispose();

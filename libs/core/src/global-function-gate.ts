@@ -26,6 +26,7 @@
 import type { ExecutionContext } from './types';
 import { sanitizeValue } from './value-sanitizer';
 import { createSafeError } from './safe-error';
+import { globalFunctionLimitMessage } from './tool-bridge';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
 import type { HostActivity } from './execution-deadline';
 
@@ -359,11 +360,6 @@ export function resolveMaxGlobalFunctionCalls(config: {
   const maxToolCalls =
     typeof config.maxToolCalls === 'number' && Number.isFinite(config.maxToolCalls) ? config.maxToolCalls : 100;
   return Math.max(0, Math.floor(maxToolCalls)) * DEFAULT_GLOBAL_FUNCTION_CALLS_PER_TOOL_CALL;
-}
-
-/** Error message for an exceeded `maxGlobalFunctionCalls` (shared with the double VM). */
-export function globalFunctionLimitMessage(max: number): string {
-  return `Maximum global function call limit exceeded (${max}). This limit prevents runaway calls into host functions.`;
 }
 
 type GlobalCallOutcome = { ok: true; json?: string } | { ok: false; name: string; message: string };
