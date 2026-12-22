@@ -14,7 +14,8 @@
  *   promises there is `undefined`;
  * - one that is the caller's context, for everything of the host that the script causes to run
  *   (the tool handler, the console handler, a function from `globals`): those still read the
- *   store of the `run()` that called them.
+ *   store of the `run()` that called them. Until the script's first `await` they run in the script's
+ *   resource, with those stores.
  *
  * Where the runtime has no `async_hooks` (a bundle for another runtime), both are plain calls.
  *
@@ -25,7 +26,7 @@ import { AsyncResource } from 'async_hooks';
 
 /** The two contexts of one execution (see the module documentation). */
 export interface AsyncContexts {
-  /** Run `fn` in the async context of the caller of `run()`. */
+  /** Run `fn` with the stores of the caller of `run()`. */
   inHostContext<R>(fn: () => R): R;
   /** Run `fn` in an async context that carries no store of the host. */
   inScriptContext<R>(fn: () => R): R;
@@ -37,10 +38,38 @@ const PLAIN: AsyncContexts = {
 };
 
 /**
- * The description of the symbol under which an `AsyncLocalStorage` keeps its store on an async
- * resource (`lib/async_hooks.js`, and `lib/internal/async_local_storage/async_hooks.js` later).
+ * The descriptions of the symbols under which stores are kept on an async resource: one symbol per
+ * `AsyncLocalStorage`, or one for an object that holds the stores of all of them (`lib/async_hooks.js`,
+ * and `lib/internal/async_local_storage/async_hooks.js` later).
  */
-const RESOURCE_STORE_SYMBOL = 'kResourceStore';
+const STORE_SYMBOL = 'kResourceStore';
+const ALL_STORES_SYMBOL = 'kAsyncLocalStorageContext';
+
+type StoreHolder = Record<symbol, unknown>;
+
+/** The keys under which `resource` has stores. */
+function storeKeys(resource: AsyncResource): symbol[] {
+  return Object.getOwnPropertySymbols(resource).filter(
+    (key) => key.description === STORE_SYMBOL || key.description === ALL_STORES_SYMBOL,
+  );
+}
+
+/** Puts the stores of `from` on `to`. An object that holds all of them is copied, so that each resource has its own. */
+function copyStores(from: AsyncResource, to: AsyncResource): void {
+  for (const key of storeKeys(from)) {
+    const value = (from as unknown as StoreHolder)[key];
+    (to as unknown as StoreHolder)[key] =
+      key.description === ALL_STORES_SYMBOL && value !== null && typeof value === 'object'
+        ? Object.assign(Object.create(null), value)
+        : value;
+  }
+}
+
+function dropStores(resource: AsyncResource): void {
+  for (const key of storeKeys(resource)) {
+    delete (resource as unknown as StoreHolder)[key];
+  }
+}
 
 /**
  * Make the two async contexts of an execution. Call it where `run()` was called: the host
@@ -55,14 +84,40 @@ export function separateAsyncContexts(): AsyncContexts {
     const script = new AsyncResource('EnclaveScript');
     // The script's resource was made in the caller's context and has its stores copied onto it
     // like any other. Without them, what is "current" inside it is no store at all.
-    for (const key of Object.getOwnPropertySymbols(script)) {
-      if (key.description === RESOURCE_STORE_SYMBOL) {
-        delete (script as unknown as Record<symbol, unknown>)[key];
-      }
-    }
+    dropStores(script);
+
+    // Up to its first `await` the script runs in one call of `vm`, and a host callback is called from inside
+    // it. For that part no second scope is entered: the callback runs in the script's, with the stores of `host`.
+    let inSynchronousStart = false;
+    let holdsStores = false;
     return {
-      inHostContext: (fn) => host.runInAsyncScope(fn),
-      inScriptContext: (fn) => script.runInAsyncScope(fn),
+      inHostContext: (fn) => {
+        if (!inSynchronousStart) return host.runInAsyncScope(fn);
+        // A callback of the host that was called while another one runs: the stores are there
+        if (holdsStores) return fn();
+        holdsStores = true;
+        copyStores(host, script);
+        try {
+          return fn();
+        } finally {
+          // Stores that are kept on the resource leave the script, with what the callback made current (`enterWith`)
+          copyStores(script, host);
+          dropStores(script);
+          holdsStores = false;
+        }
+      },
+      inScriptContext: (fn) =>
+        script.runInAsyncScope(() => {
+          inSynchronousStart = true;
+          try {
+            return fn();
+          } finally {
+            // The first part is over, however it ended
+            inSynchronousStart = false;
+            holdsStores = false;
+            dropStores(script);
+          }
+        }),
     };
   } catch {
     return PLAIN;

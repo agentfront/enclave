@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Review hooks, a call allowed after the deadline.** When `pre` allows a tool call after `timeout`, the call is refused with `Execution aborted`, like every call made after the deadline, and its handler does not start. It is thrown with `throwOnError: false` too. Applies to the VM adapters and the interpreter.
+- **`Proxy` in a script.** Where the realm of a script has a `Proxy`, it is a constructor of the runtime with every setting, also with `memoryLimit: 0`. It behaves like the built-in one: every trap, `Proxy.revocable`, a handler that changes later, and the engine's checks of what a trap answers.
+- **Host callbacks before the first `await`.** A `consoleHandler`, a function from `globals`, a `clock` or a `random` that a script calls there runs in the async resource of the script, with the `AsyncLocalStorage` stores of the caller of `run()`.
 - **Interpreter adapter, the same answers as the VM adapters.** A script gets the same values, errors and order of calls from `InterpreterAdapter` (also in the browser entry, `PortableEnclave` and `AgentScriptRunner`) as from the double VM. The conformance suite compares error names as well as messages now. What a host or a script may notice:
   - `Array.from` takes a mapping function, and `replace` / `replaceAll` take a function as the replacement. `apply` takes an object with a `length`.
   - A script's own mistakes have the engine's names and messages: `ReferenceError: total is not defined`, `TypeError: Cannot read properties of undefined (reading 'id')`, `TypeError: order.cancel is not a function`. They were an `InterpreterError` with other texts. `InterpreterError` remains for what the interpreter refuses.
