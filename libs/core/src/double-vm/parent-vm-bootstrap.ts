@@ -29,6 +29,7 @@ import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { HOST_VALUE_READ_ONLY_MESSAGE } from '../realm-airlock';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
+import { REALM_PROXY_GUARD_SOURCE } from '../realm-proxy';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCall } from '../replayed-calls';
 
 /**
@@ -1965,11 +1966,13 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * with the collection itself: each callback is replaced by one that receives them through
    * toScriptValue. The callback keeps its receiver, and what it returns goes back unchanged.
    * One guard per function, so a function stored by one call is found by the next (push, includes).
+   * A function that is a guard already is passed as it is.
    */
   function guardCallbacksForRealm(args) {
     var guardedArgs = [];
     for (var i = 0; i < args.length; i++) {
-      guardedArgs[i] = typeof args[i] === 'function' ? guardScriptFunction(args[i]) : args[i];
+      guardedArgs[i] =
+        typeof args[i] === 'function' && !guardedScriptFunctions.has(args[i]) ? guardScriptFunction(args[i]) : args[i];
     }
     return guardedArgs;
   }
@@ -3464,6 +3467,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     filename: 'inner-reflect.js'
   }).runInContext(innerContext);
 
+  // Puts the Proxy a script may have in the place of the realm's (see ../realm-proxy), on its pristine intrinsics.
+  var __ag_installProxyGuard = new vm.Script(${JSON.stringify(REALM_PROXY_GUARD_SOURCE)}, {
+    filename: 'inner-proxy-guard.js'
+  }).runInContext(innerContext);
+
   // The inner half of the membrane (see INNER_REALM_GUARD_SOURCE): makes the proxies, and wraps
   // every function of this realm or of the host that inner-realm code is handed directly.
   __ag_innerMembrane = new vm.Script(${JSON.stringify(INNER_REALM_GUARD_SOURCE)}, {
@@ -3990,6 +3998,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
   // Defense-in-depth: Remove host callback from inner sandbox after all scripts have captured it
   try { delete innerContext['__host_memory_track__']; } catch (e) { /* ignore */ }
+
+  // Every script of the runtime in the inner realm has taken the Proxy it uses. From here on the name
+  // stands for the one a script may have, where the level leaves it one (see ../realm-proxy). Not
+  // optional: a failure aborts the execution.
+  __ag_installProxyGuard();
 
   // Create a safe Object that blocks dangerous STATIC methods
   // Prevents ATK-DATA-02 (Serialization Hijack via defineProperty)
