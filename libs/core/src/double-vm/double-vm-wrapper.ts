@@ -15,6 +15,7 @@ import { sanitizeValue, checkSerializedSize } from '../value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from '../bounded-json';
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
+import { ExecutionAbortedError } from '../execution-deadline';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
 import {
   MemoryTracker,
@@ -692,6 +693,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         return outgoing;
       } catch (error: unknown) {
         if (handlerCompleted) executionContext.onToolBridgeFailure?.();
+        if (error instanceof ExecutionAbortedError) throw createSafeError(error.message);
         // SECURITY: Use createSafeError to prevent prototype chain escape attacks
         // This is critical - the original error from the tool handler could expose
         // the host Function constructor via error.constructor.constructor

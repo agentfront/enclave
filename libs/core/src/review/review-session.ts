@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { analyzeScript, type ScriptAnalysis, type ScriptAnalysisOptions } from '../analysis/script-analysis';
 import { assertIntegerOption, MAX_TIMEOUT_MS } from '../enclave-options';
+import { ExecutionAbortedError } from '../execution-deadline';
 import type { ExecutionError, ExecutionResult, ExecutionStats, ToolHandler } from '../types';
 import {
   REVIEW_ERROR_CODES,
@@ -188,8 +189,8 @@ export class ReviewSession {
     return this.stopError;
   }
 
-  /** The tool handler with `pre` before and `post` after each call */
-  wrapToolHandler(handler: ToolHandler | undefined): ToolHandler | undefined {
+  /** The tool handler with `pre` before and `post` after each call; none starts once `isAborted` */
+  wrapToolHandler(handler: ToolHandler | undefined, isAborted: () => boolean): ToolHandler | undefined {
     if (!handler) return undefined;
     return async (toolName, args, call) => {
       if (this.isOver()) return pending();
@@ -221,6 +222,7 @@ export class ReviewSession {
           return pending();
         }
         if (decision.decision !== 'allow') throw refusalError(target, decision);
+        if (isAborted()) throw new ExecutionAbortedError();
       }
       const result = await handler(toolName, args, call);
       const post = this.options.post;

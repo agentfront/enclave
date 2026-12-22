@@ -530,7 +530,7 @@ export class PortableEnclave {
           if (value) abortController.abort();
         },
         toolHandler: hostToolHandler
-          ? numberToolCalls(review?.wrapToolHandler(hostToolHandler) ?? hostToolHandler)
+          ? numberToolCalls(review?.wrapToolHandler(hostToolHandler, () => context.aborted) ?? hostToolHandler)
           : undefined,
         toolResultOrder: this.options.toolResultOrder,
         onRefusedCall,

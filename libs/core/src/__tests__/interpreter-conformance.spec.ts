@@ -426,15 +426,20 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
     const later = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 450));
 
     it.each([
-      ['a tool call in progress delivers its result', `const rows = await callTool('slow', {}); return rows.length;`],
-      ['a host function in progress delivers its result', `const rows = await report('q3'); return rows.length;`],
+      [
+        'a tool call in progress delivers its result',
+        `const rows = await callTool('slow', {}); return rows.length;`,
+        3,
+      ],
+      ['a host function in progress delivers its result', `const rows = await report('q3'); return rows.length;`, 2],
       [
         'the script can finish with the result',
         `const rows = await callTool('slow', {}); return rows.map((n) => n * 2);`,
+        [2, 4, 6],
       ],
-      ['a further tool call is refused', `await callTool('slow', {}); return await callTool('slow', {});`],
-      ['a further host function is refused', `await callTool('slow', {}); return report('q4');`],
-    ])('%s', async (_name, code) => {
+      ['a further tool call is refused', `await callTool('slow', {}); return await callTool('slow', {});`, undefined],
+      ['a further host function is refused', `await callTool('slow', {}); return report('q4');`, undefined],
+    ])('%s', async (_name, code, value) => {
       const options = {
         ...OPTIONS,
         timeout: 300,
@@ -447,6 +452,8 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
       try {
         const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
 
+        expect(expected.success).toBe(value !== undefined);
+        expect(expected.value).toEqual(value);
         expect(outcome(actual)).toEqual(outcome(expected));
         expect(actual.error?.data).toEqual(expected.error?.data);
       } finally {

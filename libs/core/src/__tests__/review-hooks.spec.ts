@@ -370,6 +370,60 @@ describe.each(PATHS)('review hooks on the %s', (_path, create) => {
   });
 });
 
+describe('a call that pre allows after the deadline', () => {
+  const directBridge = { mode: 'direct', acknowledgeInsecureDirect: true } as const;
+  const engines: Array<[string, RegExp, (options: RunnerOptions) => ReviewedRunner]> = [
+    ['double VM', /^Execution aborted$/, (options) => new Enclave(options)],
+    [
+      'double VM in direct mode',
+      /^Execution aborted$/,
+      (options) => new Enclave({ ...options, toolBridge: directBridge }),
+    ],
+    ['single VM', /^Execution aborted$/, (options) => new Enclave({ ...options, doubleVm: { enabled: false } })],
+    [
+      'interpreter adapter',
+      /^Execution aborted$/,
+      (options) => new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() }),
+    ],
+    [
+      'portable runner',
+      /timed out/,
+      (options) => new AgentScriptRunner({ ...options, hostFunctions: {}, maxHostFunctionCalls: 10 }),
+    ],
+  ];
+
+  it.each(engines)('is refused on the %s, and its handler does not start', async (_engine, message, create) => {
+    const handler = recordingHandler();
+    const answers: Array<Promise<unknown>> = [];
+    const review: ReviewOptions = {
+      pre: async (input) => {
+        if (input.phase === 'call') {
+          const answer = new Promise((resolve) => setTimeout(resolve, 600));
+          answers.push(answer);
+          await answer;
+        }
+        return allow();
+      },
+    };
+    const runner = create({ review, maxToolCalls: 10, timeout: 400 });
+
+    const results = await Promise.all([
+      runner.run("return await callTool('echo', {});", handler),
+      runner.run("return await callTool('echo', {}, { throwOnError: false });", handler),
+    ]);
+    await Promise.all(answers);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    runner.dispose();
+
+    for (const result of results) {
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toMatch(message);
+    }
+    expect(answers).toHaveLength(2);
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
 describe('review hooks on the worker pool', () => {
   const enclaves: Enclave[] = [];
   const workerPool = (review: ReviewOptions): Enclave => {

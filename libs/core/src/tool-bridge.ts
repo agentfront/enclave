@@ -3,6 +3,7 @@ import { inCallOrder, type BridgeReply, type ReplyOutcome } from './tool-call-or
 import { sanitizeValue } from './value-sanitizer';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin } from './bounded-json';
+import { ExecutionAbortedError } from './execution-deadline';
 
 const TOOL_BRIDGE_PROTOCOL_VERSION = 1 as const;
 
@@ -592,6 +593,9 @@ function createUnorderedToolBridge(
       try {
         result = await toolHandler(tool, resolvedArgs);
       } catch (error: unknown) {
+        if (error instanceof ExecutionAbortedError) {
+          return encodeToolBridgeFailure(error.name, error.message, 'EXECUTION_ABORTED', maxPayloadBytes);
+        }
         const safeError = toErrorPayload(error, 'ToolError', `Tool call failed: ${tool}`, 'TOOL_CALL_FAILED');
         return serializeResponse(
           {
