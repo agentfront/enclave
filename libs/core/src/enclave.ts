@@ -949,7 +949,12 @@ export class Enclave {
           abortRequested = value;
         },
         toolHandler: hostToolHandler
-          ? numberToolCalls(trackToolCalls(review?.wrapToolHandler(hostToolHandler) ?? hostToolHandler, hostActivity))
+          ? numberToolCalls(
+              trackToolCalls(
+                review?.wrapToolHandler(hostToolHandler, () => context.aborted) ?? hostToolHandler,
+                hostActivity,
+              ),
+            )
           : undefined,
         toolResultOrder: this.toolResultOrder,
         ...hostClockReaders(this.hostClock, {
