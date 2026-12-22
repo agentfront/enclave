@@ -124,6 +124,25 @@ const CASES: Array<[string, string]> = [
      return [look(1), look(12)];`,
   ],
   [
+    'the prototype, whether it can be extended, and a getter that is defined through it',
+    `const log = [];
+     const proxy = new Proxy({}, {
+       getPrototypeOf: (target) => { log.push('getPrototypeOf'); return Reflect.getPrototypeOf(target); },
+       setPrototypeOf: (target, prototype) => { log.push('setPrototypeOf ' + prototype); return true; },
+       isExtensible: (target) => { log.push('isExtensible'); return Reflect.isExtensible(target); },
+       preventExtensions: (target) => { log.push('preventExtensions'); return Reflect.preventExtensions(target); },
+       defineProperty: (target, key, descriptor) => {
+         log.push('defineProperty ' + key + ' ' + Object.keys(descriptor).sort());
+         return Reflect.defineProperty(target, key, descriptor);
+       },
+     });
+     const defined = Reflect.defineProperty(proxy, 'a', { get: () => 'from the getter', enumerable: true });
+     const same = Reflect.getPrototypeOf(proxy) === Reflect.getPrototypeOf(proxy);
+     proxy.__proto__ = null;
+     const extensible = [Reflect.isExtensible(proxy), Reflect.preventExtensions(proxy), Reflect.isExtensible(proxy)];
+     return { defined, read: proxy.a, same, extensible, log };`,
+  ],
+  [
     'the text of an error that does not come from a trap',
     `const tries = [
        () => { 'use strict'; new Proxy({ get a() { return 1; } }, {}).a = 2; },
