@@ -313,14 +313,16 @@ describe('adjacent quantifiers that can match the same character', () => {
     const pattern = unit.repeat(Math.ceil(100_000 / unit.length)).slice(0, 100_000);
     for (const flags of [undefined, '', 'isuv']) {
       analyzeForReDoS(pattern, 'polynomial', flags);
-      // The best of three runs: a quadratic analysis takes seconds here, not milliseconds
+      // Processor time, the best of three runs, so that a busy machine does not count.
+      // A linear analysis takes 5 to 80 ms, on a CI runner too; a quadratic one takes seconds.
       let best = Infinity;
       for (let run = 0; run < 3; run++) {
-        const start = performance.now();
+        const start = process.cpuUsage();
         analyzeForReDoS(pattern, 'polynomial', flags);
-        best = Math.min(best, performance.now() - start);
+        const { user, system } = process.cpuUsage(start);
+        best = Math.min(best, (user + system) / 1000);
       }
-      expect(best).toBeLessThan(50);
+      expect(best).toBeLessThan(250);
     }
   });
 });
