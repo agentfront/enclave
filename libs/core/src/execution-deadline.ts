@@ -41,6 +41,14 @@ export const IDLE_GRACE_MS = 250;
 /** The longest delay a timer takes; a longer wait is treated as this one */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/** Refuses a tool call that is ready to start after the deadline; a script gets it as the enclave's refusal */
+export class ExecutionAbortedError extends Error {
+  override readonly name = 'AbortError';
+  constructor() {
+    super('Execution aborted');
+  }
+}
+
 /** What the host has in flight for one execution, and when that makes the execution over */
 export interface HostActivity {
   /**

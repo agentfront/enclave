@@ -12,6 +12,7 @@ import type { GlobalFunctionCallGate } from './global-function-gate';
 import { sanitizeValue } from './value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from './bounded-json';
 import { createSafeError, createSafeTypeError } from './safe-error';
+import { ExecutionAbortedError } from './execution-deadline';
 import { ReferenceSidecar } from './sidecar/reference-sidecar';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { ReferenceConfig, isReferenceId } from './sidecar/reference-config';
@@ -291,6 +292,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
 
       return throwOnError ? value : plainResult({ success: true, data: value });
     } catch (error: unknown) {
+      if (error instanceof ExecutionAbortedError) throw createSafeError(error.message);
       // SECURITY: Re-throw with safe error to prevent prototype chain escape attacks
       // This is critical - the original error from the tool handler could expose
       // the host Function constructor via error.constructor.constructor
