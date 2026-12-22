@@ -96,9 +96,13 @@ jobs:
 
       - name: Test libraries
         id: test
-        # `shell: bash` sets pipefail: without it the step has the status of `tee`, which is always 0.
-        shell: bash
-        run: npx nx affected -t test --passWithNoTests 2>&1 | tee test-output.txt
+        # Into a file, not through a pipe to `tee`: the step would have the status of `tee`, which is always 0,
+        # and Nx exits before a pipe has taken the end of its output, which names the failed tests.
+        run: |
+          status=0
+          npx nx affected -t test --passWithNoTests > test-output.txt 2>&1 || status=$?
+          cat test-output.txt
+          exit $status
         continue-on-error: true
 
       - name: Log failed tests to summary
