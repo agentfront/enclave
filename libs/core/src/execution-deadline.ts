@@ -55,6 +55,8 @@ export interface HostActivity {
   readonly over: Promise<void>;
   /** How many host operations are in flight right now */
   readonly inFlight: number;
+  /** Whether the deadline has passed while the execution is still open, for what the host may deliver */
+  readonly pastDeadline: boolean;
   /** The execution has settled by itself: stop watching */
   close(): void;
   /**
@@ -147,6 +149,9 @@ export function createHostActivity(inFlightGraceMs = Infinity): HostActivity {
     over,
     get inFlight(): number {
       return inFlight;
+    },
+    get pastDeadline(): boolean {
+      return passed && !closed;
     },
     close(): void {
       closed = true;

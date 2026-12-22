@@ -9,7 +9,9 @@
 // Each global here is a frozen stand-in that has only the members listed below, each of them a
 // function that returns data and changes nothing but data the script owns.
 
+import { notIterableText, valueText } from './error-text';
 import {
+  arrayLikeItems,
   assertArrayTextWithinLimit,
   assertStorable,
   chargedBeforeCall,
@@ -21,6 +23,7 @@ import {
   isScriptData,
   isScriptError,
   libraryMethod,
+  mapsItems,
   MAX_ARRAY_LENGTH,
   MAX_JOIN_LENGTH,
   takesArraysAsData,
@@ -207,9 +210,12 @@ const SafeObject = frozenRecord({
   fromEntries(entries: unknown): Record<string, unknown> {
     const result: Record<string, unknown> = {};
     let count = 0;
+    if (entries === null || entries === undefined) throw new TypeError('undefined is not iterable');
     for (const entry of entries as Iterable<unknown>) {
       if (++count > MAX_ARRAY_LENGTH) tooLong();
-      if (entry === null || typeof entry !== 'object') throw new TypeError('Each entry must be a [key, value] pair');
+      if (entry === null || typeof entry !== 'object') {
+        throw new TypeError(`Iterator value ${String(entry)} is not an entry object`);
+      }
       assertArrayTextWithinLimit((entry as Record<number, unknown>)[0]);
       const key = String((entry as Record<number, unknown>)[0]);
       if (isBlockedKey(key)) continue;
@@ -221,6 +227,7 @@ const SafeObject = frozenRecord({
   },
   assign(target: unknown, ...sources: unknown[]): unknown {
     // Only data the script owns is written to; a global, a function or a date is not.
+    if (target === null || target === undefined) throw new TypeError('Cannot convert undefined or null to object');
     if (!isScriptData(target) || Object.isFrozen(target)) {
       throw new TypeError('Object.assign needs an object or array the script created as its target');
     }
@@ -281,10 +288,9 @@ function makeArray(args: unknown[]): unknown[] {
 const SafeArray = frozenFunction((...args: unknown[]): unknown[] => makeArray(args), {
   isArray: (value: unknown): boolean => Array.isArray(value),
   of: (...items: unknown[]): unknown[] => [...items],
-  from(source: unknown, map?: unknown): unknown[] {
-    // The engine would call the function for every item and keep the promise it returns.
-    if (map !== undefined) throw new TypeError('Array.from does not take a function in the sandbox');
-    if (source === null || source === undefined) throw new TypeError('Array.from needs a value');
+  from: mapsItems((source: unknown, callback?: unknown): unknown[] => {
+    if (callback !== undefined) throw new TypeError(`${valueText(callback)} is not a function`);
+    if (source === null || source === undefined) throw new TypeError(notIterableText(source));
     const result: unknown[] = [];
     if (typeof (source as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function') {
       for (const item of source as Iterable<unknown>) {
@@ -293,11 +299,8 @@ const SafeArray = frozenFunction((...args: unknown[]): unknown[] => makeArray(ar
       }
       return result;
     }
-    // An array-like: `{ length: n }`
-    const length = checkedLength((source as { length?: unknown }).length ?? 0);
-    for (let index = 0; index < length; index++) result.push((source as Record<number, unknown>)[index]);
-    return result;
-  },
+    return arrayLikeItems(source);
+  }),
 });
 
 // `Array(a, b)`, `Array.of`, `Array.from` and `Array.isArray` keep the arrays they are given.
