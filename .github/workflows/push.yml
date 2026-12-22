@@ -96,6 +96,8 @@ jobs:
 
       - name: Test libraries
         id: test
+        # `shell: bash` sets pipefail: without it the step has the status of `tee`, which is always 0.
+        shell: bash
         run: npx nx affected -t test --passWithNoTests 2>&1 | tee test-output.txt
         continue-on-error: true
 
