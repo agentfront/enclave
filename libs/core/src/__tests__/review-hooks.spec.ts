@@ -247,30 +247,6 @@ describe.each(PATHS)('review hooks on the %s', (_path, create) => {
     expect(result.error?.message).toBe('Review failed: The review hook did not answer within 30 ms');
   });
 
-  it('starts no handler when pre allows the call after the deadline', async () => {
-    const handler = recordingHandler();
-    let answered: () => void = () => undefined;
-    const lateAnswer = new Promise<void>((resolve) => {
-      answered = resolve;
-    });
-    const review: ReviewOptions = {
-      pre: async (input) => {
-        if (input.phase === 'script') return allow();
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        answered();
-        return allow();
-      },
-    };
-
-    const result = await runner({ review, timeout: 400 }).run("return await callTool('echo', {});", handler);
-    await lateAnswer;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-
-    expect(result.success).toBe(false);
-    expect(result.error?.message).toMatch(/Execution aborted|timed out/);
-    expect(handler).not.toHaveBeenCalled();
-  });
-
   it('ends the run before its first statement when pre fails on the script', async () => {
     const handler = recordingHandler();
     const pre = (): ReviewDecision => {
@@ -391,6 +367,60 @@ describe.each(PATHS)('review hooks on the %s', (_path, create) => {
     await expect(runner({ review: {} }).run('return 1;', undefined, { reviewContext: 'a' as never })).rejects.toThrow(
       'reviewContext must be an object',
     );
+  });
+});
+
+describe('a call that pre allows after the deadline', () => {
+  const directBridge = { mode: 'direct', acknowledgeInsecureDirect: true } as const;
+  const engines: Array<[string, RegExp, (options: RunnerOptions) => ReviewedRunner]> = [
+    ['double VM', /^Execution aborted$/, (options) => new Enclave(options)],
+    [
+      'double VM in direct mode',
+      /^Execution aborted$/,
+      (options) => new Enclave({ ...options, toolBridge: directBridge }),
+    ],
+    ['single VM', /^Execution aborted$/, (options) => new Enclave({ ...options, doubleVm: { enabled: false } })],
+    [
+      'interpreter adapter',
+      /^Execution aborted$/,
+      (options) => new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() }),
+    ],
+    [
+      'portable runner',
+      /timed out/,
+      (options) => new AgentScriptRunner({ ...options, hostFunctions: {}, maxHostFunctionCalls: 10 }),
+    ],
+  ];
+
+  it.each(engines)('is refused on the %s, and its handler does not start', async (_engine, message, create) => {
+    const handler = recordingHandler();
+    const answers: Array<Promise<unknown>> = [];
+    const review: ReviewOptions = {
+      pre: async (input) => {
+        if (input.phase === 'call') {
+          const answer = new Promise((resolve) => setTimeout(resolve, 600));
+          answers.push(answer);
+          await answer;
+        }
+        return allow();
+      },
+    };
+    const runner = create({ review, maxToolCalls: 10, timeout: 400 });
+
+    const results = await Promise.all([
+      runner.run("return await callTool('echo', {});", handler),
+      runner.run("return await callTool('echo', {}, { throwOnError: false });", handler),
+    ]);
+    await Promise.all(answers);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    runner.dispose();
+
+    for (const result of results) {
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toMatch(message);
+    }
+    expect(answers).toHaveLength(2);
+    expect(handler).not.toHaveBeenCalled();
   });
 });
 

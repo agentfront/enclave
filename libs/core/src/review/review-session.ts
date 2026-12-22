@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { analyzeScript, type ScriptAnalysis, type ScriptAnalysisOptions } from '../analysis/script-analysis';
 import { assertIntegerOption, MAX_TIMEOUT_MS } from '../enclave-options';
+import { ExecutionAbortedError } from '../execution-deadline';
 import type { ExecutionError, ExecutionResult, ExecutionStats, ToolHandler } from '../types';
 import {
   REVIEW_ERROR_CODES,
@@ -142,13 +143,6 @@ function refusalError(target: ReviewTarget, refusal: Refusal): Error {
   return error;
 }
 
-function abortError(): Error {
-  const error = new Error('Execution aborted') as Error & { code?: string };
-  error.name = 'AbortError';
-  error.code = 'EXECUTION_ABORTED';
-  return error;
-}
-
 function pending(): Promise<never> {
   return new Promise<never>(() => undefined);
 }
@@ -228,7 +222,7 @@ export class ReviewSession {
           return pending();
         }
         if (decision.decision !== 'allow') throw refusalError(target, decision);
-        if (isAborted()) throw abortError();
+        if (isAborted()) throw new ExecutionAbortedError();
       }
       const result = await handler(toolName, args, call);
       const post = this.options.post;
