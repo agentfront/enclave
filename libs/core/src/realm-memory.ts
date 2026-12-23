@@ -7,9 +7,10 @@
  * dozen doublings are enough to exhaust the host's heap.
  *
  * The other methods that make text are counted here too: `split` by the elements it makes, and
- * `replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`,
- * `encodeURIComponent` and `escape` by the chars they add to their input. Of all but `normalize`
- * and the case conversions, a result that could pass the limit is measured before it is made.
+ * `replace`, `replaceAll`, `concat`, `normalize`, the case conversions, the HTML methods (`link`,
+ * `anchor`, `big`, ...), `encodeURI`, `encodeURIComponent` and `escape` by the chars they add to
+ * their input. Of all but `normalize`, the case conversions and the HTML methods, a result that
+ * could pass the limit is measured before it is made.
  * `String.raw` is counted by the text it makes, `match` with a global pattern by its matches.
  *
  * The source below is evaluated in the script's realm, after the string patches, while the
@@ -1568,8 +1569,12 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       };
     });
 
-    // normalize and the case conversions can write several chars for one: what they add is charged
-    var converting = ['normalize', 'toUpperCase', 'toLowerCase', 'toLocaleUpperCase', 'toLocaleLowerCase'];
+    // normalize and the case conversions can write several chars for one, and the HTML methods put a
+    // tag around the text: what they add is charged
+    var converting = [
+      'normalize', 'toUpperCase', 'toLowerCase', 'toLocaleUpperCase', 'toLocaleLowerCase',
+      'anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsize', 'italics', 'link', 'small', 'strike', 'sub', 'sup'
+    ];
     for (var c = 0; c < converting.length; c++) {
       (function (name) {
         patch(stringProto, name, function (previous) {
