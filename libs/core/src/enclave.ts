@@ -52,6 +52,7 @@ import type {
   ExecutionContext,
   ExecutionStats,
   SandboxAdapter,
+  HostToolHandler,
   ToolHandler,
   ToolResultOrder,
   SecurityLevel,
@@ -76,12 +77,14 @@ import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
 import { DisposedBeforeStartError, disposedBeforeStart, refuseWhenDisposed } from './disposal';
 import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native-adapters';
-import { normalizeEnclaveOptions } from './enclave-options';
+import { assertRunToolHandler, normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
 import { refuseDynamicImport } from './dynamic-import';
 import { separateAsyncContexts } from './async-context';
 import { ARRAY_ELEMENT_BYTES } from './realm-memory';
 import { hostClockReaders } from './realm-clock';
+import { assertCallableDetectors, serializePatterns } from './double-vm/suspicious-patterns';
+import { OperationPolicy, operationPolicyOf, withOperationPolicy, type OperationPolicyRules } from './operation-policy';
 import { numberToolCalls } from './tool-call-order';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCallOptions } from './replayed-calls';
 import type { RefusedCall } from './refused-call';
@@ -319,6 +322,8 @@ export class Enclave {
    * ./disposal): an enclave can be used again after `dispose()`, so there is no permanent mark.
    */
   private disposals = 0;
+  /** The tool policy, where the double VM does not apply it (see ./operation-policy) */
+  private readonly hostPolicy?: OperationPolicyRules;
 
   constructor(rawOptions: CreateEnclaveOptions = {}) {
     // Every scalar option has its documented type and range, or the constructor refuses it; and
@@ -559,12 +564,18 @@ export class Enclave {
     }
 
     // Build double VM config (default enabled for all adapters)
-    this.doubleVmConfig = this.buildDoubleVmConfig(options.doubleVm);
+    this.doubleVmConfig = this.buildDoubleVmConfig(options.doubleVm, options.sandboxAdapter !== undefined);
 
     if (options.sandboxAdapter !== undefined && !isSandboxAdapter(options.sandboxAdapter)) {
       throw new TypeError('sandboxAdapter must have execute(code, context) and dispose() methods');
     }
     this.sandboxAdapter = options.sandboxAdapter;
+
+    // The double VM applies the tool policy in its parent VM. Where it does not run the scripts
+    // (another adapter does, or it is off), the enclave applies what the host set of it.
+    if (this.sandboxAdapter || !this.doubleVmConfig.enabled) {
+      this.hostPolicy = operationPolicyOf(options.doubleVm?.parentValidation);
+    }
 
     // Adapter will be lazy-loaded based on config.adapter
   }
@@ -574,20 +585,26 @@ export class Enclave {
    *
    * Merges user options with defaults, handling nested validation config.
    */
-  private buildDoubleVmConfig(options?: PartialDoubleVmConfig): DoubleVmConfig {
+  private buildDoubleVmConfig(options: PartialDoubleVmConfig | undefined, hasAdapter: boolean): DoubleVmConfig {
     if (!options) {
       return { ...DEFAULT_DOUBLE_VM_CONFIG };
     }
 
+    const enabled = options.enabled ?? DEFAULT_DOUBLE_VM_CONFIG.enabled;
+    // A detector that cannot be used is refused here, not at the first run
+    const detectors = [...(options.parentValidation?.suspiciousPatterns ?? [])];
+    if (enabled && !hasAdapter) serializePatterns(detectors);
+    else assertCallableDetectors(detectors);
+
     return {
-      enabled: options.enabled ?? DEFAULT_DOUBLE_VM_CONFIG.enabled,
+      enabled,
       parentTimeoutBuffer: options.parentTimeoutBuffer ?? DEFAULT_DOUBLE_VM_CONFIG.parentTimeoutBuffer,
       parentValidation: {
         ...DEFAULT_DOUBLE_VM_CONFIG.parentValidation,
         ...options.parentValidation,
         // User-provided custom patterns (default patterns from DEFAULT_SUSPICIOUS_PATTERNS
         // are automatically added by DoubleVmWrapper during bootstrap)
-        suspiciousPatterns: [...(options.parentValidation?.suspiciousPatterns ?? [])],
+        suspiciousPatterns: detectors,
       },
     };
   }
@@ -619,6 +636,7 @@ export class Enclave {
   ): Promise<ExecutionResult<T>> {
     const disposalsBefore = this.disposals;
     const isDisposed = (): boolean => this.disposals !== disposalsBefore;
+    assertRunToolHandler(toolHandler);
     if (
       options.maxToolResultBytes !== undefined &&
       (typeof options.maxToolResultBytes !== 'number' ||
@@ -967,6 +985,19 @@ export class Enclave {
       // can leave work behind (a tool call it did not await, a `then` on one): when that wakes up
       // it finds every tool call and host function refused, and its console lines are dropped.
       let returned = false;
+      const policy =
+        this.hostPolicy &&
+        new OperationPolicy(this.hostPolicy, onRefusedCall, options.replayedCalls, options.replayedCallsResumeAtMs);
+      // What a tool call passes on its way to the handler; a call the policy refuses has no number
+      const policed = (handler: ToolHandler): HostToolHandler => {
+        const numbered = numberToolCalls(
+          trackToolCalls(
+            review?.wrapToolHandler(refuseWhenDisposed(handler, isDisposed), () => context.aborted) ?? handler,
+            hostActivity,
+          ),
+        );
+        return policy ? withOperationPolicy(numbered, policy) : numbered;
+      };
       const hostConsoleHandler = this.consoleHandler;
       const context: ExecutionContext = {
         config: this.config,
@@ -979,18 +1010,14 @@ export class Enclave {
           abortRequested = value;
         },
         isDisposed,
-        toolHandler: hostToolHandler
-          ? refuseWhenDisposed(
-              numberToolCalls(
-                trackToolCalls(
-                  review?.wrapToolHandler(refuseWhenDisposed(hostToolHandler, isDisposed), () => context.aborted) ??
-                    hostToolHandler,
-                  hostActivity,
-                ),
-              ),
-              isDisposed,
-            )
-          : undefined,
+        toolHandler: hostToolHandler ? refuseWhenDisposed(policed(hostToolHandler), isDisposed) : undefined,
+        beforeGlobalCall:
+          policy && this.hostPolicy?.maxOperationsPerSecond !== undefined
+            ? () => {
+                policy.globalCall();
+                return true;
+              }
+            : undefined,
         toolResultOrder: this.toolResultOrder,
         ...hostClockReaders(this.hostClock, {
           inHostContext: asyncContexts.inHostContext,

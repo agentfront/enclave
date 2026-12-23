@@ -48,7 +48,7 @@ import { createHostToolBridge, encodeToolBridgeFailure, encodeToolBridgeRequest 
 import { serializePatterns } from '../../double-vm/suspicious-patterns';
 import type { DoubleVmConfig } from '../../double-vm/types';
 import { DEFAULT_DOUBLE_VM_CONFIG } from '../../types';
-import { MAX_TIMEOUT_MS } from '../../enclave-options';
+import { assertPolicyListOptions, MAX_TIMEOUT_MS } from '../../enclave-options';
 import { ReplayedCallCursor } from '../../replayed-calls';
 
 /**
@@ -57,6 +57,7 @@ import { ReplayedCallCursor } from '../../replayed-calls';
  */
 function serializeDoubleVmConfig(config: DoubleVmConfig): SerializedDoubleVmConfig {
   const validation = config.parentValidation;
+  assertPolicyListOptions(validation);
   return {
     enabled: config.enabled,
     parentTimeoutBuffer: config.parentTimeoutBuffer,
@@ -73,7 +74,8 @@ function serializeDoubleVmConfig(config: DoubleVmConfig): SerializedDoubleVmConf
       blockSuspiciousSequences: validation.blockSuspiciousSequences,
       rapidEnumerationThreshold: validation.rapidEnumerationThreshold,
       rapidEnumerationOverrides: { ...validation.rapidEnumerationOverrides },
-      suspiciousPatterns: serializePatterns(validation.suspiciousPatterns ?? []),
+      // Without the double VM no worker has a parent VM to carry them into
+      suspiciousPatterns: config.enabled ? serializePatterns(validation.suspiciousPatterns ?? []) : [],
     },
   };
 }

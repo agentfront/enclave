@@ -121,7 +121,7 @@ interface EnclaveRunOptions {
 
 **Parameters:**
 - `code` - The script to execute, at most 5,242,880 characters
-- `toolHandler` - Optional tool handler for this run; replaces the one from the constructor
+- `toolHandler` - Optional tool handler for this run; replaces the one from the constructor. Anything else than a function rejects with a `TypeError`: limits are options of the constructor
 - `options.onToolBridgeFailure` - Optional observer called when a successful tool result is refused by the bridge before it reaches the script. An error thrown by the observer does not change the bridge result.
 - `options.maxToolResultBytes` - Optional limit on the JSON bytes of a sanitized tool result before sidecar storage. A larger result fails its tool call.
 - `options.reviewContext` - Optional object passed to every review hook of this run as `input.context` (with the `review` option)

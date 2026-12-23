@@ -155,7 +155,7 @@ interface CreateEnclaveOptions {
   secureProxyConfig?: Partial<SecureProxyLevelConfig>; // Override the membrane settings of the level
 
   // Where the sandbox runs
-  adapter?: 'vm' | 'worker_threads'; // In this process (default) or in a pool of worker threads ('isolated-vm' is reserved, not implemented)
+  adapter?: 'vm' | 'worker_threads'; // In this process (default) or in a pool of worker threads ('isolated-vm' is reserved and refused)
   workerPoolConfig?: Partial<WorkerPoolConfig>;
   sandboxAdapter?: SandboxAdapter; // An adapter of your own
 
@@ -207,7 +207,9 @@ The constructor checks its options and throws a `TypeError` for a value outside 
 
 - A limit is a finite integer in its range: `timeout` from 1 to 2147483647 (the longest delay a timer holds); `maxIterations`, `maxSanitizeDepth` and `maxSanitizeProperties` at least 1; `maxToolCalls`, `maxConsoleCalls`, `maxConsoleOutputBytes`, `maxGlobalFunctionCalls` and `memoryLimit` at least 0. `Infinity`, `NaN` and a value of another type (a numeric string, `null`) are refused. The one exception is `toolCallGraceMs`, a number of at least 0 for which `Infinity` means "wait without limit".
 - A switch is a boolean: `validate`, `transform`, `sanitizeStackTraces`, `allowFunctionsInGlobals`, `allowBuiltins`, `doubleVm.enabled`, and the switches of `secureProxyConfig` and `doubleVm.parentValidation`.
-- `securityLevel` is one of the four levels.
+- `securityLevel` is one of the four levels, and `adapter` is `'vm'` or `'worker_threads'`.
+- `doubleVm.parentValidation.allowedOperationPattern` is a `RegExp`; a pattern given as text is refused. `blockedOperationPatterns` is a list of `RegExp`, and `suspiciousPatterns` a list of detectors with a `detect` function.
+- The second argument of `run()` is a tool handler: anything else than a function rejects with a `TypeError`.
 - `validate: false` and `transform: false` each print a `console.warn` once per process, at the first construction that sets them, naming what the option turns off. Run code you do not trust with both on.
 - An option passed as `undefined` is an option that was not set: it has its default, which is the security level's value where the level sets one. A wrapper can forward `{ maxIterations: opts.maxIterations }` whether or not its caller set it.
 
@@ -525,7 +527,7 @@ Every call from the script into a function from `globals` (including functions n
 
 - it is refused once the execution is aborted, and counts toward `maxGlobalFunctionCalls` (default: 10 × `maxToolCalls`), not toward `maxToolCalls`;
 - its arguments are copied into plain host data first, the way tool arguments are: the function receives null-prototype objects, arrays, primitives and `Date`s, never a live script value, and a call that passes a function or a symbol is refused. The script's `this` is not passed either;
-- in the double VM (the default) it shares the operation rate limit (`doubleVm.parentValidation.maxOperationsPerSecond`) with tool calls;
+- it shares the operation rate limit (`doubleVm.parentValidation.maxOperationsPerSecond`) with tool calls: in the double VM (the default) always, in the single VM and with the `InterpreterAdapter` when you set the limit;
 - its return value is sanitized like a tool result: the script receives a plain-data copy, and a value containing functions or symbols, or exceeding the sanitize depth/size limits, is refused;
 - an error it throws reaches the script as a plain error without the host stack;
 - calling it with `new` is refused.
@@ -820,7 +822,7 @@ const enclave = new Enclave({
 
 | Option                      | Type                    | Default | Description                                         |
 | --------------------------- | ----------------------- | ------- | --------------------------------------------------- |
-| `validateOperationNames`    | `boolean`               | `true`  | Enable operation name validation                    |
+| `validateOperationNames`    | `boolean`               | `true`  | Check names against `allowedOperationPattern`       |
 | `allowedOperationPattern`   | `RegExp`                | -       | Allowlist pattern for operation names               |
 | `blockedOperationPatterns`  | `RegExp[]`              | -       | Blocklist patterns for operation names              |
 | `maxOperationsPerSecond`    | `number`                | `100`   | Rate limit for operations per second                |
@@ -828,6 +830,8 @@ const enclave = new Enclave({
 | `rapidEnumerationThreshold` | `number`                | `30`    | Max same-operation calls in 5 seconds               |
 | `rapidEnumerationOverrides` | `Record<string,number>` | `{}`    | Per-operation thresholds (overrides default)        |
 | `suspiciousPatterns`        | `SuspiciousPattern[]`   | `[]`    | Custom pattern detectors, next to the built-in ones |
+
+With a `sandboxAdapter`, and with `doubleVm: { enabled: false }`, there is no parent VM: the enclave applies the members you set itself, in front of the tool handler and without the defaults above. The built-in patterns and the threshold of 30 then apply with `blockSuspiciousSequences: true`, and `rapidEnumerationThreshold: N` lets N calls pass, where the parent VM lets one more pass.
 
 ### Built-in Suspicious Patterns
 
@@ -865,6 +869,8 @@ const enclave = new Enclave({
   },
 });
 ```
+
+An entry of the history is `{ operationName, timestamp, argKeys }`. The detector is carried into the parent VM as the text of its function: it can use its three parameters and the built-ins, and nothing of the code around it. A function that cannot be carried over (a generator, one with `await`, a bound function) is refused by the constructor. A detector that throws refuses the call. Without a parent VM the detector is called in your process, as the function it is; the constructor then refuses an async function, a generator and a class.
 
 ## Script Analysis
 

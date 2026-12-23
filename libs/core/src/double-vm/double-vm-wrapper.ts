@@ -27,6 +27,7 @@ import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createConsoleSink } from '../console-handler';
 import { hasHostStackReserve } from '../stack-reserve';
+import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
 import { guardSandboxRejections } from '../sandbox-rejections';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
@@ -85,7 +86,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
     private readonly config: DoubleVmConfig,
     private readonly securityLevel: SecurityLevel,
     private readonly serializedCustomPatterns?: readonly SerializableSuspiciousPattern[],
-  ) {}
+  ) {
+    assertPolicyListOptions(config.parentValidation);
+  }
 
   /**
    * Execute code in the double VM structure

@@ -534,7 +534,7 @@ export interface EnclaveConfig {
    *   the engine enforces (`workerPoolConfig.memoryLimitPerWorker`) and a hard stop: a script
    *   that does not end is terminated with its worker. Custom globals reach a worker as JSON
    *   data, so functions in `globals` are not available there.
-   * - `'isolated-vm'`: reserved, not implemented.
+   * - `'isolated-vm'`: reserved, not implemented: the constructor refuses it.
    *
    * To run scripts with an adapter of your own, pass `sandboxAdapter`.
    * Default: 'vm'
@@ -1321,7 +1321,8 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    *
    * The enclave still validates and transforms every script first, but isolation is then the
    * adapter's job: it receives the transformed code and the `ExecutionContext` (limits, tool
-   * handler, stats, abort signal) and must enforce them. The caller owns the adapter:
+   * handler, stats, abort signal) and must enforce them. The members of `doubleVm.parentValidation`
+   * that are set are applied by the enclave, in front of the tool handler. The caller owns the adapter:
    * `Enclave.dispose()` does not dispose it, so one adapter can serve several enclaves.
    *
    * @example
@@ -1381,7 +1382,8 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    *   },
    * });
    *
-   * // SECURITY WARNING: Disable (not recommended for production)
+   * // SECURITY WARNING: Disable (not recommended for production). The members of
+   * // `parentValidation` that are set still apply, without the defaults of the double VM.
    * const enclave = new Enclave({
    *   doubleVm: { enabled: false },
    * });

@@ -72,9 +72,7 @@ export async function createNativeSandboxAdapter({
       break;
     }
 
-    case 'isolated-vm':
-      throw new Error('isolated-vm adapter not yet implemented');
-
+    // The constructor accepts no other name (see ./enclave-options)
     default:
       throw new Error(`Unknown adapter: ${adapter}`);
   }

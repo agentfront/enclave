@@ -86,6 +86,81 @@ export function assertSecurityLevel(value: unknown): asserts value is SecurityLe
   }
 }
 
+/**
+ * Whether `value` is a pattern for operation names. The policy is applied with a copy made from
+ * its `source` and `flags`, so that is what is asked for: a RegExp of another realm has them, a
+ * pattern given as text and what JSON leaves of a RegExp (`{}`) do not.
+ */
+function isPattern(value: unknown): boolean {
+  const { source, flags } = (value ?? {}) as { source?: unknown; flags?: unknown };
+  if (typeof source !== 'string' || source === '' || (flags !== undefined && typeof flags !== 'string')) return false;
+  try {
+    RegExp(source, flags);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The members of `doubleVm.parentValidation` that are patterns or lists: the two name patterns and
+ * the custom detectors. `undefined` and `null` are a member that was not set.
+ *
+ * @throws TypeError that names the member, and the entry of a list, that is not one
+ */
+export function assertPolicyListOptions(validation: {
+  allowedOperationPattern?: unknown;
+  blockedOperationPatterns?: unknown;
+  suspiciousPatterns?: unknown;
+}): void {
+  const { allowedOperationPattern: allowed, blockedOperationPatterns: blocked, suspiciousPatterns } = validation;
+  if (allowed !== undefined && allowed !== null && !isPattern(allowed)) {
+    throw new TypeError(`doubleVm.parentValidation.allowedOperationPattern must be a RegExp, got ${describe(allowed)}`);
+  }
+  if (blocked !== undefined && blocked !== null) {
+    if (!Array.isArray(blocked)) {
+      throw new TypeError(
+        `doubleVm.parentValidation.blockedOperationPatterns must be a list of RegExp, got ${describe(blocked)}`,
+      );
+    }
+    // By index: `forEach` and `some` pass over a hole of the list
+    for (let index = 0; index < blocked.length; index++) {
+      if (!isPattern(blocked[index])) {
+        throw new TypeError(
+          `doubleVm.parentValidation.blockedOperationPatterns[${index}] must be a RegExp, got ${describe(blocked[index])}`,
+        );
+      }
+    }
+  }
+  if (suspiciousPatterns !== undefined && suspiciousPatterns !== null) {
+    if (!Array.isArray(suspiciousPatterns)) {
+      throw new TypeError(
+        `doubleVm.parentValidation.suspiciousPatterns must be a list of detectors, got ${describe(suspiciousPatterns)}`,
+      );
+    }
+    for (let index = 0; index < suspiciousPatterns.length; index++) {
+      const entry = suspiciousPatterns[index] as { detect?: unknown } | null | undefined;
+      if (typeof entry?.detect !== 'function') {
+        throw new TypeError(
+          `doubleVm.parentValidation.suspiciousPatterns[${index}] must have a detect function, got ${
+            isPlainRecord(entry) ? `${describe(entry.detect)} as detect` : describe(entry)
+          }`,
+        );
+      }
+    }
+  }
+}
+
+/** @throws TypeError unless `handler` is a function, or absent */
+export function assertRunToolHandler(handler: unknown): void {
+  if (handler && typeof handler !== 'function') {
+    throw new TypeError(
+      `The second argument of run() is the tool handler and must be a function, got ${describe(handler)}: ` +
+        'limits belong in the options of the constructor, the options of one run in the third argument',
+    );
+  }
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -154,15 +229,19 @@ const PARENT_VALIDATION_BOOLEANS = ['validateOperationNames', 'blockSuspiciousSe
 
 const TOOL_RESULT_ORDERS = ['completion', 'call'] as const;
 
+/** The sandboxes there are. `isolated-vm`, which the type reserves, is not one of them yet. */
+const ADAPTERS = ['vm', 'worker_threads'] as const;
+
 const FUNCTION_OPTIONS = ['clock', 'random'] as const;
 
 /**
  * Check the options of an `Enclave` and return them without the keys that are `undefined`
  * (nested: `secureProxyConfig`, `toolBridge`, `doubleVm` and its `parentValidation`).
  *
- * Only the scalar options, `clock` and `random` are checked here. Handlers, globals, tool
- * namespaces, adapters, `maxGlobalFunctionCalls`, `toolCallGraceMs` and the tool bridge's mode
- * and payload size have their own checks in the constructor.
+ * Only the scalar options, `adapter`, `clock`, `random` and the tool policy are checked here.
+ * Handlers, globals, tool namespaces, `sandboxAdapter`, `maxGlobalFunctionCalls`,
+ * `toolCallGraceMs` and the tool bridge's mode and payload size have their own checks in the
+ * constructor.
  *
  * @throws TypeError when an option has a value outside its documented type or range
  */
@@ -188,6 +267,19 @@ export function normalizeEnclaveOptions(options: CreateEnclaveOptions): CreateEn
   if (result.toolResultOrder !== undefined && !isOneOf(TOOL_RESULT_ORDERS, result.toolResultOrder)) {
     throw new TypeError(
       `toolResultOrder must be one of ${TOOL_RESULT_ORDERS.join(', ')}, got ${describe(result.toolResultOrder)}`,
+    );
+  }
+
+  // Checked whichever sandbox runs the scripts in the end
+  if (result.adapter !== undefined && !isOneOf(ADAPTERS, result.adapter)) {
+    throw new TypeError(
+      (result.adapter as unknown) === 'isolated-vm'
+        ? `adapter 'isolated-vm' is reserved and not implemented yet: use 'vm' or 'worker_threads'`
+        : `adapter must be one of ${ADAPTERS.join(', ')}, got ${
+            typeof result.adapter === 'string'
+              ? JSON.stringify((result.adapter as string).slice(0, 40))
+              : describe(result.adapter)
+          }`,
     );
   }
 
@@ -270,6 +362,7 @@ export function normalizeEnclaveOptions(options: CreateEnclaveOptions): CreateEn
           assertBooleanOption(`doubleVm.parentValidation.${name}`, validation[name]);
         }
       }
+      assertPolicyListOptions(validation);
       if (validation['maxOperationsPerSecond'] !== undefined) {
         assertFiniteNumberOption(
           'doubleVm.parentValidation.maxOperationsPerSecond',

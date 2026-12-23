@@ -279,6 +279,8 @@ const enclave = new Enclave({
 });
 ```
 
+A detector is carried into the parent VM as the text of its function, so it uses its three parameters and nothing of the code around it. An entry of `history` is `{ operationName, timestamp, argKeys }`. A detector that throws refuses the call. With a `sandboxAdapter` or `doubleVm: { enabled: false }` the enclave applies the members of `parentValidation` you set in your own process. See [Detection Pattern Interface](/core-libraries/enclave-vm/double-vm#detection-pattern-interface).
+
 ---
 
 ## AI Scoring Gate

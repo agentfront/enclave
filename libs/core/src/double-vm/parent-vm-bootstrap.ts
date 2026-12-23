@@ -702,9 +702,8 @@ function generatePatternDetectorsCode(patterns: SerializableSuspiciousPattern[])
       (p) => `{
     id: ${JSON.stringify(p.id)},
     description: ${JSON.stringify(p.description)},
-    detect: function(operationName, args, history) {
-      ${p.detectBody}
-    }
+    detect: (${p.detect}
+    )
   }`,
     )
     .join(',\n    ');
@@ -1501,14 +1500,17 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return e && e[SAFE_ERROR_MARKER] === true;
   }
 
-  // Validation configuration
-  const validationConfig = ${JSON.stringify({
-    validateOperationNames: validationConfig.validateOperationNames,
-    maxOperationsPerSecond: validationConfig.maxOperationsPerSecond,
-    blockSuspiciousSequences: validationConfig.blockSuspiciousSequences,
-    rapidEnumerationThreshold: validationConfig.rapidEnumerationThreshold,
-    rapidEnumerationOverrides: validationConfig.rapidEnumerationOverrides,
-  })};
+  // Validation configuration. Parsed, not written as a literal: an override is a key of its own
+  // whatever the operation is called.
+  const validationConfig = JSON.parse(${JSON.stringify(
+    JSON.stringify({
+      validateOperationNames: validationConfig.validateOperationNames,
+      maxOperationsPerSecond: validationConfig.maxOperationsPerSecond,
+      blockSuspiciousSequences: validationConfig.blockSuspiciousSequences,
+      rapidEnumerationThreshold: validationConfig.rapidEnumerationThreshold,
+      rapidEnumerationOverrides: validationConfig.rapidEnumerationOverrides,
+    }),
+  )});
   ${patternReconstructCode}
 
   // Suspicious pattern detectors
@@ -2779,17 +2781,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       }
     }
 
-    // Suspicious sequence detection
-    // NOTE: User-provided pattern functions can throw; those errors are intentionally ignored to avoid
-    // breaking the sandbox due to a buggy detector. If a detector returns true, we always fail closed.
+    // Suspicious sequence detection. A detector that throws refuses the call, and the refusal
+    // names it.
     if (validationConfig.blockSuspiciousSequences && !replayed) {
       for (var j = 0; j < suspiciousPatterns.length; j++) {
         var pattern = suspiciousPatterns[j];
-        var detected = false;
+        var detected;
         try {
           detected = !!pattern.detect(operationName, args, operationHistory);
         } catch (e) {
-          detected = false;
+          throw refuseToolCall('SUSPICIOUS_SEQUENCE', operationName, 'Suspicious pattern detector failed: ' + pattern.description + ' [' + pattern.id + ']', pattern.id);
         }
         if (detected) {
           throw refuseToolCall('SUSPICIOUS_SEQUENCE', operationName, 'Suspicious pattern detected: ' + pattern.description + ' [' + pattern.id + ']', pattern.id);
