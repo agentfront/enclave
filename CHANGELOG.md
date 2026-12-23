@@ -19,6 +19,13 @@ For detailed changes to individual packages, see their respective changelogs:
 - `@enclave-vm/core`: the tool policy in `doubleVm.parentValidation` is changed, and a tool call can be refused that was not before: compare the policy you set with the double VM page of the docs. Options of a wrong type are refused with an error that names the option. `libs/core/CHANGELOG.md` has the list.
 - `@enclave-vm/core`: a `customAnalyzer` has 5 seconds to answer (`scoringGate.localLlm.timeoutMs`), and `scoringGate.scoring` takes precedence over `scorer`.
 - `@enclave-vm/browser`: members of `doubleIframe.parentValidation` and `secureProxyConfig` that are `undefined` or `null` keep their defaults. The constructor refuses, by name, patterns that are not a `RegExp`, a rate that is not a finite number, thresholds and overrides that are not an integer of at least 1, and `customSerializablePatterns` entries without a `detectBody`.
+- `@enclave-vm/core`: the accounting of `memoryLimit` is changed. A script that did not reach its limit before can reach it, also with the default of 1 MB: raise the limit where that is intended. "Memory Tracking" and "The Interpreter Adapter" in the configuration docs describe the accounting.
+- `@enclave-vm/core` and `@enclave-vm/browser`: the accounting of `maxConsoleOutputBytes` is changed. A script that did not reach the limit before can reach it: raise the limit where that is intended. Results of scripts and of tools carry an error as its name and message, whichever realm made it.
+- `@enclave-vm/core`: `@enclave-vm/core/worker` is built like the browser entry, and its build fails on an import of a Node.js built-in.
+- `@enclave-vm/broker`: the accounting of `maxStreamsPerSession` is changed. A session that is close to its limit can reach it: raise the limit where that is intended. The adapter of another framework can implement the new optional `BrokerResponse.isOpen()`, see `libs/broker/README.md`.
+- `@enclave-vm/broker`: the error of a generated OpenAPI tool carries the first 4,096 characters of the upstream's answer; an answer that breaks off keeps the text that was read. `libs/broker/README.md` describes the text.
+- `@enclave-vm/broker`: a successful answer with a JSON content type that is not JSON fails the call with `HTTP <status>: the answer is not valid JSON`. A specification that is not JSON has a fixed error text too.
+- `@enclave-vm/client`: a request that is answered with a redirect ends with `SESSION_ERROR`, also one from http to https. Set `baseUrl` to the address the server is reached at.
 
 ## [2.21.0] - 2026-11-24
 

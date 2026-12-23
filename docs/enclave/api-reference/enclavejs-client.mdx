@@ -45,7 +45,7 @@ interface EnclaveClientConfig {
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `baseUrl` | `string` | Required | Base URL of the broker |
+| `baseUrl` | `string` | Required | Base URL of the broker. The address the broker is reached at: the client does not follow redirects |
 | `headers` | `Record<string, string>` | `undefined` | Headers sent with every request, for example `Authorization` |
 | `timeout` | `number` | `60000` | How long the client waits for the server, in ms. See [Timeouts](#timeouts) |
 | `autoReconnect` | `boolean` | `true` | Reconnect when the connection is lost |
@@ -455,7 +455,7 @@ if (!result.success) {
 | `TIMEOUT` | The broker did not answer, or sent no event, within the time the client waits |
 | `NETWORK_ERROR` | A request failed, or the stream ended before the `final` event |
 | `PARSE_ERROR` | The answer cannot be read: an event longer than `maxEventLength`, an encrypted event, or a response without a body |
-| `SESSION_ERROR` | The broker refused to start the session, the session ID is not valid, or the ID is already running on this client |
+| `SESSION_ERROR` | The broker refused to start the session, the session ID is not valid, the ID is already running on this client, or a request was answered with a redirect |
 | `RECONNECT_FAILED` | The broker refused a reconnection |
 
 ### EnclaveClientError

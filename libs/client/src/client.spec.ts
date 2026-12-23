@@ -1177,6 +1177,63 @@ describe('EnclaveClient', () => {
       expect(mockFetch).toHaveBeenCalledWith('https://api.example.com/sessions/s_a%2Fb%3Fc', expect.any(Object));
     });
 
+    describe('when the server answers with a redirect', () => {
+      const seen: RequestInit[] = [];
+      const answers: Array<[string, () => Response]> = [
+        ['the answer itself', () => new Response(null, { status: 307, headers: { Location: '/api/sessions' } })],
+        // What a browser gives: no status and no address
+        ['an opaque answer', () => ({ type: 'opaqueredirect', status: 0, ok: false, body: null }) as Response],
+      ];
+      const clientFor = (answer: () => Response, isRedirected: (init: RequestInit) => boolean) => {
+        seen.length = 0;
+        const usual = createMockFetch([createSessionInitEvent('s_redirect' as SessionId)]);
+        return new EnclaveClient({
+          baseUrl: 'https://api.example.com',
+          reconnectDelay: 1,
+          fetch: async (input, init) => {
+            seen.push(init ?? {});
+            return isRedirected(init ?? {}) ? answer() : usual(input, init);
+          },
+        });
+      };
+
+      it.each(answers)('should fail the session at once and say what to configure, given %s', async (_name, answer) => {
+        const result = await clientFor(answer, () => true).execute('return 1');
+
+        expect(result.success).toBe(false);
+        expect(result.error?.code).toBe('SESSION_ERROR');
+        expect(result.error?.message).toContain('baseUrl');
+        expect(seen).toHaveLength(1);
+        expect(seen[0].redirect).toBe('manual');
+      });
+
+      it.each(answers)('should not reconnect again, given %s', async (_name, answer) => {
+        const result = await clientFor(answer, ({ method }) => method === 'GET').execute('return 1');
+
+        expect(result.error?.code).toBe('SESSION_ERROR');
+        expect(seen.map(({ method }) => method)).toEqual(['POST', 'GET']);
+      });
+
+      it.each(answers)('should reject getSession, given %s', async (_name, answer) => {
+        await expect(clientFor(answer, () => true).getSession('s_known' as SessionId)).rejects.toMatchObject({
+          code: 'SESSION_ERROR',
+          message: expect.stringContaining('baseUrl'),
+        });
+      });
+
+      it.each(answers)('should report a stop that was not confirmed, given %s', async (_name, answer) => {
+        const onError = jest.fn();
+        let handle: { cancel(): Promise<void> } | undefined;
+        await new Promise<void>((resolve) => {
+          const client = clientFor(answer, ({ method }) => method === 'DELETE');
+          handle = client.executeStream('return 1', { onError, onSessionInit: () => resolve() });
+        });
+        await handle?.cancel();
+
+        expect(onError).toHaveBeenCalledWith('CANCEL_FAILED', expect.stringContaining('redirect'));
+      });
+    });
+
     it('should use custom reconnect settings', async () => {
       const mockFetch = jest
         .fn()

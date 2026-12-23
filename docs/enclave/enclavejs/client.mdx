@@ -329,7 +329,7 @@ if (!result.success) {
 | `TIMEOUT` | The broker did not answer, or sent no event, within the time the client waits |
 | `NETWORK_ERROR` | A request failed, or the stream ended before the session was complete |
 | `PARSE_ERROR` | The answer cannot be read: an event longer than `maxEventLength`, an encrypted event, or a response without a body |
-| `SESSION_ERROR` | The broker refused to start the session, the session ID is not valid, or the ID is already running on this client |
+| `SESSION_ERROR` | The broker refused to start the session, the session ID is not valid, the ID is already running on this client, or a request was answered with a redirect |
 | `RECONNECT_FAILED` | The broker refused a reconnection |
 
 ### Session Lookup
@@ -430,6 +430,8 @@ const client = new EnclaveClient({
 ```
 
 Where there is no global `fetch`, the `fetch` option is required. The implementation has to return a standard `Response`: the client reads the events from its `body` stream.
+
+The client calls `fetch` with `redirect: 'manual'` and does not follow redirects: an answer that is a redirect ends the request with `SESSION_ERROR`. Set `baseUrl` to the address the broker is reached at.
 
 ## TypeScript Types
 
