@@ -67,7 +67,7 @@
  * @packageDocumentation
  */
 
-import { numericLiteral } from './enclave-options';
+import { booleanLiteral, numericLiteral } from './enclave-options';
 
 /** Bytes an array element is counted as. */
 export const ARRAY_ELEMENT_BYTES = 8;
@@ -98,11 +98,19 @@ export const ARRAY_SLOT_FN = '__safe_slot';
  * method of the realm that cannot be replaced any more): the realm is then not set up, and no
  * script runs in it with a part of the checks off.
  *
+ * With `setConstructor`, `constructor` of the realm's arrays names the stand-in for `Array` that
+ * a script has. It is a switch of its own because it has a price. The built-ins read that property
+ * for the kind of their result, and the engine leaves the read out as long as no realm of the
+ * thread has written the property. Once one has, `slice`, `map`, `filter` and `splice` take the
+ * engine's general path for every array of the thread, the host's included, for as long as the
+ * thread lives. Without a limit it has no effect.
+ *
  * @param memoryLimit The execution's memory limit in bytes, 0 for none
+ * @param setConstructor Whether `constructor` of an array names the stand-in for `Array`
  */
-export function realmArrayAccountingSource(memoryLimit: number): string {
+export function realmArrayAccountingSource(memoryLimit: number, setConstructor = false): string {
   return `
-(function (memoryLimit, track) {
+(function (memoryLimit, setConstructor, track) {
   'use strict';
   // Everything the patched functions use is taken now: none of it is looked up again on an
   // object a script can write to.
@@ -112,6 +120,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
   var objectCreate = Object.create;
   var ObjectCtor = Object;
   var construct = Reflect.construct;
+  var reflectGet = Reflect.get;
   var ownKeys = Reflect.ownKeys;
   var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   var ProxyCtor = typeof Proxy === 'function' ? Proxy : undefined;
@@ -907,8 +916,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
     // Array(n) and new Array(n) make n slots: checked and charged like every other way to get
     // them. The global is put behind a proxy for that (made here, while the realm still has
-    // the means), so it holds for every way to call it; \`Array.prototype.constructor\` stays the
-    // built-in, which the results of the built-ins are made with.
+    // the means), so it holds for every way to call it. \`Array.prototype.constructor\` stays the
+    // built-in, which the results of the built-ins are made with, unless \`setConstructor\` is set.
     patch(ArrayCtor, 'of', function (original) {
       return function of() {
         return apply(original, this === guardedArray ? ArrayCtor : this, arguments);
@@ -925,7 +934,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           checkLength(given.length, 'Array');
         }
       };
-      // (A handler without a prototype: the traps of the stand-in are these two and no other)
+      // (A handler without a prototype: the traps of the stand-in are the ones set here and no other)
       var arrayTraps = objectCreate(null);
       arrayTraps.apply = function (target, self, given) {
         slotsFor(given);
@@ -935,11 +944,29 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         slotsFor(given);
         return construct(target, given, newTarget);
       };
+      if (setConstructor) {
+        // A built-in asks the constructor of its receiver for the kind of its result. The answer
+        // is the one that stands for a plain array: the built-in makes it itself, and a copy
+        // costs what it does without this (nothing). A class that extends Array is its own
+        // receiver here and gets its own kind.
+        arrayTraps.get = function (target, key, receiver) {
+          if (key === speciesSymbol && receiver === guardedArray) return undefined;
+          return reflectGet(target, key, receiver);
+        };
+      }
       guardedArray = new ProxyCtor(ArrayCtor, arrayTraps);
       try {
         defineProperty(globalThis, 'Array', { value: guardedArray, writable: true, enumerable: false, configurable: true });
       } catch (e) {
         cannotInstall('Array');
+      }
+      // \`constructor\` of every array of the realm, on request only: see realmArrayAccountingSource
+      if (setConstructor) {
+        try {
+          defineProperty(arrayProto, 'constructor', { value: guardedArray, writable: true, enumerable: false, configurable: true });
+        } catch (e) {
+          cannotInstall('Array.prototype.constructor');
+        }
       }
     }
 
@@ -1457,6 +1484,6 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       refusals = count;
     }
   };
-})(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
+})(${numericLiteral('memoryLimit', memoryLimit)}, ${booleanLiteral('setConstructor', setConstructor)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
 `.trim();
 }

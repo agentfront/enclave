@@ -758,6 +758,14 @@ export interface ExecutionContext {
   freezeBuiltinPrototypes?: boolean;
 
   /**
+   * Whether `constructor` of an array names the `Array` a script has. The enclave sets it. The VM
+   * adapters then replace that property in the script's realm, and from then on the engine takes a
+   * slower path for `slice`, `map`, `filter` and `splice` in the whole thread, whatever array they
+   * are called on. Absent or false: the property is left alone.
+   */
+  setsArrayConstructor?: boolean;
+
+  /**
    * Statistics tracker
    */
   stats: ExecutionStats;
@@ -1053,6 +1061,11 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
 
   /**
    * Whether to validate AgentScript code before execution
+   *
+   * With `false` and a `memoryLimit` (1 MB by default), `slice`, `map`, `filter` and `splice` are
+   * slower for every array of the thread once a script has run, until the thread ends. With the
+   * worker_threads adapter that is the worker's thread.
+   *
    * Default: true
    */
   validate?: boolean;

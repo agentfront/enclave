@@ -45,7 +45,7 @@ const enclave = new Enclave({
 | `globals` | object | - | Additional globals available in script context. A global named `Set` or `Map` replaces the built-in one, on every adapter; `PortableEnclave` refuses one at construction |
 | `allowFunctionsInGlobals` | boolean | varies | Allow functions in `globals`. Calls into them are gated: abort check, `maxGlobalFunctionCalls`, the double VM rate limit, and a sanitized copy of the result |
 | `maxGlobalFunctionCalls` | number | 10 × `maxToolCalls` | Maximum calls into functions from `globals` per execution |
-| `validate` | boolean | true | Validate code with ast-guard before execution. With `false`, a script that contains `import()` or `import.meta` still fails with `SECURITY_VIOLATION` before it runs, the single VM freezes the built-in prototypes as the double VM does, and the constructor prints a warning once per process. Run code you do not trust with `validate` and `transform` on |
+| `validate` | boolean | true | Validate code with ast-guard before execution. With `false`, a script that contains `import()` or `import.meta` still fails with `SECURITY_VIOLATION` before it runs, the single VM freezes the built-in prototypes as the double VM does, some array methods of the thread are slower where a `memoryLimit` applies (see [Memory Tracking](#memory-tracking)), and the constructor prints a warning once per process. Run code you do not trust with `validate` and `transform` on |
 | `transform` | boolean | true | Transform code before execution. With `false`, loops are not counted against `maxIterations`, the VMs do not charge a script's `Set` and `Map` entries to `memoryLimit`, and the script's code has no deadline checks (see `timeout`). The constructor prints a warning once per process |
 | `preset` | string | `'agentscript'` | AST validation preset: `agentscript`, `strict`, `secure`, `standard`, `permissive`, `babel` |
 | `preScan` | object | the pre-scanner preset named like `preset` (`standard` for `babel`) | `{ preset?, config? }`: the [pre-scanner](/core-libraries/ast-guard/pre-scanner) preset a script's text is checked with before anything parses it, and overrides of single limits. The default `agentscript` pre-scanner takes 100 KB in 1,000 lines of at most 2,000 characters, string literals of at most 10 KB and no regular-expression literal, and refuses bidirectional and invisible control characters. Not consulted with `validate: false` |
@@ -142,6 +142,16 @@ seenById.set(5000000, true); // 16 bytes
 ```
 
 For the same reason an array method does not work on a receiver that is longer than an array may be: `[].indexOf.call({ length: 1e15 }, x)` fails with `MEMORY_LIMIT_EXCEEDED` instead of walking that length. One call into a built-in is not interrupted at the deadline, so its length is what bounds it. Of an object that is not an array the length is read once.
+
+With `validate: false`, a memory limit has a price outside the script. Once an enclave with `validate: false` and a memory limit has run a script (the limit is 1 MB unless you set it), `slice`, `map`, `filter` and `splice` are slower for every array in the same thread, those of your application included. It lasts as long as the thread; `dispose()` does not end it. Measured on Node.js 24:
+
+| Call | Before | After |
+|------|--------|-------|
+| `slice` of 1,000 items | 0.2 µs | 20 µs |
+| `map` of 1,000 items | 1.6 µs | 22 µs |
+| `filter` of 10 items | 0.02 µs | 0.35 µs |
+
+An enclave with validation on, or with `memoryLimit: 0`, does not cause this. With `adapter: 'worker_threads'` it stays in the worker's thread, and the arrays of your application are as fast as before.
 
 It does not count a copy (a script can hold many arrays that are each within the limit), and it does not count object literals. A script that goes over the limit fails with `MEMORY_LIMIT_EXCEEDED`. A script that catches that error can still return a value. Once the limit has refused a run more than once, nothing more that counts toward the limit can be added in that run. A refusal while the host reads the returned value (a getter of the script) fails the run. With a limit set, the VM adapters also measure the returned value: one whose serialized size is estimated above `memoryLimit`, or above 50 MB where the limit is larger, fails with `SERIALIZATION_LIMIT_EXCEEDED`.
 

@@ -100,6 +100,9 @@ export interface ParentVmBootstrapOptions {
   /** Memory limit in bytes (0 = unlimited) */
   memoryLimit?: number;
 
+  /** See `ExecutionContext.setsArrayConstructor` */
+  setsArrayConstructor?: boolean;
+
   /** Whether to throw errors instead of returning undefined for blocked properties */
   throwOnBlocked?: boolean;
 
@@ -1025,6 +1028,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     blockedProperties,
     allowComposites = false,
     memoryLimit = 0,
+    setsArrayConstructor = false,
     throwOnBlocked = true,
     maxGlobalFunctionCalls = 1000,
     toolNamespaces = [],
@@ -1044,6 +1048,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   numericLiteral('maxGlobalFunctionCalls', maxGlobalFunctionCalls);
   booleanLiteral('sanitizeStackTraces', sanitizeStackTraces);
   booleanLiteral('allowComposites', allowComposites);
+  booleanLiteral('setsArrayConstructor', setsArrayConstructor);
   booleanLiteral('throwOnBlocked', throwOnBlocked);
   if (toolBridgeMode !== 'string' && toolBridgeMode !== 'direct') {
     throw new TypeError(`Invalid toolBridgeMode: ${String(toolBridgeMode)}`);
@@ -1375,6 +1380,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ReflectHas = Reflect.has;
   const __ag_ReflectDeleteProperty = Reflect.deleteProperty;
   const __ag_ReflectGetPrototypeOf = Reflect.getPrototypeOf;
+  const __ag_Array = Array;
   const __ag_ArrayIsArray = Array.isArray;
   const __ag_hasOwnProperty = Object.prototype.hasOwnProperty;
   const __ag_FunctionToString = Function.prototype.toString;
@@ -1588,6 +1594,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
   // Constructors of this realm that a script uses with new: proxied over a shell that has [[Construct]].
   const shelledConstructors = new WeakSet();
+
+  // The script's Array where 'constructor' of the script's arrays names it (setsArrayConstructor),
+  // else null. An array of this realm (Object.keys, a tool result) then names it as well, so there
+  // is one Array, whatever made the list.
+  var scriptArray = null;
 
   // Forwarder -> the method it calls, so 'length' and 'name' still describe the method.
   const forwardedMethods = new WeakMap();
@@ -2241,6 +2252,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
     // A function read off obj as the script gets it: a method of a host value is called on obj.
     function memberFunction(value, propName) {
+      if (scriptArray !== null && value === __ag_Array) {
+        return scriptArray;
+      }
       if (host && hostCompilesSource(value)) {
         return createSecureProxy(refuseCompiling, depth + 1, false);
       }
@@ -3721,7 +3735,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
   // without a memory limit the helpers count nothing.
   // The accounting goes to the host, which charges what it still holds back once the script is over
-  var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
+  var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
   if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting);
@@ -4136,6 +4150,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     encodeURIComponent: innerIntrinsics.encodeURIComponent,
     decodeURIComponent: innerIntrinsics.decodeURIComponent
   };
+  if (${setsArrayConstructor && memoryLimit > 0}) scriptArray = safeGlobals.Array;
 
   // SECURITY FIX (Vector 640): Use enumerable: false for defense-in-depth
   // While standard globals (Math, JSON, etc.) are less sensitive than internal functions,

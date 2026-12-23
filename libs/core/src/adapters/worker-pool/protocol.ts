@@ -128,6 +128,8 @@ export interface SerializedConfig {
   realmGlobalAllowlist?: string[];
   /** Whether the single VM freezes the built-in prototypes */
   freezeBuiltinPrototypes?: boolean;
+  /** See `ExecutionContext.setsArrayConstructor` */
+  setsArrayConstructor?: boolean;
   /** The run's checked `replayedCalls` */
   replayedCalls?: ReplayedCall[];
   /** The run's checked `replayedCallsResumeAtMs` */

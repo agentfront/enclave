@@ -1122,6 +1122,7 @@ export class VmAdapter implements SandboxAdapter {
       realmAccounting = compileSandboxScript(
         realmArrayAccountingSource(
           memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
+          executionContext.setsArrayConstructor === true,
         ),
         { filename: 'array-accounting.js' },
       ).runInContext(baseSandbox);

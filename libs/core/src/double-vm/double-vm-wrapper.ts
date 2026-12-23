@@ -770,6 +770,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       blockedProperties,
       allowComposites,
       memoryLimit: config.memoryLimit,
+      setsArrayConstructor: executionContext.setsArrayConstructor === true,
       throwOnBlocked,
       toolBridgeMode,
       toolBridgeMaxPayloadBytes,
