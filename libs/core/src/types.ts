@@ -1004,6 +1004,9 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    * - standard: Balanced security for most use cases
    * - permissive: Minimal restrictions for trusted code
    *
+   * With `standard` or `permissive` and a `memoryLimit` (1 MB by default), some array methods are
+   * slower for every array of the thread once a script has run: see `validate`.
+   *
    * @default 'agentscript'
    *
    * @example
