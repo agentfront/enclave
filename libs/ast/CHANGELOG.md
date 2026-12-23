@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The step budget of a computed key.** With the STRICT, SECURE or STANDARD preset used alone, a key that takes many steps to follow reaches the budget earlier and is reported as `STATIC_KEY_UNRESOLVED`: a constant table of about 3,000 entries that is read more than about a thousand times, or a key that is joined in a loop from seven or more different constants. The AgentScript preset, which `Enclave` uses by default, accepts both.
 - **`+=` that is rewritten to a function** (`transformConcatenation`, `guardComputedMemberKeys`): the object and the key of its target are evaluated once, and the key is guarded once, for its read and its write.
+- **A counted loop needs no braces around it.** `transformAgentScript` accepts a `for`, `while` or `do...while` loop that is the whole body of an `if`, an `else` or another loop, one in a `case` of a `switch`, and one with a label. Its counter is declared right before it, in a block of its own where it needs one.
 
 ## [2.21.0] - 2026-11-24
 
