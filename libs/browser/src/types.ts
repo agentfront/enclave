@@ -450,7 +450,7 @@ export interface BrowserEnclaveOptions {
   customSerializablePatterns?: SerializableSuspiciousPattern[];
 
   /**
-   * Maximum console output bytes
+   * Maximum console output bytes, counted in UTF-8
    */
   maxConsoleOutputBytes?: number;
 

@@ -32,6 +32,7 @@ import {
   ToolArgumentsTooLargeError,
   createOperationNameCheck,
   normalizeStats,
+  toolResultJson,
 } from './host-boundary';
 import { generateOuterIframeHtml } from './outer-iframe-bootstrap';
 import { IFRAME_SANDBOX } from './iframe-html-builder';
@@ -266,7 +267,7 @@ export class IframeAdapter {
             let undeliverable: { message: string; code: string } | undefined;
             if (result !== undefined) {
               try {
-                const json = JSON.stringify(result);
+                const json = toolResultJson(result);
                 if (json === undefined) {
                   undeliverable = { message: 'Tool returned an unsupported value', code: 'TOOL_RESULT_NOT_SAFE' };
                 } else {

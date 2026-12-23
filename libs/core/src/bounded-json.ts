@@ -178,3 +178,11 @@ export function stringifyWithin(value: unknown, limit: number): string | undefin
 export function utf8Length(value: string): number {
   return Buffer.byteLength(value, 'utf8');
 }
+
+/**
+ * {@link utf8Length} for a comparison with `limit`: a text of more chars than that is over it (no
+ * char takes less than a byte) and is not read.
+ */
+export function utf8LengthWithin(value: string, limit: number): number {
+  return value.length > limit ? value.length : utf8Length(value);
+}

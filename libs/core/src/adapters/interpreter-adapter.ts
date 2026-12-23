@@ -46,7 +46,7 @@ import { describeThrown, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import { createHostToolBridge, encodeToolBridgeRequest, globalFunctionLimitMessage } from '../tool-bridge';
 import { numberToolCalls } from '../tool-call-order';
 import { CLOCK_FAILED, RANDOM_FAILED } from '../realm-clock';
-import { stringifyWithin, utf8Length } from '../bounded-json';
+import { stringifyWithin, utf8Length, utf8LengthWithin } from '../bounded-json';
 import type {
   ExecutionContext,
   ExecutionError,
@@ -518,7 +518,7 @@ export class InterpreterAdapter implements SandboxAdapter {
       // The limits end the script with the same errors as the console of the VM adapters; the
       // sink applies them a second time, so a limit holds even where a script catches the error.
       let consoleCalls = 0;
-      let consoleLength = 0;
+      let consoleBytes = 0;
       const write =
         (level: string) =>
         (...args: unknown[]): void => {
@@ -536,13 +536,13 @@ export class InterpreterAdapter implements SandboxAdapter {
           // An argument that cannot fit is refused before its text is built. The margin is
           // wide (the estimate is in bytes and also counts members the text leaves out): what
           // matters is that the text that is built is of the order of the limit, not of the value.
-          const room = (maxConsoleOutputBytes - consoleLength) * 16 + 64 * 1024;
+          const room = (maxConsoleOutputBytes - consoleBytes) * 16 + 64 * 1024;
           for (const arg of args) {
             if (arg !== null && typeof arg === 'object' && certainlyLargerThan(arg, room)) throw outputLimit();
           }
           const line = args.map(consoleText).join(' ');
-          consoleLength += line.length;
-          if (consoleLength > maxConsoleOutputBytes) throw outputLimit();
+          consoleBytes += utf8LengthWithin(line, maxConsoleOutputBytes);
+          if (consoleBytes > maxConsoleOutputBytes) throw outputLimit();
           sink(level, line);
         };
       globals['__safe_console'] = frozenRecord({

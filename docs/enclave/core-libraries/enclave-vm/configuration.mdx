@@ -88,7 +88,7 @@ The constructor checks the options below and throws a `TypeError` for a value ou
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `consoleHandler` | `(level, message) => void` | - | Receive the script's `console.log/info/warn/error/debug` calls instead of the host console; allows `console` at every security level |
-| `maxConsoleOutputBytes` | number | 1MB | Maximum total console output in bytes |
+| `maxConsoleOutputBytes` | number | 1MB | Maximum total console output in bytes, counted in UTF-8 |
 | `maxConsoleCalls` | number | 1000 | Maximum number of console calls |
 
 Without a `consoleHandler`, `console` is allowed only at `PERMISSIVE` and writes to the host process console. With one, scripts may use `console` at every security level and each call reaches the handler instead:

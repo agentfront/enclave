@@ -167,7 +167,7 @@ interface CreateEnclaveOptions {
   // Console
   consoleHandler?: ConsoleHandler; // Receive console calls as (level, message) instead of the host console (see "Console Handler")
   maxConsoleCalls?: number; // Maximum console calls (default: by security level)
-  maxConsoleOutputBytes?: number; // Maximum total console output (default: by security level)
+  maxConsoleOutputBytes?: number; // Maximum total console output in UTF-8 bytes (default: by security level)
 
   // Custom globals
   globals?: Record<string, unknown>; // Additional globals for the VM

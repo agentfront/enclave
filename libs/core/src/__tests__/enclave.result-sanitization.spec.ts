@@ -130,6 +130,13 @@ describe.each<[string, CreateEnclaveOptions]>([
     expect(result.value).toEqual({ a: { name: 'a', self: '[Circular]' }, nan: NaN, big: '10' });
   });
 
+  it('returns an error the script caught as its name and message', async () => {
+    const result = await enclave.run('try { const none = null; return none.x; } catch (e) { return [e]; }');
+
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual([{ name: 'TypeError', message: "Cannot read properties of null (reading 'x')" }]);
+  });
+
   it('returns a value that is referenced twice both times', async () => {
     const result = await enclave.run(
       'const unit = { id: 1 }; const list = [unit, unit]; return { first: unit, again: unit, list, deeper: { list } };',
