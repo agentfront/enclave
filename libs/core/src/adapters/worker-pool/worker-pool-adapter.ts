@@ -660,6 +660,7 @@ export class WorkerPoolAdapter implements SandboxAdapter {
       maxGlobalFunctionCalls: context.config.maxGlobalFunctionCalls,
       realmGlobalAllowlist: context.realmGlobalAllowlist ? [...context.realmGlobalAllowlist] : undefined,
       freezeBuiltinPrototypes: context.freezeBuiltinPrototypes,
+      setsArrayConstructor: context.setsArrayConstructor,
       replayedCalls: context.replayedCalls ? [...context.replayedCalls] : undefined,
       replayedCallsResumeAtMs: context.replayedCallsResumeAtMs,
       referenceConfig: context.referenceConfig,

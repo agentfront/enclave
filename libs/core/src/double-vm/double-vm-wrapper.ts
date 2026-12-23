@@ -36,6 +36,7 @@ import {
   hostFunctionText,
   isBuiltinMethod,
   isFunctionTextMethod,
+  isGrowingBuiltinMethod,
   isMutatingBuiltinMethod,
   isRegExpMatchMethod,
   isSourceCompiler,
@@ -383,9 +384,10 @@ export class DoubleVmWrapper implements SandboxAdapter {
     });
 
     // Built-in prototype methods (Array.prototype.map, iterators, ...) of host data are the only
-    // host functions the parent VM lets through ungated; this tells it which ones they are.
+    // host functions the parent VM lets through ungated; this tells it which ones they are, and
+    // which of them make a longer list or a text ('grows').
     Object.defineProperty(parentContext, '__host_isBuiltinMethod__', {
-      value: (fn: unknown) => isBuiltinMethod(fn),
+      value: (fn: unknown) => (isGrowingBuiltinMethod(fn) ? 'grows' : isBuiltinMethod(fn)),
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
     });
@@ -770,6 +772,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       blockedProperties,
       allowComposites,
       memoryLimit: config.memoryLimit,
+      setsArrayConstructor: executionContext.setsArrayConstructor === true,
       throwOnBlocked,
       toolBridgeMode,
       toolBridgeMaxPayloadBytes,

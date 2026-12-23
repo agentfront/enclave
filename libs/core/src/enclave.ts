@@ -314,6 +314,8 @@ export class Enclave {
   private readonly realmGlobalAllowlist?: readonly string[];
   /** Whether the single VM freezes the built-in prototypes (no AgentScript validator checks the script) */
   private readonly freezeBuiltinPrototypes: boolean;
+  /** See `ExecutionContext.setsArrayConstructor` */
+  private readonly setsArrayConstructor: boolean;
   private adapter?: SandboxAdapter;
   /** The adapter while it is being created: executions that start at once share it */
   private adapterCreation?: Promise<SandboxAdapter>;
@@ -510,6 +512,7 @@ export class Enclave {
     this.transformCode = options.transform !== false; // Default: true
     this.guardsReflectionKeys = presetName === 'agentscript' || presetName === 'babel';
     this.freezeBuiltinPrototypes = !(this.guardsReflectionKeys && this.validateCode);
+    this.setsArrayConstructor = !this.validateCode && this.config.memoryLimit > 0;
     if (!this.validateCode) warnSwitchedOff('validate');
     if (!this.transformCode) warnSwitchedOff('transform');
 
@@ -1049,6 +1052,7 @@ export class Enclave {
         toolNamespaces: this.toolNamespaces,
         realmGlobalAllowlist: this.realmGlobalAllowlist,
         freezeBuiltinPrototypes: this.freezeBuiltinPrototypes,
+        setsArrayConstructor: this.setsArrayConstructor,
       };
 
       endExecution = () => {

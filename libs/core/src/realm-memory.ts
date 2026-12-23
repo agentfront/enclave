@@ -7,9 +7,11 @@
  * dozen doublings are enough to exhaust the host's heap.
  *
  * The other methods that make text are counted here too: `split` by the elements it makes, and
- * `replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`,
- * `encodeURIComponent` and `escape` by the chars they add to their input. Of all but `normalize`
- * and the case conversions, a result that could pass the limit is measured before it is made.
+ * `replace`, `replaceAll`, `concat`, `normalize`, the case conversions, the HTML methods (`link`,
+ * `anchor`, `big`, ...), `encodeURI`, `encodeURIComponent` and `escape` by the chars they add to
+ * their input. Of all but `normalize`, the case conversions and the HTML methods, a result that
+ * could pass the limit is measured before it is made.
+ * `String.raw` is counted by the text it makes, `match` with a global pattern by its matches.
  *
  * The source below is evaluated in the script's realm, after the string patches, while the
  * realm is still being set up. Three rules:
@@ -23,6 +25,13 @@
  *    or unshifted in, the elements `concat`, `flat`, `flatMap` and a spread literal add to the
  *    largest array they started from, the elements `Array.from` makes out of something that is
  *    not an array, the elements `fill` writes. A plain copy adds nothing.
+ *    A list made of something that is not an array has only new elements: what `toArray` of an
+ *    iterator collects, what a copying method makes of an object with a length, what
+ *    `Object.keys` answers for a text.
+ *    A list of the double VM's parent realm (`Object.keys`, a tool result) costs what a list of
+ *    the script's own costs: what is added to it is charged, and the methods that make a longer
+ *    list or a text out of it are this realm's, on a copy (see `onCopy`). What the host's own
+ *    methods make of a list from `globals` the membrane adds to the total.
  * 3. What is checked is what the built-in works on. A built-in converts the length of its
  *    receiver and its arguments by the language's rules, after anything in front of it has
  *    looked at them: a length that is a text, a position beyond 32 bits, an object that answers
@@ -67,7 +76,7 @@
  * @packageDocumentation
  */
 
-import { numericLiteral } from './enclave-options';
+import { booleanLiteral, numericLiteral } from './enclave-options';
 
 /** Bytes an array element is counted as. */
 export const ARRAY_ELEMENT_BYTES = 8;
@@ -98,11 +107,20 @@ export const ARRAY_SLOT_FN = '__safe_slot';
  * method of the realm that cannot be replaced any more): the realm is then not set up, and no
  * script runs in it with a part of the checks off.
  *
+ * With `setConstructor`, `constructor` of the realm's arrays names the stand-in for `Array` that
+ * a script has. It is a switch of its own because it has a price. The built-ins read that property
+ * for the kind of their result, and the engine leaves the read out as long as no realm of the
+ * thread has written the property. Once one has, `slice`, `map`, `filter` and `splice` take the
+ * engine's general path for every array of the thread, the host's included, for as long as the
+ * thread lives, and `concat`, `flat` and `flatMap` do the read (about 50 ns a call). Without a
+ * limit it has no effect.
+ *
  * @param memoryLimit The execution's memory limit in bytes, 0 for none
+ * @param setConstructor Whether `constructor` of an array names the stand-in for `Array`
  */
-export function realmArrayAccountingSource(memoryLimit: number): string {
+export function realmArrayAccountingSource(memoryLimit: number, setConstructor = false): string {
   return `
-(function (memoryLimit, track) {
+(function (memoryLimit, setConstructor, track) {
   'use strict';
   // Everything the patched functions use is taken now: none of it is looked up again on an
   // object a script can write to.
@@ -112,8 +130,10 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
   var objectCreate = Object.create;
   var ObjectCtor = Object;
   var construct = Reflect.construct;
+  var reflectGet = Reflect.get;
   var ownKeys = Reflect.ownKeys;
   var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var getPrototypeOf = Object.getPrototypeOf;
   var ProxyCtor = typeof Proxy === 'function' ? Proxy : undefined;
   var RangeErrorCtor = RangeError;
   var TypeErrorCtor = TypeError;
@@ -174,6 +194,19 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     pending = 0;
     track(total);
     throw new RangeErrorCtor(label + ' would exceed memory limit');
+  }
+
+  /** Both rules, for slots that are about to be made out of something that is not an array. */
+  function makes(elements, label) {
+    checkLength(elements, label);
+    beforeAdding(elements, label);
+    charge(elements);
+  }
+
+  /** One more item of a list that is as long as an iterator makes it. */
+  function anotherItem(count) {
+    checkLength(count, 'Iterator.toArray');
+    beforeAdding(count, 'Iterator.toArray');
   }
 
   /** The chars a new text has beyond the text it was made from. */
@@ -489,6 +522,33 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     }
   }
 
+  // The method \`name\` of this realm on \`copy\`, a copy of \`list\` (see onCopy). \`ofCopy\` holds
+  // the methods it runs, taken once the patches are in place.
+  var ofCopy = objectCreate(null);
+  function applied(name, copy, given, list, fillNext) {
+    if (name === 'toArray') {
+      charge(copy.length);
+      return copy;
+    }
+    if (name === 'join' || name === 'toString' || name === 'toLocaleString') {
+      var between = name === 'join' && given[0] !== undefined ? toText(given[0]) : ',';
+      return ofCopy.joined(copy, 'Array.' + name, between, name !== 'toLocaleString' ? toText : function (item) {
+        return toText(item.toLocaleString(given[0], given[1]));
+      }, ofCopy.join, list);
+    }
+    if (name === 'flatMap' && typeof given[0] === 'function') {
+      // The callback is handed the list, not the copy. It can change the list, so the next item
+      // is put into the copy when it is done with this one.
+      var callback = given[0];
+      return apply(ofCopy.flatMap, copy, [function (value, index) {
+        var made = apply(callback, this, [value, index, list]);
+        fillNext(copy, index + 1);
+        return made;
+      }, given[1]]);
+    }
+    return apply(ofCopy[name], copy, given);
+  }
+
   if (limited) {
     // push, unshift: every argument is a new element
     patch(arrayProto, 'push', function (original) {
@@ -510,8 +570,12 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     patch(arrayProto, 'splice', function (original) {
       return function splice() {
         if (arguments.length > 2) charge(arguments.length - 2);
-        if (!movable(this, 'Array.splice')) return moveThroughCopy(original, this, arguments, 'Array.splice');
-        return apply(original, this, arguments);
+        var removed = movable(this, 'Array.splice')
+          ? apply(original, this, arguments)
+          : moveThroughCopy(original, this, arguments, 'Array.splice');
+        // What an array gives up it had; out of anything else the list is new
+        if (!isArray(this)) charge(lengthOf(removed));
+        return removed;
       };
     });
     // concat: the result has, for the receiver and each argument, its elements or itself. It
@@ -693,6 +757,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
             if (receiver === null) return apply(original, this, arguments);
             var length = toLength(receiver.length);
             var array = ownArray(receiver);
+            // A copy of an array adds what is inserted beyond what is skipped, of anything else all of it
+            var added = isArray(receiver) ? 0 : length;
             // The copy that is made of something that is not an array has its length
             if (!array) checkLength(length, 'Array.' + name);
             var given = arguments;
@@ -706,12 +772,16 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
               if (skip > length - start) skip = length - start;
               var inserted = arguments.length > 2 ? arguments.length - 2 : 0;
               checkLength(length + inserted - skip, 'Array.toSpliced');
+              added += inserted - skip;
               given = [start, skip];
               for (var g = 2; g < arguments.length; g++) given[g] = arguments[g];
             } else {
               checkLength(length, 'Array.' + name);
             }
-            return apply(original, array ? receiver : snapshot(receiver, length, false), given);
+            beforeAdding(added, 'Array.' + name);
+            var made = apply(original, array ? receiver : snapshot(receiver, length, false), given);
+            charge(added);
+            return made;
           };
         });
       })(copying[c]);
@@ -760,6 +830,60 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       };
     });
 
+    // toArray, of every iterator (the built-in ones, the helpers, generators): what the iterator
+    // yields is new, and is counted as it comes. How many items there are only the iterator knows.
+    patch(getPrototypeOf(getPrototypeOf([][iteratorSymbol]())), 'toArray', function (original) {
+      return function toArray() {
+        if (!isObject(this)) return apply(original, this, arguments);
+        // (The iterator is the one it is called on, whatever its Symbol.iterator answers)
+        var iterator = this;
+        var held = objectCreate(null);
+        held[iteratorSymbol] = function () { return iterator; };
+        var list = [];
+        var count = 0;
+        for (var value of held) {
+          // Asked for every item once the tracker has refused, otherwise for every 256th
+          if (refusals !== 0 || (count & 255) === 0) anotherItem(count + 1);
+          list[count++] = value;
+        }
+        checkLength(count, 'Iterator.toArray');
+        charge(count);
+        return list;
+      };
+    });
+
+    // Object.keys, values, entries and getOwnPropertyNames of a text: an item for each character,
+    // counted like the ones Array.from makes of it.
+    var stringValueOf = stringProto.valueOf;
+    function standsForText(value, first) {
+      // A String object: its first member is its first character. Asked only when the list begins that way.
+      if (!isObject(value) || isArray(value)) return false;
+      if (isArray(first)) first = first[0];
+      if (typeof first !== 'string' || first.length !== 1) return false;
+      if (getOwnPropertyDescriptor(value, 'length') === undefined) return false;
+      try {
+        apply(stringValueOf, value, []);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+    var listing = ['keys', 'values', 'entries', 'getOwnPropertyNames'];
+    for (var o = 0; o < listing.length; o++) {
+      (function (name) {
+        var label = 'Object.' + name;
+        patch(ObjectCtor, name, function (original) {
+          return function (value) {
+            // (The names of a text include its length)
+            if (typeof value === 'string') makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), label);
+            var list = apply(original, this, arguments);
+            if (typeof value !== 'string' && list.length > 0 && standsForText(value, list[0])) makes(list.length, label);
+            return list;
+          };
+        });
+      })(listing[o]);
+    }
+
     // fill: the range is worked out here, by the built-in's rules, checked and charged, and
     // the built-in gets the range as two numbers. Something that is not an array is filled
     // here: the built-in would read its length again.
@@ -796,10 +920,14 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     for (var r = 0; r < reading.length; r++) {
       (function (name) {
         var label = 'Array.' + name;
+        var copies = name === 'map' || name === 'filter' || name === 'slice';
         patch(arrayProto, name, function (original) {
           return function () {
             var receiver = walked(this, label);
-            return apply(original, receiver === null ? this : receiver, arguments);
+            var result = apply(original, receiver === null ? this : receiver, arguments);
+            // A copy of an array adds nothing; out of anything else the list is new
+            if (copies && !isArray(this)) charge(lengthOf(result));
+            return result;
           };
         });
       })(reading[r]);
@@ -907,8 +1035,8 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
 
     // Array(n) and new Array(n) make n slots: checked and charged like every other way to get
     // them. The global is put behind a proxy for that (made here, while the realm still has
-    // the means), so it holds for every way to call it; \`Array.prototype.constructor\` stays the
-    // built-in, which the results of the built-ins are made with.
+    // the means), so it holds for every way to call it. \`Array.prototype.constructor\` stays the
+    // built-in, which the results of the built-ins are made with, unless \`setConstructor\` is set.
     patch(ArrayCtor, 'of', function (original) {
       return function of() {
         return apply(original, this === guardedArray ? ArrayCtor : this, arguments);
@@ -925,7 +1053,7 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
           checkLength(given.length, 'Array');
         }
       };
-      // (A handler without a prototype: the traps of the stand-in are these two and no other)
+      // (A handler without a prototype: the traps of the stand-in are the ones set here and no other)
       var arrayTraps = objectCreate(null);
       arrayTraps.apply = function (target, self, given) {
         slotsFor(given);
@@ -935,11 +1063,32 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         slotsFor(given);
         return construct(target, given, newTarget);
       };
+      if (setConstructor) {
+        // A built-in asks the constructor of its receiver for the kind of its result. For a plain
+        // array that is this stand-in, and the answer is the one that stands for a plain array:
+        // the built-in makes it itself, and the copy costs what it does without this (nothing).
+        // A class based on the stand-in is the receiver of the read and gets its own kind. The
+        // global \`Array\` of the double VM is not the stand-in but the membrane's view of it,
+        // which reads with the stand-in as the receiver: a copy of a class that extends that one
+        // is a plain array.
+        arrayTraps.get = function (target, key, receiver) {
+          if (key === speciesSymbol && receiver === guardedArray) return undefined;
+          return reflectGet(target, key, receiver);
+        };
+      }
       guardedArray = new ProxyCtor(ArrayCtor, arrayTraps);
       try {
         defineProperty(globalThis, 'Array', { value: guardedArray, writable: true, enumerable: false, configurable: true });
       } catch (e) {
         cannotInstall('Array');
+      }
+      // \`constructor\` of every array of the realm, on request only: see realmArrayAccountingSource
+      if (setConstructor) {
+        try {
+          defineProperty(arrayProto, 'constructor', { value: guardedArray, writable: true, enumerable: false, configurable: true });
+        } catch (e) {
+          cannotInstall('Array.prototype.constructor');
+        }
       }
     }
 
@@ -1005,13 +1154,16 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     // join and toLocaleString: each item is converted to its text here, once, the texts are
     // counted as they come, and the built-in joins the texts.
     var joining = [];
-    function textsOf(receiver, length, separatorLength, label, convert) {
+    function textsOf(receiver, length, separatorLength, label, convert, list) {
       // The list of the texts is an array of that length
-      checkLength(length, label);
+      if (list === undefined) checkLength(length, label);
       var texts = [];
       var characters = 0;
       for (var i = 0; i < length; i++) {
         var item = receiver[i];
+        // The text of an object can be made by code of the script, which can change the list: from
+        // here on the list is read, not the copy
+        if (list !== undefined && isObject(item)) receiver = list;
         var text = (item === undefined || item === null) ? '' : convert(item);
         texts[i] = text;
         characters += text.length + (i > 0 ? separatorLength : 0);
@@ -1019,17 +1171,19 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       }
       return texts;
     }
-    function joined(receiver, label, separator, convert, join) {
+    // \`list\` is what \`receiver\` is a copy of, if it is one (see onCopy)
+    function joined(receiver, label, separator, convert, join, list) {
       var array = isArray(receiver);
       var length = array ? receiver.length : toLength(receiver.length);
+      var same = list === undefined ? receiver : list;
       // An array that contains itself contributes nothing the second time, as in the built-in
       for (var j = 0; j < joining.length; j++) {
-        if (joining[j] === receiver) return '';
+        if (joining[j] === same) return '';
       }
-      joining[joining.length] = receiver;
+      joining[joining.length] = same;
       var texts;
       try {
-        texts = textsOf(receiver, length, separator.length, label, convert);
+        texts = textsOf(receiver, length, separator.length, label, convert, list);
       } finally {
         joining.length = joining.length - 1;
       }
@@ -1051,6 +1205,11 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         }, joinBefore);
       };
     });
+
+    ofCopy.join = joinBefore;
+    ofCopy.joined = joined;
+    var longer = ['concat', 'flat', 'flatMap', 'toSpliced'];
+    for (var g = 0; g < longer.length; g++) ofCopy[longer[g]] = arrayProto[longer[g]];
 
     // repeat, padStart, padEnd: the receiver and the count are converted here, once
     patch(stringProto, 'repeat', function (previous) {
@@ -1106,6 +1265,81 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
         return pieces;
       };
     });
+
+    // String.raw: the pieces and what goes between them are converted here, once, and counted as they come
+    patch(StringCtor, 'raw', function (previous) {
+      return function raw(template) {
+        if (template === null || template === undefined) return apply(previous, this, arguments);
+        var pieces = template.raw;
+        if (pieces === null || pieces === undefined) return apply(previous, this, arguments);
+        var length = toLength(pieces.length);
+        checkLength(length, 'String.raw');
+        var texts = [];
+        var between = [{ raw: texts }];
+        var characters = 0;
+        for (var i = 0; i < length; i++) {
+          texts[i] = toText(pieces[i]);
+          characters += texts[i].length;
+          if (i + 1 < length && i + 1 < arguments.length) {
+            between[i + 1] = toText(arguments[i + 1]);
+            characters += between[i + 1].length;
+          }
+          checkText(characters, 'String.raw');
+        }
+        chargeBytes(characters * 2);
+        return apply(previous, this, between);
+      };
+    });
+
+    // match with a global pattern: a list of every match. Where that list could pass the limit it
+    // is made here, by the steps of the built-in; otherwise the built-in makes it.
+    var matchSymbol = Symbol.match;
+    var regExpMatch = RegExpProto !== undefined ? RegExpProto[matchSymbol] : undefined;
+    var regExpExec = RegExpProto !== undefined ? RegExpProto.exec : undefined;
+    function everyMatch(pattern, flags, text) {
+      var unicode = apply(stringIndexOf, flags, ['u']) !== -1 || apply(stringIndexOf, flags, ['v']) !== -1;
+      var found = [];
+      pattern.lastIndex = 0;
+      for (var count = 0; ; count++) {
+        var exec = pattern.exec;
+        var match = apply(typeof exec === 'function' ? exec : regExpExec, pattern, [text]);
+        if (match === null) return count === 0 ? null : found;
+        if (!isObject(match)) throw new TypeErrorCtor('The result of exec is not an object or null');
+        checkLength(count + 1, 'String.match');
+        beforeAdding(count + 1, 'String.match');
+        var piece = toText(match[0]);
+        found[count] = piece;
+        if (piece !== '') continue;
+        // An empty match: the next one is looked for a character on
+        var at = toLength(pattern.lastIndex);
+        var code = unicode && at + 1 < text.length ? apply(stringCharCodeAt, text, [at]) : 0;
+        var tail = code >= 0xd800 && code <= 0xdbff ? apply(stringCharCodeAt, text, [at + 1]) : 0;
+        pattern.lastIndex = at + (tail >= 0xdc00 && tail <= 0xdfff ? 2 : 1);
+      }
+    }
+    if (regExpMatch !== undefined) {
+      patch(stringProto, 'match', function (previous) {
+        return function match(pattern) {
+          if (this === null || this === undefined) return apply(previous, this, arguments);
+          var matcher = hookOf(pattern, matchSymbol);
+          // A pattern's own match method gets the receiver as it is
+          if (matcher !== undefined && matcher !== regExpMatch) return apply(matcher, pattern, [this]);
+          var text = toText(this);
+          // Without a pattern object the built-in makes one, which is not global
+          if (matcher === undefined) return apply(previous, text, [pattern]);
+          var flags;
+          if ((text.length + 1) * BYTES > memoryLimit && isObject(pattern)) flags = toText(pattern.flags);
+          var found = flags !== undefined && apply(stringIndexOf, flags, ['g']) !== -1
+            ? everyMatch(pattern, flags, text)
+            : apply(regExpMatch, pattern, [text]);
+          if (isArray(found) && getOwnPropertyDescriptor(found, 'index') === undefined) {
+            checkLength(found.length, 'String.match');
+            charge(found.length);
+          }
+          return found;
+        };
+      });
+    }
 
     // replace, replaceAll: the text they add is charged; a replacement that could pass the limit is written in a pass that counts it
     var stringIndexOf = stringProto.indexOf;
@@ -1177,7 +1411,6 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       return piece;
     }
 
-    var matchSymbol = Symbol.match;
     var regExpSource = RegExpProto !== undefined ? getOwnPropertyDescriptor(RegExpProto, 'source').get : undefined;
 
     // IsRegExp of the language: Symbol.match when it is there, otherwise the internal slot
@@ -1336,8 +1569,12 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
       };
     });
 
-    // normalize and the case conversions can write several chars for one: what they add is charged
-    var converting = ['normalize', 'toUpperCase', 'toLowerCase', 'toLocaleUpperCase', 'toLocaleLowerCase'];
+    // normalize and the case conversions can write several chars for one, and the HTML methods put a
+    // tag around the text: what they add is charged
+    var converting = [
+      'normalize', 'toUpperCase', 'toLowerCase', 'toLocaleUpperCase', 'toLocaleLowerCase',
+      'anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsize', 'italics', 'link', 'small', 'strike', 'sub', 'sup'
+    ];
     for (var c = 0; c < converting.length; c++) {
       (function (name) {
         patch(stringProto, name, function (previous) {
@@ -1455,8 +1692,31 @@ export function realmArrayAccountingSource(memoryLimit: number): string {
     },
     noteRefusal: function (count) {
       refusals = count;
-    }
+    },
+    // For the membrane, which knows the lists of another realm. With a limit, \`onCopy\` answers for
+    // a method that makes a longer list or a text: this realm's method of the name, on a copy of
+    // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
+    // is called; for flatMap one item, and \`fillNext\` the next one from an index on.
+    onCopy: !limited ? null : function (name, arity, list, fill, fillNext) {
+      // (Written as a member: like the built-in it stands for it is no constructor)
+      var method = { method() {
+        var copy = [];
+        fill(copy, 0);
+        return applied(name, copy, arguments, list, fillNext);
+      } }.method;
+      defineProperty(method, 'name', { value: name, configurable: true });
+      defineProperty(method, 'length', { value: arity, configurable: true });
+      return method;
+    },
+    // What was added to such a list, what a method of the host made of one of its own, and each
+    // item an iterator of another realm yields
+    charge: charge,
+    chargeText: function (characters) {
+      if (limited) chargeBytes(characters * 2);
+    },
+    makes: makes,
+    anotherItem: anotherItem
   };
-})(${numericLiteral('memoryLimit', memoryLimit)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
+})(${numericLiteral('memoryLimit', memoryLimit)}, ${booleanLiteral('setConstructor', setConstructor)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
 `.trim();
 }

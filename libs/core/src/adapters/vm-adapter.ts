@@ -27,6 +27,7 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  type RealmAccounting,
 } from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
@@ -1122,10 +1123,12 @@ export class VmAdapter implements SandboxAdapter {
       realmAccounting = compileSandboxScript(
         realmArrayAccountingSource(
           memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
+          executionContext.setsArrayConstructor === true,
         ),
         { filename: 'array-accounting.js' },
       ).runInContext(baseSandbox);
       connectRealmAccounting(memoryTracker, realmAccounting);
+      airlock.chargeTo(realmAccounting as RealmAccounting);
 
       compileSandboxScript(
         realmSafeGlobalsSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
