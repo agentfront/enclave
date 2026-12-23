@@ -76,6 +76,16 @@ it('`constructor` of an array is the `Array` of the script in the single VM', as
   expect(result.value).toBe(true);
 });
 
+it.each(['standard', 'permissive'] as const)('so it is with the preset %s and validation on', async (preset) => {
+  const result = await run('return [].constructor === Array;', {
+    validate: true,
+    preset,
+    doubleVm: { enabled: false },
+  });
+
+  expect([result.error?.message, result.value]).toEqual([undefined, true]);
+});
+
 it('at PERMISSIVE, `constructor` of a list Object.keys made is the `Array` of the script', async () => {
   for (const { doubleVm } of VMS) {
     const result = await run('return Object.keys({ a: 1 }).constructor === Array;', {
