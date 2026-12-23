@@ -4,6 +4,7 @@
  * result: a copy of a plain array is a plain array and costs nothing.
  */
 
+import { types } from 'node:util';
 import * as vm from 'node:vm';
 import { Enclave } from '../enclave';
 import { realmArrayAccountingSource } from '../realm-memory';
@@ -43,6 +44,20 @@ describe.each(VMS)('copies and classes of arrays with validate: false, $name', (
     expect(withCopies.stats.memoryUsage).toBe(without.stats.memoryUsage);
   });
 
+  it('a copy of a class that extends `Array` works like a list', async () => {
+    const result = await run(
+      `class Stack extends Array { top() { return this[this.length - 1]; } }
+       const stack = new Stack(1, 2, 3);
+       const copies = [stack.map((x) => x), stack.slice(), stack.filter(() => true), stack.concat([]), stack.flat()];
+       return [copies.map((copy) => copy.join()), copies.map((copy) => typeof copy.top)];`,
+      { doubleVm },
+    );
+
+    // The double VM makes them plain arrays
+    const top = doubleVm.enabled ? 'undefined' : 'function';
+    expect([result.error?.message, result.value]).toEqual([undefined, [Array(5).fill('1,2,3'), Array(5).fill(top)]]);
+  });
+
   it('arrays are instances of their `constructor`, and a class that extends it keeps its kind', async () => {
     const result = await run(
       `class Stack extends [].constructor { top() { return this[this.length - 1]; } }
@@ -70,6 +85,45 @@ it('at PERMISSIVE, `constructor` of a list Object.keys made is the `Array` of th
 
     expect([result.error?.message, result.value]).toEqual([undefined, true]);
   }
+});
+
+describe.each(VMS)('`constructor` of an array in the realms of a run, $name', ({ doubleVm }) => {
+  /** For each realm the run creates, in that order: whether the property is still the one the engine made */
+  async function ownConstructorIn(script: string, options: CreateEnclaveOptions): Promise<boolean[]> {
+    const realms: vm.Context[] = [];
+    const { createContext } = vm;
+    const spy = jest.spyOn(jest.requireActual<typeof vm>('node:vm'), 'createContext').mockImplementation(((
+      ...args: Parameters<typeof vm.createContext>
+    ) => {
+      const realm = createContext(...args);
+      realms.push(realm);
+      return realm;
+    }) as typeof vm.createContext);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const enclave = new Enclave({ doubleVm, ...options });
+    try {
+      const result = await enclave.run(script);
+      expect([result.error?.message, result.value]).toEqual([undefined, 3]);
+    } finally {
+      enclave.dispose();
+      warn.mockRestore();
+      spy.mockRestore();
+    }
+    return realms.map((realm) => !types.isProxy(vm.runInContext('Object.getPrototypeOf([]).constructor', realm)));
+  }
+
+  const script = 'return [3, 1, 2].map((x) => x).slice().length;';
+  const unvalidated = `async function __ag_main() { ${script} }`;
+
+  it('with the default options, every realm keeps its own', async () => {
+    expect(await ownConstructorIn(script, {})).toEqual(doubleVm.enabled ? [true, true] : [true]);
+  });
+
+  it('with validate: false and no limit, every realm keeps its own', async () => {
+    expect(await ownConstructorIn(unvalidated, { validate: false, memoryLimit: 0 })).toEqual(
+      doubleVm.enabled ? [true, true] : [true],
+    );
+  });
 });
 
 describe('realmArrayAccountingSource', () => {

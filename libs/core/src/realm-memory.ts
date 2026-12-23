@@ -103,7 +103,8 @@ export const ARRAY_SLOT_FN = '__safe_slot';
  * for the kind of their result, and the engine leaves the read out as long as no realm of the
  * thread has written the property. Once one has, `slice`, `map`, `filter` and `splice` take the
  * engine's general path for every array of the thread, the host's included, for as long as the
- * thread lives. Without a limit it has no effect.
+ * thread lives, and `concat`, `flat` and `flatMap` do the read (about 50 ns a call). Without a
+ * limit it has no effect.
  *
  * @param memoryLimit The execution's memory limit in bytes, 0 for none
  * @param setConstructor Whether `constructor` of an array names the stand-in for `Array`
@@ -945,10 +946,13 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         return construct(target, given, newTarget);
       };
       if (setConstructor) {
-        // A built-in asks the constructor of its receiver for the kind of its result. The answer
-        // is the one that stands for a plain array: the built-in makes it itself, and a copy
-        // costs what it does without this (nothing). A class that extends Array is its own
-        // receiver here and gets its own kind.
+        // A built-in asks the constructor of its receiver for the kind of its result. For a plain
+        // array that is this stand-in, and the answer is the one that stands for a plain array:
+        // the built-in makes it itself, and the copy costs what it does without this (nothing).
+        // A class based on the stand-in is the receiver of the read and gets its own kind. The
+        // global \`Array\` of the double VM is not the stand-in but the membrane's view of it,
+        // which reads with the stand-in as the receiver: a copy of a class that extends that one
+        // is a plain array.
         arrayTraps.get = function (target, key, receiver) {
           if (key === speciesSymbol && receiver === guardedArray) return undefined;
           return reflectGet(target, key, receiver);

@@ -503,7 +503,8 @@ export interface EnclaveConfig {
    * a MemoryLimitError if the limit is exceeded. Tracking adds ~5-10% overhead.
    *
    * Note: This is enforced via allocation tracking, not V8 heap limits. The VM adapter counts
-   * operations that make text and arrays grow; copies, objects, Maps and Sets are not counted.
+   * operations that make text and arrays grow, and the new entries of a Set or Map (16 bytes each);
+   * copies and objects are not counted.
    * The portable interpreter additionally charges copied host-function results and tool responses
    * by serialized size.
    * For the engine's own limit, use the worker_threads adapter.
@@ -761,7 +762,8 @@ export interface ExecutionContext {
    * Whether `constructor` of an array names the `Array` a script has. The enclave sets it. The VM
    * adapters then replace that property in the script's realm, and from then on the engine takes a
    * slower path for `slice`, `map`, `filter` and `splice` in the whole thread, whatever array they
-   * are called on. Absent or false: the property is left alone.
+   * are called on, and a little more time for `concat`, `flat` and `flatMap`. Absent or false: the
+   * property is left alone.
    */
   setsArrayConstructor?: boolean;
 
@@ -1063,8 +1065,9 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    * Whether to validate AgentScript code before execution
    *
    * With `false` and a `memoryLimit` (1 MB by default), `slice`, `map`, `filter` and `splice` are
-   * slower for every array of the thread once a script has run, until the thread ends. With the
-   * worker_threads adapter that is the worker's thread.
+   * slower for every array of the thread once a script has run, until the thread ends; `concat`,
+   * `flat` and `flatMap` take about 50 ns more per call. With the worker_threads adapter that is
+   * the worker's thread.
    *
    * Default: true
    */

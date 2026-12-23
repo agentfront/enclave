@@ -148,8 +148,11 @@ With `validate: false`, a memory limit has a price outside the script. Once an e
 | Call | Before | After |
 |------|--------|-------|
 | `slice` of 1,000 items | 0.2 µs | 20 µs |
-| `map` of 1,000 items | 1.6 µs | 22 µs |
+| `map` of 1,000 items | 1 µs | 22 µs |
 | `filter` of 10 items | 0.02 µs | 0.35 µs |
+| `concat` of two lists of 10 items | 0.05 µs | 0.1 µs |
+
+`concat`, `flat` and `flatMap` take about 0.05 µs more per call, so it shows with short lists only.
 
 An enclave with validation on, or with `memoryLimit: 0`, does not cause this. With `adapter: 'worker_threads'` it stays in the worker's thread, and the arrays of your application are as fast as before.
 
