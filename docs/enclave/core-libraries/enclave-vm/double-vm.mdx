@@ -51,7 +51,7 @@ const enclave = new Enclave({
 ```ts
 interface ParentValidationOptions {
   // Name validation
-  validateOperationNames: boolean;
+  validateOperationNames: boolean;     // Checks names against the whitelist pattern
   allowedOperationPattern?: RegExp;    // Whitelist pattern
   blockedOperationPatterns?: RegExp[]; // Blacklist patterns
 
@@ -95,7 +95,7 @@ The Double VM detects these attack patterns automatically:
 | Pattern | Description |
 |---------|-------------|
 | `EXFIL_LIST_SEND` | List/query followed by send/export |
-| `RAPID_ENUMERATION` | Same operation called >10 times in 5s |
+| `RAPID_ENUMERATION` | Same operation called more than `rapidEnumerationThreshold` times (default 30) in 5s |
 | `CREDENTIAL_EXFIL` | Credential access + external operation |
 | `BULK_OPERATION` | Bulk/batch/mass operation names |
 | `DELETE_AFTER_ACCESS` | Delete operation after data access |
@@ -131,7 +131,7 @@ const enclave = new Enclave({
 
             // Check operation history
             const recentOps = history.slice(-5);
-            if (recentOps.some(op => op.name === 'sensitive:read')) {
+            if (recentOps.some(op => op.operationName === 'sensitive:read')) {
               return operationName.includes('send');
             }
 
@@ -143,8 +143,8 @@ const enclave = new Enclave({
           description: 'Sudden increase in operation rate',
           detect: (operationName, args, history) => {
             const last10 = history.slice(-10);
-            const timeSpan = Date.now() - (last10[0]?.timestamp || 0);
-            return timeSpan < 1000; // 10 ops in <1s
+            // 10 earlier operations within the last second
+            return last10.length === 10 && Date.now() - last10[0].timestamp < 1000;
           },
         },
       ],
@@ -162,16 +162,23 @@ interface SuspiciousPattern {
   detect: (
     operationName: string,
     args: unknown,
-    history: OperationHistoryEntry[]
+    history: OperationHistory[]
   ) => boolean;
 }
 
-interface OperationHistoryEntry {
-  name: string;
-  args: unknown;
-  timestamp: number;
+// An earlier operation of the same execution
+interface OperationHistory {
+  operationName: string;
+  timestamp: number;       // Date.now() when it was called
+  argKeys: string[];       // The names of its arguments, not their values
 }
 ```
+
+A detector runs in the parent VM, not in your process: the enclave carries it there as the text of the function. So:
+
+- It uses its three parameters and the JavaScript built-ins, and nothing else. A variable, an import or a helper of the file around it does not exist where it runs. Put everything it needs into the function itself.
+- It is an ordinary function or an arrow function that answers at once. A generator, a function with `await`, a class and a function without source text (a bound or a built-in one) cannot be carried over, and the constructor throws a `TypeError` that names the option and the detector.
+- A call a detector detects is refused, with `Suspicious pattern detected: <description> [<id>]`. A detector that throws refuses the call as well, with `Suspicious pattern detector failed: <description> [<id>]`. In both cases `result.refusedCall` has the code `SUSPICIOUS_SEQUENCE` and the id in `pattern`.
 
 ## Rate Limiting
 
@@ -188,6 +195,29 @@ const enclave = new Enclave({
 ```
 
 When the rate limit is exceeded, subsequent calls are blocked until the rate drops.
+
+## Without the Double VM
+
+With a `sandboxAdapter`, and with `doubleVm: { enabled: false }`, there is no parent VM. The enclave then applies `parentValidation` in your process, in front of the tool handler, with the codes and messages of `PortableEnclave`:
+
+- The members you set are applied, and only those. There is no rate limit without `maxOperationsPerSecond`. The built-in patterns, and the default `rapidEnumerationThreshold` of 30, apply with `blockSuspiciousSequences: true`.
+- `rapidEnumerationThreshold: N` lets N calls of the same operation pass in 5 seconds. The parent VM refuses a call that has more than N before it, so there one more passes.
+- A call the policy refuses counts towards `maxToolCalls`, like a call that passes.
+- A detector is called as the function it is and may use the code around it. It returns `true` or `false`: the constructor refuses an async function, a generator and a class.
+- An adapter that checks tool calls itself does so first. A `WorkerPoolAdapter` applies its own policy in its workers, next to the one of the enclave.
+
+```ts
+const enclave = new Enclave({
+  sandboxAdapter: new InterpreterAdapter(),
+  doubleVm: {
+    parentValidation: {
+      blockedOperationPatterns: [/^admin:/i],
+      rapidEnumerationThreshold: 10,
+      rapidEnumerationOverrides: { 'users:get': 50 },
+    },
+  },
+});
+```
 
 ## Security Benefits
 

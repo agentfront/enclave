@@ -15,7 +15,6 @@ import { sanitizeValue, checkSerializedSize } from '../value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from '../bounded-json';
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
 import { createSafeError } from '../safe-error';
-import { ExecutionAbortedError } from '../execution-deadline';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
 import {
   MemoryTracker,
@@ -28,6 +27,7 @@ import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createConsoleSink } from '../console-handler';
 import { hasHostStackReserve } from '../stack-reserve';
+import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
 import { guardSandboxRejections } from '../sandbox-rejections';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
@@ -44,7 +44,7 @@ import {
 import type { DoubleVmConfig, SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import { generateParentVmBootstrap } from './parent-vm-bootstrap';
 import { serializePatterns, DEFAULT_SUSPICIOUS_PATTERNS } from './suspicious-patterns';
-import { refusedCallOf } from '../refused-call';
+import { CallRefusedError, refusedCallOf } from '../refused-call';
 
 /**
  * The errors the direct tool path raises itself for a result it refuses, with the code a script
@@ -86,7 +86,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
     private readonly config: DoubleVmConfig,
     private readonly securityLevel: SecurityLevel,
     private readonly serializedCustomPatterns?: readonly SerializableSuspiciousPattern[],
-  ) {}
+  ) {
+    assertPolicyListOptions(config.parentValidation);
+  }
 
   /**
    * Execute code in the double VM structure
@@ -693,7 +695,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         return outgoing;
       } catch (error: unknown) {
         if (handlerCompleted) executionContext.onToolBridgeFailure?.();
-        if (error instanceof ExecutionAbortedError) throw createSafeError(error.message);
+        if (error instanceof CallRefusedError) throw createSafeError(error.message);
         // SECURITY: Use createSafeError to prevent prototype chain escape attacks
         // This is critical - the original error from the tool handler could expose
         // the host Function constructor via error.constructor.constructor

@@ -31,24 +31,18 @@ import type {
   StatementEvent,
   ToolHandler,
 } from './types';
-import { normalizeEnclaveOptions } from './enclave-options';
+import { assertRunToolHandler, normalizeEnclaveOptions } from './enclave-options';
 import { copyPortableGlobals } from './portable-globals';
 import { createSafeGlobals } from './interpreter/safe-globals';
 import { ReferenceSidecar, REFERENCE_CONFIGS, type ReferenceConfig } from './sidecar';
-import { DEFAULT_SUSPICIOUS_PATTERNS } from './double-vm/suspicious-patterns';
-import type { OperationHistory, ParentValidationConfig } from './double-vm/types';
+import { OperationPolicy, operationPolicyOf, type OperationPolicyRules } from './operation-policy';
 import { refuseDynamicImport } from './dynamic-import';
+import { disposedBeforeStart, refuseWhenDisposed } from './disposal';
 import { hostClockReaders } from './realm-clock';
 import { numberToolCalls } from './tool-call-order';
-import {
-  checkReplayResumeAt,
-  copyReplayedCalls,
-  ReplayedCallCursor,
-  type ReplayedCall,
-  type ReplayedCallOptions,
-} from './replayed-calls';
+import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCallOptions } from './replayed-calls';
 import { MIN_CALL_ORDER_PAYLOAD_BYTES } from './tool-bridge';
-import { refusedCallOf, type RefusedCall, type RefusedCallCode } from './refused-call';
+import type { RefusedCall } from './refused-call';
 import { boundedStatementHook, type StatementEventOptions } from './statement-events';
 import {
   assertKeptReferenceOptions,
@@ -129,129 +123,6 @@ function validateReferenceConfig(config: ReferenceConfig | undefined): void {
   }
 }
 
-/** The parent VM's tool policy, applied to copied arguments before the portable bridge runs. */
-class PortableOperationPolicy {
-  private readonly history: OperationHistory[] = [];
-  private readonly globalCallTimes: number[] = [];
-  private readonly replay: ReplayedCallCursor;
-  private readonly rateLimitMessage: string;
-  private replayShift = 0;
-
-  constructor(
-    private readonly config: ParentValidationConfig,
-    private readonly onRefusedCall: (refusal: RefusedCall) => void,
-    replayedCalls?: readonly ReplayedCall[],
-    private replayResumeAtMs?: number,
-  ) {
-    this.replay = new ReplayedCallCursor(replayedCalls);
-    this.rateLimitMessage = `Operation rate limit exceeded (${config.maxOperationsPerSecond} operations/second)`;
-  }
-
-  private refuse(code: RefusedCallCode, name: string, message: string, pattern?: string): Error {
-    const refusal = refusedCallOf(code, name, pattern);
-    if (refusal) this.onRefusedCall(refusal);
-    return new Error(message);
-  }
-
-  private rateLimitExceeded(now: number): boolean {
-    while (!this.replay.replaying && this.history.length && now - this.history[0].timestamp > 60_000) {
-      this.history.shift();
-    }
-    while (this.globalCallTimes.length && now - this.globalCallTimes[0] > 2000) this.globalCallTimes.shift();
-    const recentTools = this.history.filter((entry) => now - entry.timestamp < 1000).length;
-    const recentGlobals = this.globalCallTimes.filter((at) => now - at < 1000).length;
-    return recentTools + recentGlobals >= this.config.maxOperationsPerSecond;
-  }
-
-  private resumeLive(now: number): void {
-    if (this.replay.replaying || this.replayResumeAtMs === undefined) return;
-    this.replayShift = now - this.replayResumeAtMs;
-    this.replayResumeAtMs = undefined;
-  }
-
-  globalCall(): void {
-    const now = Date.now();
-    this.resumeLive(now);
-    if (this.rateLimitExceeded(now)) throw new Error(this.rateLimitMessage);
-    this.globalCallTimes.push(now);
-  }
-
-  toolCall(name: string, args: Record<string, unknown>): void {
-    const now = Date.now();
-    this.resumeLive(now);
-    const replayed = this.replay.match(name);
-    if (!replayed) {
-      this.replayResumeAtMs = undefined;
-      if (this.rateLimitExceeded(now)) throw this.refuse('RATE_LIMIT_EXCEEDED', name, this.rateLimitMessage);
-    }
-    if (typeof name !== 'string' || name.length === 0) throw new TypeError('Operation name must be a non-empty string');
-    if (this.config.validateOperationNames) {
-      const allowed = this.config.allowedOperationPattern;
-      if (allowed) {
-        allowed.lastIndex = 0;
-        if (!allowed.test(name)) {
-          throw this.refuse('OPERATION_NOT_ALLOWED', name, `Operation "${name}" does not match allowed pattern`);
-        }
-      }
-      for (const blocked of this.config.blockedOperationPatterns ?? []) {
-        blocked.lastIndex = 0;
-        if (blocked.test(name))
-          throw this.refuse('OPERATION_BLOCKED', name, `Operation "${name}" matches blocked pattern`);
-      }
-    }
-    if (this.config.blockSuspiciousSequences && !replayed) {
-      const override = Object.hasOwn(this.config.rapidEnumerationOverrides, name)
-        ? this.config.rapidEnumerationOverrides[name]
-        : undefined;
-      const threshold = override ?? this.config.rapidEnumerationThreshold;
-      const recentSame = this.history.filter((entry) => entry.operationName === name && now - entry.timestamp < 5000);
-      if (recentSame.length >= threshold) {
-        throw this.refuse(
-          'SUSPICIOUS_SEQUENCE',
-          name,
-          'Suspicious pattern detected: Rapid enumeration of resources [RAPID_ENUMERATION]',
-          'RAPID_ENUMERATION',
-        );
-      }
-      for (const pattern of DEFAULT_SUSPICIOUS_PATTERNS) {
-        if (pattern.id === 'RAPID_ENUMERATION') continue;
-        let detected = false;
-        try {
-          detected = pattern.detect(name, args, this.history);
-        } catch {
-          // A detector never grants access; the bridge still validates and bounds the call.
-        }
-        if (detected) {
-          throw this.refuse(
-            'SUSPICIOUS_SEQUENCE',
-            name,
-            `Suspicious pattern detected: ${pattern.description} [${pattern.id}]`,
-            pattern.id,
-          );
-        }
-      }
-    }
-    this.history.push(
-      replayed
-        ? this.replayedEntry(replayed, args, now)
-        : { operationName: name, timestamp: now, argKeys: Object.keys(args) },
-    );
-    this.replay.pass(replayed);
-  }
-
-  private replayedEntry(listed: ReplayedCall, args: Record<string, unknown>, now: number): OperationHistory {
-    this.replayShift = now - listed.elapsedMs;
-    const currentReplayShift = () => this.replayShift;
-    return {
-      operationName: listed.toolName,
-      argKeys: Object.keys(args),
-      get timestamp() {
-        return listed.elapsedMs + currentReplayShift();
-      },
-    };
-  }
-}
-
 /**
  * Runs the same raw-source pre-scan and AgentScript validation before handing code to the
  * interpreter. Only the AgentScript preset and the string tool bridge are supported.
@@ -264,7 +135,7 @@ export class PortableEnclave {
   private readonly adapter: InterpreterAdapter;
   private readonly namespaces: readonly NormalizedToolNamespace[];
   private readonly references?: ReferenceConfig;
-  private readonly policyConfig: ParentValidationConfig;
+  private readonly policyRules: OperationPolicyRules;
   private readonly customNames: string[];
   private readonly review?: NormalizedReviewOptions;
   private disposed = false;
@@ -369,13 +240,10 @@ export class PortableEnclave {
     );
     this.references = referenceConfig(level, options.sidecar);
     validateReferenceConfig(this.references);
-    this.policyConfig = {
+    this.policyRules = operationPolicyOf({
       ...DEFAULT_DOUBLE_VM_CONFIG.parentValidation,
       ...options.doubleVm?.parentValidation,
-      rapidEnumerationOverrides: { ...options.doubleVm?.parentValidation?.rapidEnumerationOverrides },
-      blockedOperationPatterns: [...(options.doubleVm?.parentValidation?.blockedOperationPatterns ?? [])],
-      suspiciousPatterns: [],
-    };
+    }) as OperationPolicyRules;
     this.config = {
       timeout: options.timeout ?? security.timeout,
       maxIterations: options.maxIterations ?? security.maxIterations,
@@ -407,6 +275,7 @@ export class PortableEnclave {
     runOptions: PortableRunOptions = {},
   ): Promise<ExecutionResult<T>> {
     if (this.disposed) throw new Error('PortableEnclave has been disposed');
+    assertRunToolHandler(toolHandler);
     boundedInteger('maxToolResultBytes', runOptions.maxToolResultBytes, MAX_PORTABLE_ALLOCATION_BYTES);
     const replayedCalls = copyReplayedCalls(runOptions.replayedCalls, this.config.maxToolCalls);
     const replayedCallsResumeAtMs = checkReplayResumeAt(runOptions.replayedCallsResumeAtMs, replayedCalls);
@@ -483,10 +352,18 @@ export class PortableEnclave {
         'VALIDATION_ERROR',
       );
     }
+    // `dispose()` can come during every wait before the script starts (see ./disposal)
+    const isDisposed = (): boolean => this.disposed;
+    const notStarted = (): ExecutionResult<T> => ({
+      success: false,
+      error: disposedBeforeStart(),
+      stats: { ...stats, duration: Date.now() - startTime, endTime: Date.now() },
+    });
     const validation = await this.validator.validate(transformed, { preScan: { enabled: false } });
     if (!validation.valid) {
       return failure('ValidationError', 'AgentScript validation failed', 'VALIDATION_ERROR', validation.issues);
     }
+    if (isDisposed()) return notStarted();
     if (refuseDynamicImport(transformed)) {
       return failure('SecurityError', 'Dynamic imports are unavailable', 'SECURITY_VIOLATION');
     }
@@ -497,6 +374,8 @@ export class PortableEnclave {
     ) {
       return review.finish<T>(REVIEW_HALTED, stats);
     }
+    // Nothing below waits before the adapter has the script
+    if (isDisposed()) return review ? review.finish(notStarted(), stats) : notStarted();
 
     try {
       if (sidecar && this.references) {
@@ -509,8 +388,8 @@ export class PortableEnclave {
         transformTemplateLiterals(ast);
         transformed = generate(ast);
       }
-      const policy = new PortableOperationPolicy(
-        this.policyConfig,
+      const policy = new OperationPolicy(
+        this.policyRules,
         onRefusedCall,
         runOptions.replayedCalls,
         runOptions.replayedCallsResumeAtMs,
@@ -530,7 +409,13 @@ export class PortableEnclave {
           if (value) abortController.abort();
         },
         toolHandler: hostToolHandler
-          ? numberToolCalls(review?.wrapToolHandler(hostToolHandler, () => context.aborted) ?? hostToolHandler)
+          ? refuseWhenDisposed(
+              numberToolCalls(
+                review?.wrapToolHandler(refuseWhenDisposed(hostToolHandler, isDisposed), () => context.aborted) ??
+                  hostToolHandler,
+              ),
+              isDisposed,
+            )
           : undefined,
         toolResultOrder: this.options.toolResultOrder,
         onRefusedCall,
@@ -581,6 +466,11 @@ export class PortableEnclave {
     }
   }
 
+  /**
+   * End the use of this enclave: `run()` refuses from now on. A run whose script has not started
+   * ends with the code `EXECUTION_ABORTED`; the script of a run in progress is not interrupted,
+   * and its further tool calls are refused.
+   */
   dispose(): void {
     this.disposed = true;
     this.adapter.dispose();

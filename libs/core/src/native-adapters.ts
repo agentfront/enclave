@@ -1,5 +1,6 @@
 import type { DoubleVmConfig, EnclaveConfig, SandboxAdapter, SecurityLevel } from './types';
 import type { WorkerPoolConfig } from './adapters/worker-pool';
+import { DisposedBeforeStartError } from './disposal';
 import { assertNodeVmAvailable } from './node-vm';
 
 export interface NativeSandboxAdapterOptions {
@@ -7,6 +8,8 @@ export interface NativeSandboxAdapterOptions {
   workerPoolConfig?: Partial<WorkerPoolConfig>;
   securityLevel: SecurityLevel;
   doubleVmConfig: DoubleVmConfig;
+  /** Whether the enclave was disposed since it asked for the adapter: a pool then starts no worker */
+  isDisposed?: () => boolean;
 }
 
 /** Why an Enclave without a `sandboxAdapter` cannot run here (see native-adapters.browser.ts); in Node.js it can. */
@@ -18,6 +21,7 @@ export async function createNativeSandboxAdapter({
   workerPoolConfig,
   securityLevel,
   doubleVmConfig,
+  isDisposed,
 }: NativeSandboxAdapterOptions): Promise<SandboxAdapter> {
   if (doubleVmConfig.enabled || adapter === 'vm') {
     assertNodeVmAvailable();
@@ -32,6 +36,7 @@ export async function createNativeSandboxAdapter({
       import('./adapters/worker-pool/index.js'),
       import('./double-vm/index.js'),
     ]);
+    if (isDisposed?.()) throw new DisposedBeforeStartError();
     const pool = new WorkerPoolAdapter(workerPoolConfig, securityLevel, doubleVmConfig);
     try {
       await pool.initialize();
@@ -67,9 +72,7 @@ export async function createNativeSandboxAdapter({
       break;
     }
 
-    case 'isolated-vm':
-      throw new Error('isolated-vm adapter not yet implemented');
-
+    // The constructor accepts no other name (see ./enclave-options)
     default:
       throw new Error(`Unknown adapter: ${adapter}`);
   }

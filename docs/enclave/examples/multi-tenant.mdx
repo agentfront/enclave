@@ -66,27 +66,25 @@ function getTenantContext(req: Request): TenantContext {
 import { Enclave } from '@enclave-vm/core';
 
 class TenantEnclaveService {
-  private enclave: Enclave;
-
-  constructor() {
-    this.enclave = new Enclave({
-      securityLevel: 'STRICT',
-      toolHandler: this.createTenantToolHandler.bind(this),
-    });
-  }
-
   async execute(code: string, context: TenantContext) {
-    // Apply tenant-specific limits
-    const result = await this.enclave.run(code, {
+    // Limits belong to the enclave, so each execution gets one with the limits of its tenant
+    const enclave = new Enclave({
+      securityLevel: 'STRICT',
       timeout: context.quotas.maxDurationMs,
       maxToolCalls: context.quotas.maxToolCalls,
-      context, // Pass to tool handler
+      toolHandler: this.createTenantToolHandler(context),
     });
 
-    // Log execution for audit
-    await this.logExecution(context, code, result);
+    try {
+      const result = await enclave.run(code);
 
-    return result;
+      // Log execution for audit
+      await this.logExecution(context, code, result);
+
+      return result;
+    } finally {
+      enclave.dispose();
+    }
   }
 
   private createTenantToolHandler(context: TenantContext) {

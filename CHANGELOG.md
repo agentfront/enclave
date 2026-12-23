@@ -15,6 +15,10 @@ For detailed changes to individual packages, see their respective changelogs:
 - `@enclave-vm/core`: a tool call that a review hook allows after the deadline is refused with `Execution aborted`, and its handler does not start.
 - `@enclave-vm/core`: where a script has a `Proxy`, it is a constructor of the runtime with every setting, and until a script's first `await` host callbacks run in the async resource of the script. `libs/core/CHANGELOG.md` has the details.
 - `@enclave-vm/core`: the interpreter (`InterpreterAdapter`, the browser entry, `PortableEnclave`, `AgentScriptRunner`) gives a script the values, error names and messages, order of `parallel()` calls and, in an `Enclave`, the grace after the deadline that the double VM gives it. `Array.from`, `replace` and `replaceAll` take a function. `libs/core/CHANGELOG.md` lists what a host may notice.
+- `@enclave-vm/core`: `dispose()` also ends runs whose script has not started (`EXECUTION_ABORTED`), and further tool calls of a running script are refused. An `Enclave` can be used again afterwards, as before.
+- `@enclave-vm/core`: the tool policy in `doubleVm.parentValidation` is changed, and a tool call can be refused that was not before: compare the policy you set with the double VM page of the docs. Options of a wrong type are refused with an error that names the option. `libs/core/CHANGELOG.md` has the list.
+- `@enclave-vm/core`: a `customAnalyzer` has 5 seconds to answer (`scoringGate.localLlm.timeoutMs`), and `scoringGate.scoring` takes precedence over `scorer`.
+- `@enclave-vm/browser`: members of `doubleIframe.parentValidation` and `secureProxyConfig` that are `undefined` or `null` keep their defaults. The constructor refuses, by name, patterns that are not a `RegExp`, a rate that is not a finite number, thresholds and overrides that are not an integer of at least 1, and `customSerializablePatterns` entries without a `detectBody`.
 
 ## [2.21.0] - 2026-11-24
 
