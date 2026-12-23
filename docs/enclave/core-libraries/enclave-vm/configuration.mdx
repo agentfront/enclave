@@ -81,6 +81,7 @@ The constructor checks the options below and throws a `TypeError` for a value ou
 | `doubleVm.parentValidation.suspiciousPatterns` | A list of detectors, each with a `detect` function (see [Detection Pattern Interface](/core-libraries/enclave-vm/double-vm#detection-pattern-interface)) |
 | `doubleVm.parentValidation.maxOperationsPerSecond` | Finite number of at least 1 |
 | `doubleVm.parentValidation.rapidEnumerationThreshold`, each value of `.rapidEnumerationOverrides` | Integer of at least 1 |
+| `scoringGate.localLlm.timeoutMs` | Integer from 1 to 2147483647 |
 
 ## Console
 
@@ -212,13 +213,14 @@ const enclave = new Enclave({
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `scoringGate.scorer` | string | `'disabled'` | Scorer type: `disabled`, `rule-based`, `local-llm`, `external-api` |
-| `scoringGate.scoring` | object | - | Progressive scoring (`strategy: 'progressive'`): the rule-based scorer first, a detailed scorer when its score reaches `escalationThreshold` (default 30) |
+| `scoringGate.scoring` | object | - | How to score; decides when `scorer` is given as well, also next to `scorer: 'disabled'`. Progressive scoring (`strategy: 'progressive'`): the rule-based scorer first, a detailed scorer when its score reaches `escalationThreshold` (default 30) |
 | `scoringGate.blockThreshold` | number | 70 | A script with a score at or above it is not run |
 | `scoringGate.warnThreshold` | number | 40 | A script with a score at or above it runs, with `scoringResult.warned` set |
 | `scoringGate.failOpen` | boolean | true | Whether a script runs when the scorer cannot give its answer |
 | `scoringGate.customRules` | object | - | Base scores of the rule-based scorer by rule id, 0 to 100; `0` turns a rule off |
 | `scoringGate.toolNamespaces` | object | the enclave's `toolNamespaces` | The namespaces whose method calls are scored as tool calls |
 | `scoringGate.localLlm` | object | - | Configuration of the `local-llm` scorer (`modelId`, `mode`, `customAnalyzer`, `fallbackToRules`, `vectoriaConfig`) |
+| `scoringGate.localLlm.timeoutMs` | number | 5000 | How long one call of your `customAnalyzer` may take. An analyzer that has not answered by then has failed |
 | `scoringGate.externalApi.endpoint` | string | - | External API endpoint |
 | `scoringGate.externalApi.apiKey` | string | - | API key for external service, sent as a Bearer token |
 | `scoringGate.externalApi.timeoutMs` | number | 5000 | API timeout |

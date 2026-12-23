@@ -535,8 +535,8 @@ export class Enclave {
       );
     }
 
-    // Initialize scoring gate if configured
-    if (options.scoringGate && options.scoringGate.scorer !== 'disabled') {
+    // Initialize scoring gate if configured (`scoring` takes precedence over `scorer`)
+    if (options.scoringGate && (options.scoringGate.scoring || options.scoringGate.scorer !== 'disabled')) {
       // The gate reads a call through a tool namespace as the tool call it is: it gets the
       // namespaces of this enclave unless the host configured the gate's own.
       this.scoringGate = new ScoringGate({

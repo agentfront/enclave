@@ -1010,7 +1010,7 @@ const enclave = new Enclave({
 | Option           | Default                        | Description                                                                                     |
 | ---------------- | ------------------------------ | ----------------------------------------------------------------------------------------------- |
 | `scorer`         | `'disabled'`                   | Which scorer answers                                                                            |
-| `scoring`        | -                              | Progressive scoring: the rule-based scorer first, a detailed scorer for scripts that score high |
+| `scoring`        | -                              | Progressive scoring: the rules first, a detailed scorer for high scores; goes ahead of `scorer` |
 | `blockThreshold` | 70                             | A script with a score at or above it is not run                                                 |
 | `warnThreshold`  | 40                             | A script with a score at or above it runs, with `scoringResult.warned` set                      |
 | `failOpen`       | `true`                         | Whether a script runs when the scorer cannot give its answer                                    |
@@ -1040,7 +1040,7 @@ The `local-llm` scorer loads no model: without a `customAnalyzer` it scores with
 
 ### Custom Analyzer
 
-A custom analyzer replaces the keyword heuristic of the `local-llm` scorer, for example with a call to a model or a static analyzer of your own:
+A custom analyzer replaces the keyword heuristic of the `local-llm` scorer, for example with a call to a model or a static analyzer of your own. One call may take `localLlm.timeoutMs` (default 5000); an analyzer that has not answered by then has failed, like one that throws:
 
 ```typescript
 import { Enclave, type LocalLlmConfig } from '@enclave-vm/core';
