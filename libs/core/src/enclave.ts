@@ -512,7 +512,8 @@ export class Enclave {
     this.transformCode = options.transform !== false; // Default: true
     this.guardsReflectionKeys = presetName === 'agentscript' || presetName === 'babel';
     this.freezeBuiltinPrototypes = !(this.guardsReflectionKeys && this.validateCode);
-    this.setsArrayConstructor = !this.validateCode && this.config.memoryLimit > 0;
+    const configured = !this.validateCode || presetName === 'standard' || presetName === 'permissive';
+    this.setsArrayConstructor = configured && this.config.memoryLimit > 0;
     if (!this.validateCode) warnSwitchedOff('validate');
     if (!this.transformCode) warnSwitchedOff('transform');
 

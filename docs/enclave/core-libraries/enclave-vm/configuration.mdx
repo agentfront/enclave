@@ -146,7 +146,7 @@ seenById.set(5000000, true); // 16 bytes
 
 For the same reason an array method does not work on a receiver that is longer than an array may be: `[].indexOf.call({ length: 1e15 }, x)` fails with `MEMORY_LIMIT_EXCEEDED` instead of walking that length. One call into a built-in is not interrupted at the deadline, so its length is what bounds it. Of an object that is not an array the length is read once.
 
-With `validate: false`, a memory limit has a price outside the script. Once an enclave with `validate: false` and a memory limit has run a script (the limit is 1 MB unless you set it), `slice`, `map`, `filter` and `splice` are slower for every array in the same thread, those of your application included. It lasts as long as the thread; `dispose()` does not end it. Measured on Node.js 24:
+With `validate: false`, and with the preset `standard` or `permissive`, a memory limit has a price outside the script. Once such an enclave with a memory limit has run a script (the limit is 1 MB unless you set it), `slice`, `map`, `filter` and `splice` are slower for every array in the same thread, those of your application included. It lasts as long as the thread; `dispose()` does not end it. Measured on Node.js 24:
 
 | Call | Before | After |
 |------|--------|-------|
@@ -157,7 +157,7 @@ With `validate: false`, a memory limit has a price outside the script. Once an e
 
 `concat`, `flat` and `flatMap` take about 0.05 µs more per call, so it shows with short lists only.
 
-An enclave with validation on, or with `memoryLimit: 0`, does not cause this. With `adapter: 'worker_threads'` it stays in the worker's thread, and the arrays of your application are as fast as before.
+An enclave with validation on and another preset (the default is `agentscript`), or with `memoryLimit: 0`, does not cause this. With `adapter: 'worker_threads'` it stays in the worker's thread, and the arrays of your application are as fast as before.
 
 It does not count a copy (a script can hold many arrays that are each within the limit), and it does not count object literals. A script that goes over the limit fails with `MEMORY_LIMIT_EXCEEDED`. A script that catches that error can still return a value. Once the limit has refused a run more than once, nothing more that counts toward the limit can be added in that run. A refusal while the host reads the returned value (a getter of the script) fails the run. With a limit set, the VM adapters also measure the returned value: one whose serialized size is estimated above `memoryLimit`, or above 50 MB where the limit is larger, fails with `SERIALIZATION_LIMIT_EXCEEDED`.
 

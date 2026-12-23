@@ -152,7 +152,7 @@ Use the worker pool adapter when:
 - Running code from completely untrusted sources
 - You need a script to be stopped even if it cannot be interrupted
 - A heap limit per worker is wanted as a backstop behind the sandbox's own `memoryLimit`
-- Scripts run with `validate: false` and a memory limit: the [slower array methods](/core-libraries/enclave-vm/configuration#memory-tracking) then stay in the worker's thread
+- Scripts run with a memory limit and `validate: false`, or with the preset `standard` or `permissive`: the [slower array methods](/core-libraries/enclave-vm/configuration#memory-tracking) then stay in the worker's thread
 - Processing many concurrent executions
 
 Use the default VM adapter when:

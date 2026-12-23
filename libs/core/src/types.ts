@@ -1067,7 +1067,7 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    * With `false` and a `memoryLimit` (1 MB by default), `slice`, `map`, `filter` and `splice` are
    * slower for every array of the thread once a script has run, until the thread ends; `concat`,
    * `flat` and `flatMap` take about 50 ns more per call. With the worker_threads adapter that is
-   * the worker's thread.
+   * the worker's thread. The presets `standard` and `permissive` do the same with validation on.
    *
    * Default: true
    */
