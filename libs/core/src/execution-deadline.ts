@@ -31,6 +31,8 @@
  * @packageDocumentation
  */
 
+import { CallRefusedError } from './refused-call';
+
 /**
  * How long a script gets, after the deadline, to finish with the result of the last host call
  * that was in flight. Within one thread that takes no time at all (promise jobs); the margin is
@@ -41,11 +43,14 @@ export const IDLE_GRACE_MS = 250;
 /** The longest delay a timer takes; a longer wait is treated as this one */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** Refuses a tool call that is ready to start after the deadline; a script gets it as the enclave's refusal */
-export class ExecutionAbortedError extends Error {
+/**
+ * Refuses a tool call that is ready to start after the deadline, or after the enclave was disposed;
+ * a script gets it as the enclave's refusal
+ */
+export class ExecutionAbortedError extends CallRefusedError {
   override readonly name = 'AbortError';
-  constructor() {
-    super('Execution aborted');
+  constructor(message = 'Execution aborted') {
+    super(message, 'EXECUTION_ABORTED');
   }
 }
 

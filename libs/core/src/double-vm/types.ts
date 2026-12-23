@@ -35,6 +35,11 @@ export interface SuspiciousPattern {
   /**
    * Detection function
    *
+   * It is carried into the parent VM as its source text, so it can use its parameters and the
+   * standard globals, and nothing of the code around it. It answers at once (no `await`). A
+   * detector that throws refuses the call. Where the double VM does not run the scripts, the
+   * function itself is called in the host process.
+   *
    * @param operationName - The operation being executed
    * @param args - The arguments being passed
    * @param history - Previous operations in this execution
@@ -54,11 +59,8 @@ export interface SerializableSuspiciousPattern {
   id: string;
   /** Human-readable description */
   description: string;
-  /**
-   * Detection function body as a string
-   * Will be wrapped in: `function(operationName, args, history) { ... }`
-   */
-  detectBody: string;
+  /** The detector as the text of an expression that evaluates to a function */
+  detect: string;
 }
 
 /**
@@ -101,7 +103,8 @@ export interface ParentValidationConfig {
 
   /**
    * Threshold for RAPID_ENUMERATION detection.
-   * Same operation called more than this many times in 5 seconds is suspicious.
+   * Same operation called more than this many times in 5 seconds is suspicious. Where the double VM
+   * does not run the scripts, this many calls pass and the next one is refused.
    * @default 30
    */
   rapidEnumerationThreshold: number;

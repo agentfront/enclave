@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import type { SessionId, CallId, SessionStats } from '@enclave-vm/types';
+import type { SessionId, CallId, SessionLimits, SessionStats } from '@enclave-vm/types';
 import { generateCallId, generateSessionId, DEFAULT_SESSION_LIMITS } from '@enclave-vm/types';
 import type {
   Session as ISession,
@@ -18,6 +18,8 @@ import type {
   AsyncToolHandler,
 } from '../session-types';
 import type { ExecutionStats } from '../types';
+import { stringifyWithin, utf8Length, JsonTooLargeError, JsonTraversalLimitError } from '../bounded-json';
+import { MAX_TIMEOUT_MS } from '../enclave-options';
 import { SessionEmitter, createSessionEmitter } from './session-emitter';
 import { SessionStateMachine, createSessionStateMachine } from './session-state-machine';
 
@@ -41,9 +43,72 @@ export interface SessionOptions {
   sessionId?: SessionId;
 
   /**
-   * TTL in milliseconds
+   * TTL in milliseconds: the session ends when it has passed, counted from its creation. With
+   * `config.limits.sessionTtlMs` as well, the shorter one holds. A finite number: leave it out for
+   * a session that does not end by itself.
    */
   ttlMs?: number;
+}
+
+/** The members of `config.limits` the session applies */
+const APPLIED_LIMITS = [
+  'sessionTtlMs',
+  'maxToolCalls',
+  'maxStdoutBytes',
+  'maxToolResultBytes',
+  'heartbeatIntervalMs',
+] as const;
+
+type AppliedLimits = Partial<Record<(typeof APPLIED_LIMITS)[number], number>>;
+
+/**
+ * @returns undefined when it is not set; `Infinity` is a limit nothing reaches
+ * @throws TypeError unless `value` is a number
+ */
+function readLimit(name: string, value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || Number.isNaN(value)) throw new TypeError(`${name} must be a number`);
+  return value;
+}
+
+/**
+ * How long a session lives. Its first event says when it ends, so the end is a date: `Infinity` is
+ * refused here.
+ *
+ * @throws TypeError unless `createdAt` and `value` milliseconds are a valid date
+ */
+function readLifetime(name: string, value: unknown, createdAt: number): number | undefined {
+  const ttlMs = readLimit(name, value);
+  if (ttlMs !== undefined && Number.isNaN(new Date(createdAt + ttlMs).getTime())) {
+    throw new TypeError(`${name} must be a finite number of milliseconds after which there is a valid date`);
+  }
+  return ttlMs;
+}
+
+/** @throws TypeError for a limit that is not a number */
+function readLimits(limits: Partial<SessionLimits> | null | undefined): AppliedLimits {
+  if (limits === undefined || limits === null) return {};
+  if (typeof limits !== 'object') throw new TypeError('Session limits must be an object');
+  const applied: AppliedLimits = {};
+  for (const name of APPLIED_LIMITS) {
+    applied[name] = readLimit(`Session limits.${name}`, limits[name]);
+  }
+  return applied;
+}
+
+/** The part of `text` that fits in `bytes` bytes of UTF-8, without a character cut in two */
+function withinBytes(text: string, bytes: number): string {
+  const start = Buffer.from(text, 'utf8').subarray(0, Math.max(0, bytes));
+  // `stream` keeps back a character whose last bytes are missing
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(start, { stream: true });
+}
+
+/** Why a session ended whose lifetime has passed */
+const LIFETIME_OVER = 'Session lifetime exceeded';
+
+/** An error of the session's own, with the code a caller tells it by */
+function limitError(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
 }
 
 /**
@@ -60,6 +125,11 @@ export class Session implements ISession {
   private readonly stateMachine: SessionStateMachine;
   private readonly config: SessionConfig;
   private readonly toolHandler?: AsyncToolHandler;
+  private readonly limits: AppliedLimits;
+  /** Whether the session ends at `expiresAt`: only a lifetime that was given is applied */
+  private readonly hasLifetime: boolean;
+  private lifetimeTimer: ReturnType<typeof setTimeout> | null = null;
+  private stdoutEnded = false;
   private _pendingToolCall: PendingToolCall | null = null;
   /**
    * How the promise of the pending tool call is settled. Kept beside the pending call and tied
@@ -84,9 +154,15 @@ export class Session implements ISession {
     this.config = options.config ?? {};
     this.toolHandler = options.toolHandler;
 
+    this.limits = readLimits(this.config.limits);
+
     // Calculate expiration
-    const ttlMs = options.ttlMs ?? this.config.limits?.sessionTtlMs ?? DEFAULT_SESSION_LIMITS.sessionTtlMs;
-    this.expiresAt = this.createdAt + ttlMs;
+    const lifetimes = [
+      readLifetime('Session ttlMs', options.ttlMs, this.createdAt),
+      readLifetime('Session limits.sessionTtlMs', this.limits.sessionTtlMs, this.createdAt),
+    ].filter((ttl): ttl is number => ttl !== undefined);
+    this.hasLifetime = lifetimes.length > 0;
+    this.expiresAt = this.createdAt + (this.hasLifetime ? Math.min(...lifetimes) : DEFAULT_SESSION_LIMITS.sessionTtlMs);
 
     // Initialize stats
     this.stats = {
@@ -149,24 +225,43 @@ export class Session implements ISession {
     this.events.emitSessionInit();
 
     // Start heartbeat if configured
-    const heartbeatMs = this.config.heartbeatIntervalMs ?? DEFAULT_SESSION_LIMITS.heartbeatIntervalMs;
+    const heartbeatMs =
+      this.limits.heartbeatIntervalMs ?? this.config.heartbeatIntervalMs ?? DEFAULT_SESSION_LIMITS.heartbeatIntervalMs;
     if (heartbeatMs > 0) {
       this.startHeartbeat(heartbeatMs);
     }
 
     // Transition to running
     this.stateMachine.transition({ type: 'running' });
+
+    if (this.hasLifetime) {
+      this.watchLifetime();
+    }
   }
 
   /**
    * Emit stdout output
+   *
+   * With `limits.maxStdoutBytes`, the output ends where the limit is reached: the chunk that goes
+   * over it is cut there, and later ones are dropped.
    */
   emitStdout(chunk: string): void {
-    if (this.stateMachine.isTerminal()) {
+    if (this.stateMachine.isTerminal() || this.stdoutEnded) {
       return; // Ignore after session ends
     }
-    this.stdoutBytes += Buffer.byteLength(chunk, 'utf8');
-    this.events.emitStdout(chunk);
+    const maxBytes = this.limits.maxStdoutBytes;
+    let text = chunk;
+    let bytes = Buffer.byteLength(chunk, 'utf8');
+    if (maxBytes !== undefined && this.stdoutBytes + bytes > maxBytes) {
+      this.stdoutEnded = true;
+      text = withinBytes(chunk, maxBytes - this.stdoutBytes);
+      bytes = Buffer.byteLength(text, 'utf8');
+    }
+    this.stdoutBytes += bytes;
+    if (!this.stdoutEnded || text !== '') this.events.emitStdout(text);
+    if (this.stdoutEnded) {
+      this.events.emitLog('warn', `The output reached the limit of ${maxBytes} bytes: the rest is dropped`);
+    }
   }
 
   /**
@@ -182,13 +277,23 @@ export class Session implements ISession {
   /**
    * Request a tool call
    *
-   * Transitions to waiting_for_tool state and emits tool_call event.
+   * Transitions to waiting_for_tool state and emits tool_call event. A call over
+   * `limits.maxToolCalls`, or after the lifetime of the session, is refused and reaches nobody.
    *
    * @returns Promise that resolves when tool result is submitted
    */
   async requestToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {
     if (this.state !== 'running') {
       throw new Error(`Cannot request tool call in state: ${this.state}`);
+    }
+    // The timer of the lifetime fires between jobs only: a caller that kept the thread gets here first
+    if (this.hasLifetime && Date.now() > this.expiresAt) {
+      await this.cancel(LIFETIME_OVER);
+      throw limitError(LIFETIME_OVER, 'SESSION_CANCELLED');
+    }
+    const maxToolCalls = this.limits.maxToolCalls;
+    if (maxToolCalls !== undefined && this.stats.toolCallCount >= maxToolCalls) {
+      throw limitError(`Maximum tool call limit exceeded (${maxToolCalls})`, 'MAX_TOOL_CALLS_EXCEEDED');
     }
 
     const callId = generateCallId();
@@ -267,12 +372,29 @@ export class Session implements ISession {
 
     // Resolve or reject the tool call promise
     if (result.success) {
-      settlement?.resolve(result.value);
+      const refusal = this.checkResultSize(result.value);
+      if (refusal) settlement?.reject(refusal);
+      else settlement?.resolve(result.value);
     } else {
       const error = new Error(result.error?.message ?? 'Tool call failed');
       (error as Error & { code?: string }).code = result.error?.code;
       settlement?.reject(error);
     }
+  }
+
+  /** The error of a tool result over `limits.maxToolResultBytes`, counted in the bytes of its JSON */
+  private checkResultSize(value: unknown): Error | undefined {
+    const maxBytes = this.limits.maxToolResultBytes;
+    if (maxBytes === undefined || maxBytes === Infinity) return undefined;
+    try {
+      const json = stringifyWithin(value, maxBytes);
+      if (json === undefined || utf8Length(json) <= maxBytes) return undefined;
+    } catch (error: unknown) {
+      if (!(error instanceof JsonTooLargeError) && !(error instanceof JsonTraversalLimitError)) {
+        return limitError('Tool result must be JSON-serializable', 'TOOL_RESULT_NOT_JSON');
+      }
+    }
+    return limitError(`Tool result exceeds the limit of ${maxBytes} bytes`, 'TOOL_RESULT_TOO_LARGE');
   }
 
   /**
@@ -283,7 +405,7 @@ export class Session implements ISession {
       return;
     }
 
-    this.stopHeartbeat();
+    this.stopTimers();
     this.stats.endTime = Date.now();
     this.stats.duration = this.stats.endTime - this.stats.startTime;
 
@@ -310,7 +432,7 @@ export class Session implements ISession {
       return;
     }
 
-    this.stopHeartbeat();
+    this.stopTimers();
     this.stats.endTime = Date.now();
     this.stats.duration = this.stats.endTime - this.stats.startTime;
 
@@ -346,7 +468,7 @@ export class Session implements ISession {
       return;
     }
 
-    this.stopHeartbeat();
+    this.stopTimers();
     this.stats.endTime = Date.now();
     this.stats.duration = this.stats.endTime - this.stats.startTime;
 
@@ -472,20 +594,42 @@ export class Session implements ISession {
    * Start heartbeat timer
    */
   private startHeartbeat(intervalMs: number): void {
-    this.heartbeatInterval = setInterval(() => {
-      if (!this.stateMachine.isTerminal()) {
-        this.events.emitHeartbeat();
-      }
-    }, intervalMs);
+    this.heartbeatInterval = setInterval(
+      () => {
+        if (!this.stateMachine.isTerminal()) {
+          this.events.emitHeartbeat();
+        }
+      },
+      // A longer delay than a timer holds would fire at once
+      Math.min(intervalMs, MAX_TIMEOUT_MS),
+    );
   }
 
   /**
-   * Stop heartbeat timer
+   * End the session once its lifetime has passed. A lifetime longer than a timer holds is waited
+   * for in parts. In Node.js, the wait alone does not keep the process alive.
    */
-  private stopHeartbeat(): void {
+  private watchLifetime(): void {
+    const left = this.expiresAt - Date.now();
+    if (left <= 0) {
+      void this.cancel(LIFETIME_OVER);
+      return;
+    }
+    this.lifetimeTimer = setTimeout(() => this.watchLifetime(), Math.min(left, MAX_TIMEOUT_MS));
+    this.lifetimeTimer.unref?.();
+  }
+
+  /**
+   * Stop the timers of the heartbeat and of the lifetime
+   */
+  private stopTimers(): void {
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
+    }
+    if (this.lifetimeTimer) {
+      clearTimeout(this.lifetimeTimer);
+      this.lifetimeTimer = null;
     }
   }
 

@@ -8,6 +8,8 @@
  * @packageDocumentation
  */
 
+import * as acorn from 'acorn';
+
 import type { SuspiciousPattern, SerializableSuspiciousPattern, OperationHistory } from './types';
 
 /**
@@ -192,75 +194,123 @@ export const DEFAULT_SUSPICIOUS_PATTERNS: SuspiciousPattern[] = [
 ];
 
 /**
+ * The function of each detector seen so far, as an expression: the text of a function does not change.
+ * The built-in ones are arrow functions, whose text is one: they are not parsed.
+ */
+const detectorExpressions = new WeakMap<SuspiciousPattern['detect'], string>(
+  DEFAULT_SUSPICIOUS_PATTERNS.map(({ detect }) => [detect, Function.prototype.toString.call(detect)]),
+);
+
+/** The option custom detectors are given in, as the messages name it */
+const DETECTORS_OPTION = 'doubleVm.parentValidation.suspiciousPatterns';
+
+/** What the parser gives for `text` between `before` and `after`, in the parent VM's strict mode */
+function parseBetween(before: string, text: string, after: string): acorn.Expression | undefined {
+  try {
+    const program = acorn.parse(`'use strict'; (${before}${text}${after});`, {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+    });
+    const statement = program.body[1];
+    return statement.type === 'ExpressionStatement' ? statement.expression : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseFunction(text: string): acorn.FunctionExpression | acorn.ArrowFunctionExpression | undefined {
+  const node = parseBetween('', text, '\n');
+  return node?.type === 'FunctionExpression' || node?.type === 'ArrowFunctionExpression' ? node : undefined;
+}
+
+/**
+ * A detector as the text of an expression that evaluates to it, with its own parameters.
+ *
+ * `toString()` gives a function or an arrow function as such an expression. A method (`detect(name)
+ * { ... }` in an object or a class) is one with the word `function` in the place of its name. The
+ * word `async` is left out: a detector answers at once, and one that awaits is refused.
+ *
+ * @throws TypeError for a function that cannot run in another realm as it is written
+ */
+function detectorExpression(pattern: SuspiciousPattern): string {
+  const known = detectorExpressions.get(pattern.detect);
+  if (known !== undefined) return known;
+
+  const text = Function.prototype.toString.call(pattern.detect);
+  let expression = text;
+  const written = parseFunction(text);
+  if (written?.async) {
+    expression = text.slice('async'.length);
+  } else if (!written) {
+    const before = 'class { ';
+    const holder = parseBetween(before, text, '\n}');
+    const method = holder?.type === 'ClassExpression' ? holder.body.body[0] : undefined;
+    if (method?.type === 'MethodDefinition') {
+      const offset = `'use strict'; (${before}`.length;
+      expression = `function ${text.slice(method.value.start - offset, method.value.end - offset)}`;
+      if (method.value.generator) expression = '';
+    }
+  }
+
+  const carried = parseFunction(expression);
+  if (!carried || carried.generator) {
+    throw new TypeError(
+      `${DETECTORS_OPTION}: the detector "${pattern.id}" cannot be carried into the parent VM. It must be a function ` +
+        'written in JavaScript that returns true or false: not a native or bound function, a class or a generator, ' +
+        'and without await, super or private names',
+    );
+  }
+  detectorExpressions.set(pattern.detect, expression);
+  return expression;
+}
+
+/**
  * Convert a SuspiciousPattern to serializable form
  *
- * Since functions cannot be passed across VM boundaries,
- * we extract the function body as a string.
+ * Since functions cannot be passed across VM boundaries, the detector is carried over as its own
+ * source text, whole: its parameters keep the names they were given. What it reads from the code
+ * around it does not come along. Such a detector throws in the parent VM, and a detector that
+ * throws refuses the call it was asked about.
  *
- * @remarks
- * This function expects standard JavaScript function definitions. It may not work
- * correctly with:
- * - Minified/bundled code where functions are transformed
- * - Native functions (returns "[native code]")
- * - Functions with unusual formatting
- *
- * @throws {Error} If the function cannot be serialized or appears malformed
+ * @throws {TypeError} If the detector is not a function that can run in another realm as it is written
  */
 export function serializePattern(pattern: SuspiciousPattern): SerializableSuspiciousPattern {
   if (typeof pattern.detect !== 'function') {
-    throw new Error(`Pattern "${pattern.id}": detect must be a function`);
-  }
-
-  const funcStr = pattern.detect.toString();
-
-  // Validate the function string is usable
-  if (funcStr.includes('[native code]')) {
-    throw new Error(`Pattern "${pattern.id}": Cannot serialize native functions`);
-  }
-
-  // Extract the function body
-  // Handles arrow functions: (a, b, c) => { body } or (a, b, c) => expr
-  // Handles regular functions: function(a, b, c) { body }
-  let detectBody: string;
-
-  try {
-    if (funcStr.includes('=>')) {
-      // Arrow function
-      const arrowIndex = funcStr.indexOf('=>');
-      const bodyPart = funcStr.substring(arrowIndex + 2).trim();
-
-      if (bodyPart.startsWith('{')) {
-        // Block body - extract contents
-        detectBody = bodyPart.slice(1, -1).trim();
-      } else {
-        // Expression body - wrap in return
-        detectBody = `return ${bodyPart};`;
-      }
-    } else {
-      // Regular function - extract body between first { and last }
-      const firstBrace = funcStr.indexOf('{');
-      const lastBrace = funcStr.lastIndexOf('}');
-
-      if (firstBrace === -1 || lastBrace === -1 || firstBrace >= lastBrace) {
-        throw new Error('Could not extract function body');
-      }
-
-      detectBody = funcStr.substring(firstBrace + 1, lastBrace).trim();
-    }
-
-    // Basic validation that extracted body is not empty
-    if (!detectBody || detectBody.length === 0) {
-      throw new Error('Extracted function body is empty');
-    }
-  } catch (error) {
-    throw new Error(`Pattern "${pattern.id}": Failed to serialize detect function - ${(error as Error).message}`);
+    throw new TypeError(`${DETECTORS_OPTION}: the detector "${pattern.id}" must have a detect function`);
   }
 
   return {
     id: pattern.id,
     description: pattern.description,
-    detectBody,
+    detect: detectorExpression(pattern),
   };
+}
+
+/** The kinds of function that give no answer when they are called, by the tag every realm gives them */
+const ANSWERS_LATER: ReadonlySet<string> = new Set([
+  '[object AsyncFunction]',
+  '[object GeneratorFunction]',
+  '[object AsyncGeneratorFunction]',
+]);
+
+/**
+ * Check the detectors that are called in this process as the functions they are, where no parent
+ * VM applies the policy (see ../operation-policy).
+ *
+ * @throws {TypeError} For a function that does not return its answer
+ */
+export function assertCallableDetectors(patterns: readonly SuspiciousPattern[]): void {
+  for (const { id, detect } of patterns) {
+    if (
+      ANSWERS_LATER.has(Object.prototype.toString.call(detect)) ||
+      /^class\b/.test(Function.prototype.toString.call(detect))
+    ) {
+      throw new TypeError(
+        `${DETECTORS_OPTION}: the detector "${id}" must return true or false when it is called: ` +
+          'not an async function, a generator or a class',
+      );
+    }
+  }
 }
 
 /**
@@ -268,86 +318,4 @@ export function serializePattern(pattern: SuspiciousPattern): SerializableSuspic
  */
 export function serializePatterns(patterns: SuspiciousPattern[]): SerializableSuspiciousPattern[] {
   return patterns.map(serializePattern);
-}
-
-/**
- * Dangerous patterns that should not appear in detectBody
- *
- * These patterns could indicate code injection attempts:
- * - Function/class declarations trying to break out of the function body
- * - Module system access (require, import)
- * - Global object access
- */
-const DANGEROUS_BODY_PATTERNS = [
-  /\bfunction\s+[a-zA-Z_$][a-zA-Z0-9_$]*\s*\(/g, // Named function declarations
-  /\bclass\s+[a-zA-Z_$]/g, // Class declarations
-  /\brequire\s*\(/g, // CommonJS require
-  /\bimport\s*\(/g, // Dynamic import
-  /\bimport\s+/g, // Static import
-  /\bglobal\b/g, // Global object
-  /\bglobalThis\b/g, // GlobalThis object
-  /\bprocess\b/g, // Node.js process
-  /<\/script/gi, // Script tag breakout
-  /<!--/g, // HTML comment injection
-];
-
-/**
- * Validate detectBody for potential code injection
- *
- * @param detectBody - The function body string to validate
- * @param patternId - Pattern ID for error messages
- * @throws Error if dangerous patterns are detected
- */
-function validateDetectBody(detectBody: string, patternId: string): void {
-  for (const pattern of DANGEROUS_BODY_PATTERNS) {
-    pattern.lastIndex = 0;
-    if (pattern.test(detectBody)) {
-      throw new Error(
-        `Pattern "${patternId}": detectBody contains potentially dangerous code. ` +
-          `Custom patterns should only contain detection logic, not function declarations, ` +
-          `imports, or global object access.`,
-      );
-    }
-  }
-}
-
-/**
- * Create detection function source code for parent VM
- *
- * This generates JavaScript code that recreates the detection functions
- * inside the parent VM context.
- *
- * @remarks
- * **Security Warning**: Custom patterns are provided by developers (not end users)
- * and execute in the parent VM context. The parent VM is trusted infrastructure
- * with limited capabilities (no require, no global). However, patterns should
- * be reviewed carefully as they become part of the security validation layer.
- *
- * Basic validation is performed to detect obvious injection attempts, but
- * determined attackers with code-level access could potentially bypass this.
- * Only use patterns from trusted sources.
- *
- * @param patterns - Serialized patterns to generate code for
- * @returns JavaScript code string defining the pattern array
- * @throws Error if any pattern contains dangerous code
- */
-export function generatePatternDetectorsCode(patterns: SerializableSuspiciousPattern[]): string {
-  // Validate all pattern bodies before generating code
-  for (const p of patterns) {
-    validateDetectBody(p.detectBody, p.id);
-  }
-
-  const patternDefs = patterns
-    .map(
-      (p) => `{
-    id: ${JSON.stringify(p.id)},
-    description: ${JSON.stringify(p.description)},
-    detect: function(operationName, args, history) {
-      ${p.detectBody}
-    }
-  }`,
-    )
-    .join(',\n  ');
-
-  return `[${patternDefs}]`;
 }

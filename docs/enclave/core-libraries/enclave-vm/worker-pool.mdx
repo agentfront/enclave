@@ -214,9 +214,27 @@ enclave.dispose();
 pool.dispose();
 ```
 
+The workers apply the tool policy of the pool. What you set in `doubleVm.parentValidation` of the enclave is applied by the enclave, in front of your tool handler and next to the policy of the pool (see [Without the Double VM](/core-libraries/enclave-vm/double-vm#without-the-double-vm)). A pool you create yourself takes its policy as its third argument, with every member given:
+
+```ts
+const pool = new WorkerPoolAdapter({ maxWorkers: 8 }, 'STANDARD', {
+  enabled: true,
+  parentTimeoutBuffer: 1000,
+  parentValidation: {
+    validateOperationNames: true,
+    blockedOperationPatterns: [/^admin:/i],
+    maxOperationsPerSecond: 100,
+    blockSuspiciousSequences: true,
+    rapidEnumerationThreshold: 30,
+    rapidEnumerationOverrides: {},
+    suspiciousPatterns: [],
+  },
+});
+```
+
 `memoryKills` counts every worker that was ended at its memory limit: by the engine, by the pool's own heap check, or by the memory monitor.
 
-A pool created this way runs each script in the double VM, like `adapter: 'worker_threads'` with default options; its third constructor argument takes a `doubleVm` configuration.
+A pool created this way runs each script in the double VM, like `adapter: 'worker_threads'` with default options; its third constructor argument takes a `doubleVm` configuration. With `enabled: false` in it the scripts run in a single VM and the workers apply no policy.
 
 ## Related
 

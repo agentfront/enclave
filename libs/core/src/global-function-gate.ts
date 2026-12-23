@@ -593,6 +593,18 @@ export interface GlobalFunctionCallGate {
   call(target: unknown, thisArg: unknown, args: unknown[]): unknown;
 }
 
+/** Ask the context's `beforeGlobalCall`; what it throws reaches the script as a safe error */
+function refuseByPolicy(context: ExecutionContext): void {
+  if (!context.beforeGlobalCall) return;
+  let refusal = 'Global function policy refused the call';
+  try {
+    if (context.beforeGlobalCall() === true) return;
+  } catch (error: unknown) {
+    refusal = error instanceof Error ? error.message : refusal;
+  }
+  throw createSafeError(refusal);
+}
+
 /**
  * Gate for host functions called from the single-VM sandbox (the secure proxy's `callGate`).
  *
@@ -633,6 +645,7 @@ export function createGlobalFunctionGate(
       if (calls > max) {
         throw createSafeError(globalFunctionLimitMessage(max));
       }
+      refuseByPolicy(context);
 
       const outcome = invokeGlobalFunction(target, thisArg, args, limits, unwrap, context.hostActivity);
       if (outcome instanceof Promise) {

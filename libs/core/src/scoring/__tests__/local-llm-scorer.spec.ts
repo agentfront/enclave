@@ -1480,4 +1480,65 @@ describe('LocalLlmScorer', () => {
       });
     });
   });
+
+  describe('timeoutMs of a custom analyzer', () => {
+    /** The score of an analyzer that is late, asked for with a `timeoutMs` of 20 */
+    async function scoreLate(options: Partial<LocalLlmConfig>) {
+      const setTimer = jest.spyOn(globalThis, 'setTimeout');
+      try {
+        let ask: () => void = () => undefined;
+        const asked = new Promise<void>((resolve) => (ask = resolve));
+        const analyze: CustomAnalyzer['analyze'] = () => {
+          ask();
+          return new Promise(() => undefined);
+        };
+        const scorer = new LocalLlmScorer({
+          modelId: 'test',
+          customAnalyzer: { analyze },
+          timeoutMs: 20,
+          ...options,
+        });
+        await scorer.initialize();
+        const score = scorer.score(createLowRiskFeatures());
+        await asked;
+
+        expect(setTimer).toHaveBeenCalledWith(expect.any(Function), 20);
+        return { score };
+      } finally {
+        setTimer.mockRestore();
+      }
+    }
+
+    it('should answer with the rule-based score for an analyzer that is late', async () => {
+      const { score } = await scoreLate({});
+
+      await expect(score).resolves.toMatchObject({ totalScore: expect.any(Number) });
+    });
+
+    it('should fail without the fallback, and say how long it waited', async () => {
+      const { score } = await scoreLate({ fallbackToRules: false });
+
+      await expect(score).rejects.toThrow('did not answer within 20 ms');
+    });
+
+    it('should leave no timer behind when the analyzer answers', async () => {
+      const clear = jest.spyOn(globalThis, 'clearTimeout');
+      try {
+        const scorer = new LocalLlmScorer({
+          modelId: 'test',
+          customAnalyzer: { analyze: async () => ({ score: 7, signals: [] }) },
+        });
+        await scorer.initialize();
+
+        await expect(scorer.score(createLowRiskFeatures())).resolves.toMatchObject({ totalScore: 7 });
+        expect(clear).toHaveBeenCalled();
+      } finally {
+        clear.mockRestore();
+      }
+    });
+
+    it.each([0, NaN, Infinity, '100'])('should refuse %p', (timeoutMs) => {
+      expect(() => new LocalLlmScorer({ modelId: 'test', timeoutMs: timeoutMs as number })).toThrow(/timeoutMs/);
+    });
+  });
 });

@@ -3,7 +3,7 @@ import { inCallOrder, type BridgeReply, type ReplyOutcome } from './tool-call-or
 import { sanitizeValue } from './value-sanitizer';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin } from './bounded-json';
-import { ExecutionAbortedError } from './execution-deadline';
+import { CallRefusedError } from './refused-call';
 
 const TOOL_BRIDGE_PROTOCOL_VERSION = 1 as const;
 
@@ -259,7 +259,12 @@ export function decodeToolBridgeRequest(
 /**
  * Encode a failure as a tool-bridge response (a refusal by the enclave, not a failure of the tool).
  */
-export function encodeToolBridgeFailure(name: string, message: string, code: string, maxPayloadBytes: number): string {
+export function encodeToolBridgeFailure(
+  name: string,
+  message: string,
+  code: string | undefined,
+  maxPayloadBytes: number,
+): string {
   return serializeResponse(
     { v: TOOL_BRIDGE_PROTOCOL_VERSION, ok: false, error: { name, message, code } },
     maxPayloadBytes,
@@ -593,8 +598,8 @@ function createUnorderedToolBridge(
       try {
         result = await toolHandler(tool, resolvedArgs);
       } catch (error: unknown) {
-        if (error instanceof ExecutionAbortedError) {
-          return encodeToolBridgeFailure(error.name, error.message, 'EXECUTION_ABORTED', maxPayloadBytes);
+        if (error instanceof CallRefusedError) {
+          return encodeToolBridgeFailure(error.name, error.message, error.replyCode, maxPayloadBytes);
         }
         const safeError = toErrorPayload(error, 'ToolError', `Tool call failed: ${tool}`, 'TOOL_CALL_FAILED');
         return serializeResponse(

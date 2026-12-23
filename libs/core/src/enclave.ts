@@ -52,6 +52,7 @@ import type {
   ExecutionContext,
   ExecutionStats,
   SandboxAdapter,
+  HostToolHandler,
   ToolHandler,
   ToolResultOrder,
   SecurityLevel,
@@ -74,13 +75,16 @@ import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks } from './deadline-guard';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
+import { DisposedBeforeStartError, disposedBeforeStart, refuseWhenDisposed } from './disposal';
 import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native-adapters';
-import { normalizeEnclaveOptions } from './enclave-options';
+import { assertRunToolHandler, normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
 import { refuseDynamicImport } from './dynamic-import';
 import { separateAsyncContexts } from './async-context';
 import { ARRAY_ELEMENT_BYTES } from './realm-memory';
 import { hostClockReaders } from './realm-clock';
+import { assertCallableDetectors, serializePatterns } from './double-vm/suspicious-patterns';
+import { OperationPolicy, operationPolicyOf, withOperationPolicy, type OperationPolicyRules } from './operation-policy';
 import { numberToolCalls } from './tool-call-order';
 import { checkReplayResumeAt, copyReplayedCalls, type ReplayedCallOptions } from './replayed-calls';
 import type { RefusedCall } from './refused-call';
@@ -313,6 +317,13 @@ export class Enclave {
   private adapter?: SandboxAdapter;
   /** The adapter while it is being created: executions that start at once share it */
   private adapterCreation?: Promise<SandboxAdapter>;
+  /**
+   * How often `dispose()` was called. A run compares it with the count it began with (see
+   * ./disposal): an enclave can be used again after `dispose()`, so there is no permanent mark.
+   */
+  private disposals = 0;
+  /** The tool policy, where the double VM does not apply it (see ./operation-policy) */
+  private readonly hostPolicy?: OperationPolicyRules;
 
   constructor(rawOptions: CreateEnclaveOptions = {}) {
     // Every scalar option has its documented type and range, or the constructor refuses it; and
@@ -524,8 +535,8 @@ export class Enclave {
       );
     }
 
-    // Initialize scoring gate if configured
-    if (options.scoringGate && options.scoringGate.scorer !== 'disabled') {
+    // Initialize scoring gate if configured (`scoring` takes precedence over `scorer`)
+    if (options.scoringGate && (options.scoringGate.scoring || options.scoringGate.scorer !== 'disabled')) {
       // The gate reads a call through a tool namespace as the tool call it is: it gets the
       // namespaces of this enclave unless the host configured the gate's own.
       this.scoringGate = new ScoringGate({
@@ -553,12 +564,18 @@ export class Enclave {
     }
 
     // Build double VM config (default enabled for all adapters)
-    this.doubleVmConfig = this.buildDoubleVmConfig(options.doubleVm);
+    this.doubleVmConfig = this.buildDoubleVmConfig(options.doubleVm, options.sandboxAdapter !== undefined);
 
     if (options.sandboxAdapter !== undefined && !isSandboxAdapter(options.sandboxAdapter)) {
       throw new TypeError('sandboxAdapter must have execute(code, context) and dispose() methods');
     }
     this.sandboxAdapter = options.sandboxAdapter;
+
+    // The double VM applies the tool policy in its parent VM. Where it does not run the scripts
+    // (another adapter does, or it is off), the enclave applies what the host set of it.
+    if (this.sandboxAdapter || !this.doubleVmConfig.enabled) {
+      this.hostPolicy = operationPolicyOf(options.doubleVm?.parentValidation);
+    }
 
     // Adapter will be lazy-loaded based on config.adapter
   }
@@ -568,20 +585,26 @@ export class Enclave {
    *
    * Merges user options with defaults, handling nested validation config.
    */
-  private buildDoubleVmConfig(options?: PartialDoubleVmConfig): DoubleVmConfig {
+  private buildDoubleVmConfig(options: PartialDoubleVmConfig | undefined, hasAdapter: boolean): DoubleVmConfig {
     if (!options) {
       return { ...DEFAULT_DOUBLE_VM_CONFIG };
     }
 
+    const enabled = options.enabled ?? DEFAULT_DOUBLE_VM_CONFIG.enabled;
+    // A detector that cannot be used is refused here, not at the first run
+    const detectors = [...(options.parentValidation?.suspiciousPatterns ?? [])];
+    if (enabled && !hasAdapter) serializePatterns(detectors);
+    else assertCallableDetectors(detectors);
+
     return {
-      enabled: options.enabled ?? DEFAULT_DOUBLE_VM_CONFIG.enabled,
+      enabled,
       parentTimeoutBuffer: options.parentTimeoutBuffer ?? DEFAULT_DOUBLE_VM_CONFIG.parentTimeoutBuffer,
       parentValidation: {
         ...DEFAULT_DOUBLE_VM_CONFIG.parentValidation,
         ...options.parentValidation,
         // User-provided custom patterns (default patterns from DEFAULT_SUSPICIOUS_PATTERNS
         // are automatically added by DoubleVmWrapper during bootstrap)
-        suspiciousPatterns: [...(options.parentValidation?.suspiciousPatterns ?? [])],
+        suspiciousPatterns: detectors,
       },
     };
   }
@@ -611,6 +634,9 @@ export class Enclave {
     toolHandler?: ToolHandler,
     options: EnclaveRunOptions = {},
   ): Promise<ExecutionResult<T>> {
+    const disposalsBefore = this.disposals;
+    const isDisposed = (): boolean => this.disposals !== disposalsBefore;
+    assertRunToolHandler(toolHandler);
     if (
       options.maxToolResultBytes !== undefined &&
       (typeof options.maxToolResultBytes !== 'number' ||
@@ -636,6 +662,7 @@ export class Enclave {
         { ...options, onStatement, replayedCalls, replayedCallsResumeAtMs },
         sidecar,
         (call) => (refusal.call ??= call),
+        isDisposed,
       ),
     );
     return this.applyStackTracePolicy(refusal.call ? { ...result, refusedCall: refusal.call } : result);
@@ -668,6 +695,7 @@ export class Enclave {
     options: EnclaveRunOptions,
     sidecar: ReferenceSidecar | undefined,
     onRefusedCall: (refusal: RefusedCall) => void,
+    isDisposed: () => boolean,
   ): Promise<ExecutionResult<T>> {
     const startTime = Date.now();
 
@@ -682,6 +710,14 @@ export class Enclave {
 
     // Set once the execution context exists: ends what the script can still do through the host
     let endExecution: (() => void) | undefined;
+
+    // What a run returns when `dispose()` came before its script started. `dispose()` can come
+    // during every wait below, so each of them is followed by a check (see ./disposal).
+    const notStarted = (): ExecutionResult<T> => ({
+      success: false,
+      error: disposedBeforeStart(),
+      stats: { ...stats, duration: Date.now() - startTime, endTime: Date.now() },
+    });
 
     try {
       // Without a sandbox to run in, the script goes nowhere: not to a scorer, not to a reviewer.
@@ -797,6 +833,7 @@ export class Enclave {
             },
           };
         }
+        if (isDisposed()) return notStarted();
       }
 
       // What the scoring gate scores (Step 2.5): the script before the sidecar replaces its large
@@ -862,7 +899,14 @@ export class Enclave {
       // This runs AFTER AST validation but BEFORE code execution
       let scoringResult: ScoringGateResult | undefined;
       if (this.scoringGate) {
-        scoringResult = await this.scoringGate.evaluate(codeForScoring);
+        try {
+          scoringResult = await this.scoringGate.evaluate(codeForScoring);
+        } catch (error) {
+          // A gate that was disposed while its scorer was being set up has no scorer
+          if (isDisposed()) return notStarted();
+          throw error;
+        }
+        if (isDisposed()) return { ...notStarted(), scoringResult };
 
         if (!scoringResult.allowed) {
           // A refusal without a score is one where the scorer could not answer (failOpen: false):
@@ -908,6 +952,10 @@ export class Enclave {
           const refused = await review.finish<T>(REVIEW_HALTED, stats);
           return scoringResult ? { ...refused, scoringResult } : refused;
         }
+        if (isDisposed()) {
+          const ended = await review.finish(notStarted(), stats);
+          return scoringResult ? { ...ended, scoringResult } : ended;
+        }
       }
 
       // Step 3: Create execution context
@@ -937,6 +985,19 @@ export class Enclave {
       // can leave work behind (a tool call it did not await, a `then` on one): when that wakes up
       // it finds every tool call and host function refused, and its console lines are dropped.
       let returned = false;
+      const policy =
+        this.hostPolicy &&
+        new OperationPolicy(this.hostPolicy, onRefusedCall, options.replayedCalls, options.replayedCallsResumeAtMs);
+      // What a tool call passes on its way to the handler; a call the policy refuses has no number
+      const policed = (handler: ToolHandler): HostToolHandler => {
+        const numbered = numberToolCalls(
+          trackToolCalls(
+            review?.wrapToolHandler(refuseWhenDisposed(handler, isDisposed), () => context.aborted) ?? handler,
+            hostActivity,
+          ),
+        );
+        return policy ? withOperationPolicy(numbered, policy) : numbered;
+      };
       const hostConsoleHandler = this.consoleHandler;
       const context: ExecutionContext = {
         config: this.config,
@@ -948,14 +1009,15 @@ export class Enclave {
         set aborted(value: boolean) {
           abortRequested = value;
         },
-        toolHandler: hostToolHandler
-          ? numberToolCalls(
-              trackToolCalls(
-                review?.wrapToolHandler(hostToolHandler, () => context.aborted) ?? hostToolHandler,
-                hostActivity,
-              ),
-            )
-          : undefined,
+        isDisposed,
+        toolHandler: hostToolHandler ? refuseWhenDisposed(policed(hostToolHandler), isDisposed) : undefined,
+        beforeGlobalCall:
+          policy && this.hostPolicy?.maxOperationsPerSecond !== undefined
+            ? () => {
+                policy.globalCall();
+                return true;
+              }
+            : undefined,
         toolResultOrder: this.toolResultOrder,
         ...hostClockReaders(this.hostClock, {
           inHostContext: asyncContexts.inHostContext,
@@ -997,10 +1059,20 @@ export class Enclave {
 
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const ONLY_WAITING = Symbol('only waiting');
+      // Whether an adapter has been given the script
+      let handedOver = false;
+      const endedBeforeStart = async (): Promise<ExecutionResult<T>> => {
+        const ended = review ? await review.finish(notStarted(), stats) : notStarted();
+        return scoringResult ? { ...ended, scoringResult } : ended;
+      };
 
       try {
         // Step 4: Execute in sandbox
         const adapter = await this.getAdapter();
+        // The last check, and the only one of a run that neither the scoring gate nor a review
+        // hook held up: nothing below waits before the adapter has the script.
+        if (isDisposed()) return await endedBeforeStart();
+        handedOver = true;
         // Set up timeout. From here on the time is the script's: with a pool that was still
         // starting its workers, a short timeout would otherwise be over before the script began,
         // and a script is never started once its deadline has passed.
@@ -1068,6 +1140,10 @@ export class Enclave {
         clearTimeout(timeoutId);
         hostActivity.close();
         if (review) endExecution?.();
+        // Disposed while the adapter was being created, or while the script waited for a worker
+        if (error instanceof DisposedBeforeStartError || (!handedOver && isDisposed())) {
+          return await endedBeforeStart();
+        }
 
         const thrown = describeThrown(error);
         const failed: ExecutionResult<T> = {
@@ -1292,11 +1368,13 @@ export class Enclave {
    * keeps it)
    */
   private createAdapter(): Promise<SandboxAdapter> {
+    const disposals = this.disposals;
     return createNativeSandboxAdapter({
       adapter: this.config.adapter,
       workerPoolConfig: this.config.workerPoolConfig,
       securityLevel: this.securityLevel,
       doubleVmConfig: this.doubleVmConfig,
+      isDisposed: () => this.disposals !== disposals,
     });
   }
 
@@ -1433,8 +1511,14 @@ export class Enclave {
 
   /**
    * Dispose the enclave and cleanup resources
+   *
+   * A run whose script has not started ends with the code `EXECUTION_ABORTED` and starts nothing.
+   * The script of a run in progress has its further tool calls refused; a call the handler already
+   * has may finish. The script itself is not interrupted, except in the enclave's own worker
+   * threads, which end. A `sandboxAdapter` is the caller's and stays as it is.
    */
   dispose(): void {
+    this.disposals++;
     // An adapter that is still being created is disposed as soon as it exists (see getAdapter)
     this.adapterCreation = undefined;
     if (this.adapter) {

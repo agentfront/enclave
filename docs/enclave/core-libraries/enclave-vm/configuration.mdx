@@ -69,14 +69,19 @@ The constructor checks the options below and throws a `TypeError` for a value ou
 | `toolCallGraceMs` | Number of at least 0; `Infinity` is accepted here and waits without limit |
 | `validate`, `transform`, `sanitizeStackTraces`, `allowFunctionsInGlobals`, `allowBuiltins` | `true` or `false` |
 | `realmGlobals` | `'allowlist'` or `'security-level'` |
+| `adapter` | `'vm'` or `'worker_threads'`. `'isolated-vm'` is reserved for a later version and refused |
 | `secureProxyConfig.blockConstructor`, `.blockPrototype`, `.blockLegacyAccessors`, `.throwOnBlocked` | `true` or `false` |
 | `secureProxyConfig.proxyMaxDepth` | Integer of at least 1 |
 | `toolBridge.mode` | `'string'` (default) or `'direct'`; `'direct'` without `toolBridge.acknowledgeInsecureDirect: true` throws an `Error` |
 | `toolBridge.maxPayloadBytes` | Positive finite number |
 | `doubleVm.enabled`, `doubleVm.parentValidation.validateOperationNames`, `.blockSuspiciousSequences` | `true` or `false` |
 | `doubleVm.parentTimeoutBuffer` | Integer from 0 to 2147483647 |
+| `doubleVm.parentValidation.allowedOperationPattern` | A `RegExp`; a pattern given as text is refused |
+| `doubleVm.parentValidation.blockedOperationPatterns` | A list of `RegExp` |
+| `doubleVm.parentValidation.suspiciousPatterns` | A list of detectors, each with a `detect` function (see [Detection Pattern Interface](/core-libraries/enclave-vm/double-vm#detection-pattern-interface)) |
 | `doubleVm.parentValidation.maxOperationsPerSecond` | Finite number of at least 1 |
 | `doubleVm.parentValidation.rapidEnumerationThreshold`, each value of `.rapidEnumerationOverrides` | Integer of at least 1 |
+| `scoringGate.localLlm.timeoutMs` | Integer from 1 to 2147483647 |
 
 ## Console
 
@@ -208,13 +213,14 @@ const enclave = new Enclave({
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `scoringGate.scorer` | string | `'disabled'` | Scorer type: `disabled`, `rule-based`, `local-llm`, `external-api` |
-| `scoringGate.scoring` | object | - | Progressive scoring (`strategy: 'progressive'`): the rule-based scorer first, a detailed scorer when its score reaches `escalationThreshold` (default 30) |
+| `scoringGate.scoring` | object | - | How to score; decides when `scorer` is given as well, also next to `scorer: 'disabled'`. Progressive scoring (`strategy: 'progressive'`): the rule-based scorer first, a detailed scorer when its score reaches `escalationThreshold` (default 30) |
 | `scoringGate.blockThreshold` | number | 70 | A script with a score at or above it is not run |
 | `scoringGate.warnThreshold` | number | 40 | A script with a score at or above it runs, with `scoringResult.warned` set |
 | `scoringGate.failOpen` | boolean | true | Whether a script runs when the scorer cannot give its answer |
 | `scoringGate.customRules` | object | - | Base scores of the rule-based scorer by rule id, 0 to 100; `0` turns a rule off |
 | `scoringGate.toolNamespaces` | object | the enclave's `toolNamespaces` | The namespaces whose method calls are scored as tool calls |
 | `scoringGate.localLlm` | object | - | Configuration of the `local-llm` scorer (`modelId`, `mode`, `customAnalyzer`, `fallbackToRules`, `vectoriaConfig`) |
+| `scoringGate.localLlm.timeoutMs` | number | 5000 | How long one call of your `customAnalyzer` may take. An analyzer that has not answered by then has failed |
 | `scoringGate.externalApi.endpoint` | string | - | External API endpoint |
 | `scoringGate.externalApi.apiKey` | string | - | API key for external service, sent as a Bearer token |
 | `scoringGate.externalApi.timeoutMs` | number | 5000 | API timeout |
@@ -274,7 +280,7 @@ import { Enclave, InterpreterAdapter } from '@enclave-vm/core';
 const enclave = new Enclave({ sandboxAdapter: new InterpreterAdapter() });
 ```
 
-The enclave still validates and transforms every script before calling `execute`, but isolation is then the adapter's job: it receives the `ExecutionContext` (limits, tool handler, stats, abort signal) and must enforce it. The caller owns the adapter: `enclave.dispose()` does not dispose it, so one adapter can serve several enclaves. In a browser, `@enclave-vm/browser` is usually the better fit; to run `Enclave` itself there, use [the browser entry](#the-browser-entry).
+The enclave still validates and transforms every script before calling `execute`, but isolation is then the adapter's job: it receives the `ExecutionContext` (limits, tool handler, stats, abort signal) and must enforce it. The caller owns the adapter: `enclave.dispose()` does not dispose it, so one adapter can serve several enclaves. A tool policy in `doubleVm.parentValidation` is applied by the enclave itself, in front of your tool handler: the members you set, without the defaults of the double VM (see [Without the Double VM](/core-libraries/enclave-vm/double-vm#without-the-double-vm)). In a browser, `@enclave-vm/browser` is usually the better fit; to run `Enclave` itself there, use [the browser entry](#the-browser-entry).
 
 ### The Interpreter Adapter
 

@@ -344,4 +344,38 @@ test.describe('function-based suspicious patterns', () => {
     expect(message).toContain('suspiciousPatterns');
     expect(message).toContain('detect');
   });
+
+  test('members of the policy may be undefined', async ({ page }) => {
+    const run = await runWithPattern(page, `return await callTool('alpha:one', {});`, 'return false;', {
+      blockSuspiciousSequences: undefined,
+      validateOperationNames: undefined,
+      maxOperationsPerSecond: undefined,
+      rapidEnumerationThreshold: undefined,
+      rapidEnumerationOverrides: undefined,
+    });
+
+    expect(run.result.error).toBeUndefined();
+    expect(run.handled).toEqual(['alpha:one']);
+  });
+
+  test('a policy that cannot be applied is refused by name at construction', async ({ page }) => {
+    const policy = (parentValidation: Record<string, unknown>) => ({ doubleIframe: { parentValidation } });
+    const refused: Array<[string, Record<string, unknown>]> = [
+      ['allowedOperationPattern', policy({ allowedOperationPattern: '^alpha:' })],
+      ['allowedOperationPattern', policy({ allowedOperationPattern: {} })],
+      ['blockedOperationPatterns', policy({ blockedOperationPatterns: '^alpha:' })],
+      ['blockedOperationPatterns[1]', policy({ blockedOperationPatterns: [/^alpha:/, '^beta:'] })],
+      ['maxOperationsPerSecond', policy({ maxOperationsPerSecond: 'five' })],
+      ['maxOperationsPerSecond', policy({ maxOperationsPerSecond: Infinity })],
+      ['rapidEnumerationThreshold', policy({ rapidEnumerationThreshold: 0 })],
+      ['rapidEnumerationThreshold', policy({ rapidEnumerationThreshold: -1 })],
+      ['rapidEnumerationThreshold', policy({ rapidEnumerationThreshold: 0.5 })],
+      ['rapidEnumerationOverrides', policy({ rapidEnumerationOverrides: { 'alpha:one': 0 } })],
+      ['detectBody', { customSerializablePatterns: [{ id: 'X', description: 'no source text' }] }],
+    ];
+
+    for (const [name, options] of refused) expect(await constructorError(page, options)).toContain(name);
+    const applied = { allowedOperationPattern: /^alpha:/, blockedOperationPatterns: [/^beta:/] };
+    expect(await constructorError(page, policy(applied))).toBeNull();
+  });
 });

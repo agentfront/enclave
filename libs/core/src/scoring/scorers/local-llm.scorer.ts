@@ -5,6 +5,7 @@
  * @packageDocumentation
  */
 
+import { assertIntegerOption, MAX_TIMEOUT_MS } from '../../enclave-options';
 import { BaseScorer } from '../scorer.interface';
 import { RuleBasedScorer } from './rule-based.scorer';
 import type { ExtractedFeatures, ScoringResult, RiskSignal, LocalLlmConfig } from '../types';
@@ -25,6 +26,16 @@ interface VectoriaDBInstance {
  * Default model name for the VectoriaDB index of similarity mode
  */
 const DEFAULT_MODEL_ID = 'Xenova/all-MiniLM-L6-v2';
+
+/** How long a custom analyzer may take, unless `timeoutMs` says otherwise: as long as an external API */
+const DEFAULT_ANALYZER_TIMEOUT_MS = 5000;
+
+/** @throws TypeError for a `timeoutMs` no timer can hold */
+export function assertLocalLlmConfig(config: LocalLlmConfig): void {
+  if (config.timeoutMs !== undefined) {
+    assertIntegerOption('scoringGate.localLlm.timeoutMs', config.timeoutMs, 1, MAX_TIMEOUT_MS);
+  }
+}
 
 /**
  * Risk keywords to look for in feature text
@@ -68,10 +79,13 @@ export class LocalLlmScorer extends BaseScorer {
   private initPromise: Promise<void> | null = null;
   private readonly fallbackScorer: RuleBasedScorer | null;
   private readonly config: LocalLlmConfig;
+  private readonly analyzerTimeoutMs: number;
   private vectoriaDB: VectoriaDBInstance | null = null;
 
   constructor(config: LocalLlmConfig) {
     super();
+    assertLocalLlmConfig(config);
+    this.analyzerTimeoutMs = config.timeoutMs ?? DEFAULT_ANALYZER_TIMEOUT_MS;
     this.config = {
       ...config,
       modelId: config.modelId || DEFAULT_MODEL_ID,
@@ -342,7 +356,18 @@ export class LocalLlmScorer extends BaseScorer {
   ): Promise<{ score: number; signals: RiskSignal[] }> {
     // Use custom analyzer if provided
     if (this.config.customAnalyzer) {
-      return this.config.customAnalyzer.analyze(prompt, features);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`The custom analyzer did not answer within ${this.analyzerTimeoutMs} ms`)),
+          this.analyzerTimeoutMs,
+        );
+      });
+      try {
+        return await Promise.race([this.config.customAnalyzer.analyze(prompt, features), timedOut]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     // Fall back to built-in heuristic analysis
