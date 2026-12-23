@@ -19,12 +19,19 @@ import type { SecureProxyLevelConfig, SecurityLevel } from './types';
 import { createSafeError, isSafeError } from './safe-error';
 import {
   builtinMethodHomes,
+  hasEngineStack,
+  HOST_REGEXP_MESSAGE,
+  HOST_VALUE_READ_ONLY_MESSAGE,
   hostFunctionText,
   isBuiltinMethod,
   isFunctionTextMethod,
+  isMadeByHost,
   isMutatingBuiltinMethod,
+  isOwnMutatingBuiltinMethod,
+  isOwnRegExpMatchMethod,
   isRegExpMatchMethod,
   isSourceCompiler,
+  NOT_PROVIDED_MESSAGE,
   SOURCE_COMPILER_MESSAGE,
 } from './global-function-gate';
 import { createCallableShell } from './callable-shell';
@@ -48,6 +55,7 @@ const ReflectHas = Reflect.has;
 const ReflectDeleteProperty = Reflect.deleteProperty;
 const ReflectPreventExtensions = Reflect.preventExtensions;
 const ReflectConstruct = Reflect.construct;
+const ObjectCreate = Object.create;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const HostObjectPrototype: object = Object.prototype;
 // The Reflect namespace itself, pinned so `createSafeReflect` proxies the pristine object rather
@@ -500,10 +508,16 @@ export interface SecureProxyOptions {
    * a wrapped object), whose target `gates()` accepts is handed to `call(target, thisArg, args)`
    * instead of being invoked directly, and its return value is returned unwrapped: the gate is
    * responsible for producing a sandbox-safe value. Calling such a function with `new` is refused.
+   *
+   * `read(holder, member)` is told of every object and function of the host that comes out of a
+   * wrapped object, before it is wrapped itself: what a property holds, what a built-in method
+   * returns and, with `holder` undefined, what code of the host hands to a function of the sandbox.
+   * A gate that keeps track of what the host provided follows it from there.
    */
   callGate?: {
     gates(target: unknown): boolean;
     call(target: unknown, thisArg: unknown, args: unknown[]): unknown;
+    read?(holder: object | undefined, member: object): void;
   };
 
   /**
@@ -539,18 +553,32 @@ export interface SecureProxyOptions {
 }
 
 /**
- * Proxies built with a `callGate` belong to one execution: they are cached per gate (weakly, so
- * they go away with the gate) and never shared through the global cache.
+ * What a membrane keeps for an object: the proxy it made for it, or the guard (see argumentGuards).
+ * A membrane with a call gate or a hook keeps its own, by that gate or hook and by configuration
+ * (weakly, so they go away with it). A membrane without them shares its proxies by configuration.
  */
-const gatedProxyCaches = new WeakMap<object, WeakMap<object, object>>();
-const standaloneGatedProxyCaches = new WeakMap<object, WeakMap<object, object>>();
+type ExecutionCaches = WeakMap<object, Map<string, WeakMap<object, object>>>;
+const executionProxies: ExecutionCaches = new WeakMap();
+const executionGuards: ExecutionCaches = new WeakMap();
 
-function gatedProxyCache(gate: object, classifiesValues: boolean): WeakMap<object, object> {
-  const caches = classifiesValues ? gatedProxyCaches : standaloneGatedProxyCaches;
-  let cache = caches.get(gate);
+function executionCache(
+  caches: ExecutionCaches,
+  options: SecureProxyOptions,
+  cacheKey: string,
+): WeakMap<object, object> | undefined {
+  const owner = options.callGate ?? options.ownedBySandbox ?? options.heldBySandbox ?? options.exposeToSandbox;
+  if (!owner) {
+    return undefined;
+  }
+  let byConfig = caches.get(owner);
+  if (!byConfig) {
+    byConfig = new Map();
+    caches.set(owner, byConfig);
+  }
+  let cache = byConfig.get(cacheKey);
   if (!cache) {
-    cache = new WeakMap<object, object>();
-    caches.set(gate, cache);
+    cache = new WeakMap();
+    byConfig.set(cacheKey, cache);
   }
   return cache;
 }
@@ -688,38 +716,80 @@ const INTERNAL_SLOT_TYPES = new Set(['[object Promise]']);
  * Host functions that call a callback with values of the host realm: the built-in methods of
  * host data (`forEach`, `map`, `sort`, `reduce`, a Map's `forEach`, ...), their bound forms, and
  * the JSON functions (a reviver or replacer is called with the holder object). The callbacks a
- * script passes to these are guarded (see guardCallbackArguments).
+ * script passes to these are guarded (see guardArgument).
  */
 const boundBuiltinMethods = new WeakSet<object>();
 
 /** A method bound to the value it was read from (see memberAsRead) -> that method and that value. */
 const boundMembers = new WeakMap<object, { method: object; holder: object }>();
 
+/** The last object of a value's prototype chain (the value itself where it has no prototype); undefined where it cannot be asked. */
+function chainRoot(value: object): object | undefined {
+  let current = value;
+  try {
+    for (let depth = 0; depth < 64; depth++) {
+      const next = ObjectGetPrototypeOf(current) as object | null;
+      if (next === null) return current;
+      current = next;
+    }
+  } catch {
+    // Not known
+  }
+  return undefined;
+}
+
+/**
+ * Whether a function and an object are of one realm: both prototype chains end in the same object. Such a
+ * function is a method of the object's own kind (a value of another realm that the host passed on).
+ */
+function isOfSameRealm(fn: object, value: object): boolean {
+  const root = chainRoot(fn);
+  return root !== undefined && root !== fn && root === chainRoot(value);
+}
+
 /** Handed out in place of a host function that compiles source text (see isSourceCompiler). */
 function refuseCompiling(): never {
   throw createSafeError(SOURCE_COMPILER_MESSAGE, 'TypeError');
 }
 
-// The guard of an object a script passed to a host function (see guardObjectArgument in
+// The guard of an object or function a script passed to a host function (see guardArgument in
 // createSecureProxy). A guard hands values on through the membrane that made it, so it is kept
-// the way that membrane's proxies are: per call gate (per execution) and per mode, otherwise per
-// configuration. The same object passed through another membrane gets that membrane's guard.
+// the way that membrane's proxies are (see executionCache). The same object passed through another
+// membrane gets that membrane's guard.
 const argumentGuards = new WeakMap<object, Map<string, object>>();
-const gatedArgumentGuards = new WeakMap<object, WeakMap<object, object>>();
-const standaloneGatedArgumentGuards = new WeakMap<object, WeakMap<object, object>>();
-
-function gatedArgumentGuardCache(gate: object, classifiesValues: boolean): WeakMap<object, object> {
-  const caches = classifiesValues ? gatedArgumentGuards : standaloneGatedArgumentGuards;
-  let cache = caches.get(gate);
-  if (!cache) {
-    cache = new WeakMap<object, object>();
-    caches.set(gate, cache);
-  }
-  return cache;
-}
 
 // What each guard stands for, whichever membrane made it
-const guardedArguments = new WeakMap<object, unknown>();
+const guardedArguments = new WeakMap<object, object>();
+
+/** What the traps of a guard work on. Every guard of a membrane has the same traps. */
+interface Guarded {
+  original: object;
+  /** The object a method was read from: it is called on that one */
+  holder?: object;
+  /** Whether it is the `then` of a value of the script (see settlerFor) */
+  settles?: boolean;
+}
+
+// By the handler of the guard, which holds nothing but the traps
+const guardRecords = new WeakMap<object, Guarded>();
+const recordOf = (handler: object): Guarded => guardRecords.get(handler) as Guarded;
+
+// Functions of the runtime that copy their arguments before anything of the host sees them
+const copiesArguments = new WeakSet<object>();
+
+/** Marks a function of the runtime that takes its arguments as the script passed them, and copies them itself. */
+export function markCopiesArguments<T extends object>(fn: T): T {
+  copiesArguments.add(fn);
+  return fn;
+}
+
+/** The object or function of the script that a guard stands for; any other value as it is. */
+export function unwrapGuard(value: unknown): unknown {
+  return isProxyable(value) ? (guardedArguments.get(value) ?? value) : value;
+}
+
+// The functions a `then` of the script gets for the ones it was called with (see settlerFor)
+const settlers = new WeakSet<object>();
 const JsonParse = JSON.parse;
 const JsonStringify = JSON.stringify;
 
@@ -761,11 +831,12 @@ function isOfBuiltinKind(receiver: object, homes: readonly object[]): boolean {
 
 /**
  * Array methods that only compare their arguments with the elements of the receiver (and convert a
- * position with `valueOf`): they call no method of an argument with a host value, and a guard in
- * place of the argument would not be identical to the script's own value an array a built-in made
- * holds (`list.concat([mine]).includes(mine)`). Their arguments are passed as they are. The
- * lookups of a Map or Set stay on the guarded path: where a collection takes keys (`set`, `add`)
- * it stores the guard, and a lookup must use the same.
+ * position with `valueOf`): they call no method of an argument with a host value. An array that a
+ * built-in made holds a value of the script as its guard where the membrane has the ownership hooks,
+ * and as it is where it has none (`list.concat([mine]).includes(mine)`), so an argument that has a
+ * guard is looked up by it, and any other is passed as it is. The lookups of a Map or Set stay on the
+ * guarded path: where a collection takes keys (`set`, `add`) it stores the guard, and a lookup must
+ * use the same.
  */
 const TypedArrayPrototype = ObjectGetPrototypeOf(Uint8Array.prototype) as Record<string, unknown>;
 const COMPARING_BUILTINS: ReadonlySet<unknown> = new Set<unknown>([
@@ -776,6 +847,12 @@ const COMPARING_BUILTINS: ReadonlySet<unknown> = new Set<unknown>([
   TypedArrayPrototype['indexOf'],
   TypedArrayPrototype['lastIndexOf'],
 ]);
+
+/**
+ * The built-in method that hands its own arguments on, to the elements of an array. Without the ownership
+ * hooks they are passed as they are, as to any function of the host.
+ */
+const ArrayToLocaleString: unknown = Array.prototype.toLocaleString;
 
 function passesHostValuesToCallbacks(fn: unknown, builtinMethod: boolean): boolean {
   if (COMPARING_BUILTINS.has(fn)) return false;
@@ -847,12 +924,15 @@ const LAST_INDEX_RESETTING_MATCHES: ReadonlySet<unknown> = new Set([
   RegExpPrototype[Symbol.replace],
 ]);
 
-/** Whether a built-in method writes to the value it is called on (a RegExp match writes `lastIndex`). */
+/**
+ * Whether a built-in method writes to the value it is called on (a RegExp match writes `lastIndex`). Asked where
+ * the membrane is used on its own, for the methods of the realm it runs in.
+ */
 function changesReceiver(method: unknown, receiver: object): boolean {
-  if (isMutatingBuiltinMethod(method)) {
+  if (isOwnMutatingBuiltinMethod(method)) {
     return true;
   }
-  if (!isRegExpMatchMethod(method)) {
+  if (!isOwnRegExpMatchMethod(method)) {
     return false;
   }
   const statefulFlag = regExpStatefulFlag(receiver);
@@ -925,20 +1005,18 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
   // Generate cache key based on all options that affect proxy behavior
   const cacheKey = getFullCacheKey(options);
 
-  // Gated proxies are cached per gate (per execution), everything else in the global cache
-  const gateCache = options.callGate ? gatedProxyCache(options.callGate, hasOwnershipHooks(options)) : undefined;
+  // The proxies of this execution, or the ones shared by configuration
+  const ownProxies = executionCache(executionProxies, options, cacheKey);
   const lookupCached = (obj: object): object | undefined =>
-    gateCache ? gateCache.get(obj) : proxyCache.get(obj)?.get(cacheKey);
+    ownProxies ? ownProxies.get(obj) : proxyCache.get(obj)?.get(cacheKey);
 
   // The guards this membrane made for the objects that were passed to its host functions
-  const gateGuards = options.callGate
-    ? gatedArgumentGuardCache(options.callGate, hasOwnershipHooks(options))
-    : undefined;
+  const ownGuards = executionCache(executionGuards, options, cacheKey);
   const lookupGuard = (obj: object): object | undefined =>
-    gateGuards ? gateGuards.get(obj) : argumentGuards.get(obj)?.get(cacheKey);
+    ownGuards ? ownGuards.get(obj) : argumentGuards.get(obj)?.get(cacheKey);
   const storeGuard = (obj: object, guard: object): void => {
-    if (gateGuards) {
-      gateGuards.set(obj, guard);
+    if (ownGuards) {
+      ownGuards.set(obj, guard);
       return;
     }
     let guards = argumentGuards.get(obj);
@@ -999,6 +1077,186 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     return false;
   };
 
+  /**
+   * A value of the host on its way into a function of the script that code of the host calls: an
+   * argument, or the receiver. A host error (a rejection reason, say) arrives as a safe error, as a
+   * thrown one does; a safe error is inert and passes as it is; a guard is the value it stands for;
+   * every other object or function is the host's and is wrapped.
+   */
+  const toSandbox = (value: unknown): unknown => {
+    if (!isProxyable(value)) {
+      return value;
+    }
+    // A host value in the form the script holds it: what the script passed, handed on
+    if (heldBySandbox && heldBySandbox(value)) {
+      return value;
+    }
+    const laundered = guardedArguments.has(value) ? value : launderHostError(value);
+    if (!isProxyable(laundered) || isSafeError(laundered)) {
+      return options.exposeToSandbox ? options.exposeToSandbox(laundered) : laundered;
+    }
+    noteRead(undefined, laundered);
+    // A value of the script's own realm is the script's: the object it gave `reduce` to
+    // collect into comes back as it is, and stays writable. Everything else is the host's
+    // and goes behind the membrane. (proxyWithDepth decides which is which, and resolves an
+    // argument guard that a built-in handed back.)
+    const wrapped = proxyWithDepth(laundered, 1);
+    return options.exposeToSandbox ? options.exposeToSandbox(wrapped) : wrapped;
+  };
+
+  /** Tells the gate what came out of the host. What a guard stands for is the script's. */
+  const noteRead = (holder: object | undefined, member: object): void => {
+    const read = options.callGate?.read;
+    if (!read || guardedArguments.has(member) || (holder === undefined && passesAsItIs(member))) return;
+    read(holder, member);
+  };
+
+  /**
+   * What stands in the host for an object or function of the script that a built-in method was given.
+   *
+   * Such a method runs in the host's realm, and it is not the only code there that sees the value: the
+   * built-in may call it or one of its methods (a callback, `has` of the other collection in a set
+   * operation, `toLocaleString` of an element), it may keep it in what it returns, and a method of the
+   * host may run on that. All of them get the guard. It answers every property read from the script's
+   * value, and a function is called through it with its arguments and its receiver behind the membrane
+   * (`toSandbox`). What it answers, returns or throws, an element of an array included, is a guard as
+   * well. So nothing in the host holds the script's value itself, and whatever comes back out of the
+   * host is the script's where it is a guard and the host's where it is not. That goes for every operation of
+   * the host on the object: reading, calling, writing, testing for a name, listing and describing it.
+   *
+   * Without the ownership hooks nothing tells the script's values from the host's on their way out. There
+   * an element, and what a callback returns or throws, is kept as it is, and comes back wrapped.
+   *
+   * Its own properties are listed as they are, so a function that copies or serializes the object
+   * sees the same data. A value that is behind the membrane gets a guard as well.
+   *
+   * It stands on a fresh object, not on the script's: a frozen member of the target would have to be
+   * reported as it is (proxy invariant), unguarded.
+   */
+  const guardArgument = (value: unknown): unknown => {
+    if (!isProxyable(value) || guardedArguments.has(value)) return value;
+    const existing = lookupGuard(value);
+    if (existing) return existing;
+    const guard = makeGuard({ original: value });
+    storeGuard(value, guard);
+    return guard;
+  };
+
+  const makeGuard = (guarded: Guarded): object => {
+    const { original } = guarded;
+    const shell = typeof original === 'function' ? () => undefined : Array.isArray(original) ? [] : ObjectCreate(null);
+    const handler = ObjectCreate(guardTraps) as ProxyHandler<object>;
+    guardRecords.set(handler, guarded);
+    const guard = new Proxy(shell as object, handler);
+    guardedArguments.set(guard, original);
+    return guard;
+  };
+
+  /** What the script returned or threw, for code of the host that may keep it */
+  const kept = (value: unknown): unknown => (classifiesValues ? guardArgument(value) : value);
+
+  /** Does something with an object of the script for code of the host, which gets a guard of what it throws */
+  const askSandbox = <A extends unknown[], R>(operation: (...args: A) => R, ...args: A): R => {
+    try {
+      return operation(...args);
+    } catch (thrown) {
+      throw kept(thrown);
+    }
+  };
+
+  const readGuarded = ({ original }: Guarded, property: string | symbol): unknown => {
+    const member: unknown = askSandbox(ReflectGet, original, property, original);
+    if (typeof member === 'function' && (!classifiesValues || property === 'then')) {
+      return makeGuard({ original: member, holder: original, settles: classifiesValues });
+    }
+    return isArrayIndexKey(property) && Array.isArray(original) ? kept(member) : guardArgument(member);
+  };
+
+  /**
+   * A function that code of the host passed to the `then` of a value of the script: it awaits the value,
+   * or a callback of a host promise returned it. What the script settles it with goes to the host, so it is
+   * passed as a guard.
+   */
+  const settlerFor = (settle: (value: unknown) => unknown): unknown => {
+    const settler = (value: unknown): void => {
+      settle(guardArgument(value));
+    };
+    settlers.add(settler);
+    return toSandbox(settler);
+  };
+
+  const guardTraps: ProxyHandler<object> = {
+    get(_shell, property) {
+      return readGuarded(recordOf(this), property);
+    },
+    has(_shell, property) {
+      return askSandbox(ReflectHas, recordOf(this).original, property);
+    },
+    // A function that lists the object (to copy or to serialize it, as JSON.stringify does)
+    // sees the script's own properties, each as a data property holding what a read gives.
+    ownKeys() {
+      return askSandbox(ReflectOwnKeys, recordOf(this).original);
+    },
+    getOwnPropertyDescriptor(shell, property) {
+      const guarded = recordOf(this);
+      const descriptor = askSandbox(ReflectGetOwnPropertyDescriptor, guarded.original, property);
+      if (!descriptor) return undefined;
+      const fixed = property === 'length' && Array.isArray(shell);
+      return {
+        value: readGuarded(guarded, property),
+        writable: true,
+        enumerable: descriptor.enumerable === true,
+        configurable: !fixed,
+      };
+    },
+    // What a host function stores in the object is a host value like any other
+    set(_shell, property, stored) {
+      const { original } = recordOf(this);
+      return askSandbox(ReflectSet, original, property, toSandbox(stored), original);
+    },
+    defineProperty(_shell, property, descriptor) {
+      if ('get' in descriptor || 'set' in descriptor) return false;
+      const { original } = recordOf(this);
+      return askSandbox(ReflectSet, original, property, toSandbox(descriptor.value), original);
+    },
+    deleteProperty: () => false,
+    apply(_shell, receiver: unknown, args: unknown[]) {
+      const { original, holder, settles } = recordOf(this);
+      const passed = args.map((arg) =>
+        settles && typeof arg === 'function' ? settlerFor(arg as (value: unknown) => unknown) : toSandbox(arg),
+      );
+      let answer: unknown;
+      try {
+        answer = ReflectApply(original as (...a: unknown[]) => unknown, holder ?? toSandbox(receiver), passed);
+      } catch (thrown) {
+        throw kept(thrown);
+      }
+      return holder ? guardArgument(answer) : kept(answer);
+    },
+  };
+
+  /**
+   * The arguments a function of the host is called with: guards, whatever the function is. Without the
+   * ownership hooks only a function that calls its callbacks with host values gets them (see
+   * passesHostValuesToCallbacks).
+   */
+  const preparedArguments = (fn: object, builtinMethod: boolean, args: unknown[]): unknown[] => {
+    if (!classifiesValues) {
+      return passesHostValuesToCallbacks(fn, builtinMethod) && fn !== ArrayToLocaleString
+        ? args.map(guardArgument)
+        : args;
+    }
+    if (copiesArguments.has(fn)) {
+      return args;
+    }
+    return args.map(
+      COMPARING_BUILTINS.has(fn) ? (arg) => (isProxyable(arg) ? (lookupGuard(arg) ?? arg) : arg) : guardArgument,
+    );
+  };
+
+  /** What a script may catch in place of what code of the host threw: a guard is the value it stands for */
+  const unguarded = (thrown: unknown): unknown => (classifiesValues ? unwrapGuard(thrown) : thrown);
+
   // Create inner function for recursive proxying with depth tracking
   function proxyWithDepth<U extends object>(obj: U, depth: number): U {
     // Return primitives as-is
@@ -1006,11 +1264,11 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       return obj;
     }
 
-    // An argument guard (see guardObjectArgument) that a host built-in kept in what it returned
+    // An argument guard (see guardArgument) that a host built-in kept in what it returned
     // stands for the value it was made for: that value is what leaves the membrane.
     if (guardedArguments.has(obj)) {
       const guarded = guardedArguments.get(obj) as U;
-      if (!classifiesValues || !isProxyable(guarded)) {
+      if (!classifiesValues) {
         return guarded;
       }
       // A guard is made for whatever a built-in was called with, which is a value of the script
@@ -1048,109 +1306,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     // Without the hooks a function stands on a shell of another realm (see ./callable-shell).
     const shell = !classifiesValues && typeof obj === 'function' ? createCallableShell(isConstructor(obj)) : undefined;
 
-    /**
-     * Arguments for a host function that calls its callbacks with host values (see
-     * passesHostValuesToCallbacks): every function the script passed is replaced by one that
-     * receives those values, and its receiver, behind the membrane. Without this, the third
-     * argument of a `forEach` callback is the raw host array.
-     */
-    // A value of the host on its way into script code. A host error (a rejection reason, say)
-    // arrives as a safe error, as a thrown one does; a safe error is inert and passes as it is;
-    // every other object or function is wrapped.
-    const toSandbox = (value: unknown): unknown => {
-      if (!isProxyable(value)) {
-        return value;
-      }
-      // A host value in the form the script holds it: what the script passed, handed on
-      if (heldBySandbox && heldBySandbox(value)) {
-        return value;
-      }
-      const laundered = launderHostError(value);
-      // A value of the script's own realm is the script's: the object it gave `reduce` to
-      // collect into comes back as it is, and stays writable. Everything else is the host's
-      // and goes behind the membrane. (proxyWithDepth decides which is which, and resolves an
-      // argument guard that a built-in handed back.)
-      const wrapped =
-        isProxyable(laundered) && !isSafeError(laundered) ? proxyWithDepth(laundered, depth + 1) : laundered;
-      return options.exposeToSandbox ? options.exposeToSandbox(wrapped) : wrapped;
-    };
-
-    /**
-     * An object of the script on its way into a host function that may call one of its methods
-     * with host values (the set operations of a `Set` ask the other collection `has(element)`
-     * for each element of the receiver). It gets a guard instead: an object that answers every
-     * property read from the script's object, with a function member replaced by one that
-     * receives its arguments behind the membrane and keeps the script's object as its receiver,
-     * and an object member or result guarded the same way. Its own properties are listed as
-     * they are, so a function that copies or serializes the object sees the same data. An array
-     * gets a guard that is still an array (see guardArrayArgument). A value that is behind the
-     * membrane already passes as it is.
-     */
-    const guardObjectArgument = (value: unknown): unknown => {
-      if (value === null || typeof value !== 'object') return value;
-      if (proxySet.has(value) || guardedArguments.has(value)) return value;
-      if (heldBySandbox && heldBySandbox(value)) return value;
-      const existing = lookupGuard(value);
-      if (existing) return existing;
-      if (Array.isArray(value)) return guardArrayArgument(value);
-      const original = value;
-      // Over an empty object, not over the script's object: a frozen member of the target would
-      // have to be reported as it is (proxy invariant), unguarded.
-      const guard = new Proxy(Object.create(null) as object, {
-        get: (_shell, property) => guardMember(ReflectGet(original, property, original), original),
-        has: (_shell, property) => ReflectHas(original, property),
-        // A function that lists the object (to copy or to serialize it, as JSON.stringify does)
-        // sees the script's own properties, each as a data property holding what a read gives.
-        ownKeys: () => ReflectOwnKeys(original),
-        getOwnPropertyDescriptor: (_shell, property) => {
-          const descriptor = ReflectGetOwnPropertyDescriptor(original, property);
-          if (!descriptor) return undefined;
-          return {
-            value: guardMember(ReflectGet(original, property, original), original),
-            writable: true,
-            enumerable: descriptor.enumerable === true,
-            configurable: true,
-          };
-        },
-        // What a host function stores in the object is a host value like any other
-        set: (_shell, property, stored) => ReflectSet(original, property, toSandbox(stored), original),
-      });
-      storeGuard(original, guard);
-      guardedArguments.set(guard, original);
-      return guard;
-    };
-
-    /**
-     * An array of the script on its way into such a host function. The built-ins read its length
-     * and its elements and spread it (concat), so its guard is a proxy of the array itself, which
-     * is an array to them. An element and the length are answered as they are: they are data.
-     * Every other member is read like a member of an object (guardMember): an array can carry
-     * methods of its own, and the set operations call size, has and keys of whatever set-like
-     * they are given, with the host's own values. A frozen method of the array cannot be answered
-     * guarded (proxy invariant), so the built-in fails instead of calling it.
-     */
-    const guardArrayArgument = (original: unknown[]): unknown => {
-      const guard = new Proxy(original, {
-        get: (target, property) => {
-          const member = ReflectGet(target, property, target);
-          return property === 'length' || isArrayIndexKey(property) ? member : guardMember(member, target);
-        },
-        // What a host function stores in the array is a host value like any other
-        set: (target, property, stored) => ReflectSet(target, property, toSandbox(stored), target),
-        defineProperty: (target, property, descriptor) => {
-          if ('get' in descriptor || 'set' in descriptor) return false;
-          const stored = 'value' in descriptor ? { ...descriptor, value: toSandbox(descriptor.value) } : descriptor;
-          return ReflectDefineProperty(target, property, stored);
-        },
-      });
-      storeGuard(original, guard);
-      guardedArguments.set(guard, original);
-      return guard;
-    };
-
     // A value thrown by a call: without the hooks, an object that is not an Error is wrapped like a returned one.
     const thrownToSandbox = (thrown: unknown): unknown => {
-      const laundered = launderHostError(thrown);
+      const laundered = launderHostError(unguarded(thrown));
       if (classifiesValues || !isProxyable(laundered) || isSafeError(laundered) || proxySet.has(laundered)) {
         return laundered;
       }
@@ -1158,7 +1316,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     };
 
     // A value thrown by a getter or a setter: with the hooks it is left to the airlock in front (see ./realm-airlock).
-    const thrownByAccessor = (thrown: unknown): unknown => (classifiesValues ? thrown : thrownToSandbox(thrown));
+    const thrownByAccessor = (thrown: unknown): unknown =>
+      classifiesValues ? unguarded(thrown) : thrownToSandbox(thrown);
 
     // Without the hooks a script holds this proxy itself: a constructor answers `prototype` with an object.
     const lendsRealmPrototype = (holder: object, property: string | symbol, answer: unknown): boolean =>
@@ -1173,6 +1332,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     // 2. Proxy the bound method to block constructor access
     // This prevents attacks like: callTool(...).then.constructor
     const memberAsRead = (holder: object, member: object): unknown => {
+      noteRead(holder, member);
       if (isSourceCompiler(member)) {
         return proxyWithDepth(refuseCompiling, depth + 1);
       }
@@ -1187,47 +1347,11 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           boundBuiltinMethods.add(boundMethod);
         }
         boundMembers.set(boundMethod, { method: member, holder });
+        noteRead(holder, boundMethod);
         return proxyWithDepth(boundMethod, depth + 1);
       }
       return proxyWithDepth(member, depth + 1);
     };
-
-    const guardMember = (member: unknown, holder: object): unknown => {
-      if (typeof member !== 'function') return guardObjectArgument(member);
-      const method = function guardedMethod(...hostArgs: unknown[]): unknown {
-        return guardArgument(ReflectApply(member, holder, hostArgs.map(toSandbox)));
-      };
-      guardedArguments.set(method, member);
-      return method;
-    };
-
-    const guardCallback = (callback: (...args: unknown[]) => unknown): unknown => {
-      const guarded = function guardedCallback(this: unknown, ...hostArgs: unknown[]): unknown {
-        return ReflectApply(callback, toSandbox(this), hostArgs.map(toSandbox));
-      };
-      // A built-in that keeps the function instead of calling it (concat, with) hands back the
-      // script's function, not this one
-      guardedArguments.set(guarded, callback);
-      return guarded;
-    };
-
-    const guardArgument = (arg: unknown): unknown => {
-      if (typeof arg === 'function') {
-        return proxySet.has(arg) || guardedArguments.has(arg) || (heldBySandbox && heldBySandbox(arg))
-          ? arg
-          : guardCallback(arg as (...args: unknown[]) => unknown);
-      }
-      return guardObjectArgument(arg);
-    };
-
-    /**
-     * Arguments for a host function that calls into what it is given with values of the host
-     * realm (see passesHostValuesToCallbacks): every function the script passed is replaced by
-     * one that receives those values, and its receiver, behind the membrane (without this, the
-     * third argument of a `forEach` callback is the raw host array), and every object by a guard
-     * (see guardObjectArgument).
-     */
-    const guardCallbackArguments = (args: unknown[]): unknown[] => args.map(guardArgument);
 
     const handler: ProxyHandler<U> = {
       get(_shell: U, property: string | symbol, receiver: unknown): unknown {
@@ -1286,11 +1410,18 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return undefined;
         }
 
-        // Get the actual value. An accessor of a built-in with internal slots (a Map's size, a
-        // typed array's length) must run against the instance itself, not against this proxy.
+        // The stack of an error stays with the code that made it (see hasEngineStack)
+        if (property === 'stack' && hasEngineStack(obj)) {
+          return undefined;
+        }
+
+        // Get the actual value. An accessor runs on the object it is read from, as a method does, not
+        // on this proxy: one of the host is the host's own code on its own object, and one of the script
+        // is not handed a proxy of the host. (An accessor of a built-in with internal slots, a Map's size
+        // or a typed array's length, takes nothing else.)
         let value: unknown;
         try {
-          value = ReflectGet(obj, property, hasInternalSlots ? obj : receiver);
+          value = ReflectGet(obj, property, hasInternalSlots || receiver === proxy ? obj : receiver);
         } catch (error) {
           throw thrownByAccessor(error);
         }
@@ -1400,6 +1531,9 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       getOwnPropertyDescriptor(_shell: U, property: string | symbol): PropertyDescriptor | undefined {
         const propName = typeof property === 'symbol' ? property.toString() : property;
         const descriptor = ReflectGetOwnPropertyDescriptor(obj, property);
+        if (property === 'stack' && descriptor?.configurable && hasEngineStack(obj)) {
+          return { value: undefined, writable: true, enumerable: descriptor.enumerable === true, configurable: true };
+        }
 
         // Mirror the get trap: a non-configurable, non-writable data property must be reported
         // with its exact value (proxy invariant), so an object/function value cannot be wrapped
@@ -1524,15 +1658,37 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           return hostFunctionText(wrappedReceiver);
         }
 
+        // A function that settles what code of the host awaits (see settlerFor)
+        if (settlers.has(obj)) {
+          ReflectApply(obj as unknown as (...args: unknown[]) => unknown, undefined, argArray);
+          return undefined;
+        }
+
         // Gated functions (host functions from `globals`) are called by the gate, which
         // enforces the limits and returns a value that is already safe for the sandbox.
         // A method bound to the value it was read from is gated as that method, on that value.
         const boundMember = boundMembers.get(obj);
         const gatedFunction = boundMember ? boundMember.method : obj;
+
+        // A built-in method that would change a value of the host is not run on one, however the
+        // caller came by it, and with the hooks no pattern is run either (see ./realm-airlock, which
+        // refuses both where they are read).
+        const changed = boundMember ? boundMember.holder : wrappedReceiver;
+        if (changed !== undefined) {
+          if (classifiesValues && isMutatingBuiltinMethod(gatedFunction)) {
+            throw createSafeError(HOST_VALUE_READ_ONLY_MESSAGE, 'TypeError');
+          }
+          if (classifiesValues && isRegExpMatchMethod(gatedFunction)) {
+            throw createSafeError(HOST_REGEXP_MESSAGE, 'TypeError');
+          }
+          if (!classifiesValues && changesReceiver(gatedFunction, changed)) {
+            throw readOnlyError('Calling a built-in method that changes the value');
+          }
+        }
         if (options.callGate && options.callGate.gates(gatedFunction)) {
-          // Only a receiver this membrane wrapped (the host object the method was read from) is
-          // passed on. A script value as `this` never reaches a host function, for the same
-          // reason its arguments are copied first (see sanitizeArguments in global-function-gate).
+          // Only a receiver this membrane wrapped is passed on, and the gate leaves out one that is
+          // not known to be the host's. A script value as `this` never reaches a host function, for the
+          // same reason its arguments are copied first (see sanitizeArguments in global-function-gate).
           const wrappedHolder = unwrappedThis !== thisArg ? unwrappedThis : undefined;
           const hostReceiver = boundMember ? boundMember.holder : wrappedHolder;
           return options.callGate.call(gatedFunction, hostReceiver, argArray);
@@ -1557,9 +1713,22 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           }
         }
 
-        // Without the hooks a built-in method that would change a host value is not run on one.
-        if (readOnly && wrappedReceiver !== undefined && changesReceiver(obj, wrappedReceiver)) {
-          throw readOnlyError('Calling a built-in method that changes the value');
+        // With the ownership hooks, a function that is not a built-in method is run from here on if it
+        // is known to be the host's.
+        if (classifiesValues && !builtinMethod && !isMadeByHost(gatedFunction as object)) {
+          throw createSafeError(NOT_PROVIDED_MESSAGE, 'TypeError');
+        }
+
+        // The receiver. With the hooks a function of the host runs on a value of the host only. Without
+        // them one that is not known to be the host's runs on the object itself where both are of one
+        // realm, and otherwise gets the receiver as the caller holds it: wrapped.
+        let receiver: unknown = unwrappedThis;
+        if (wrappedReceiver !== undefined && !builtinMethod) {
+          if (classifiesValues) {
+            receiver = isMadeByHost(wrappedReceiver) ? wrappedReceiver : undefined;
+          } else if (!isMadeByHost(obj) && !isOfSameRealm(obj, wrappedReceiver)) {
+            receiver = thisArg;
+          }
         }
 
         // Call the original function
@@ -1567,8 +1736,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         try {
           result = ReflectApply(
             obj as unknown as (...args: unknown[]) => unknown,
-            unwrappedThis,
-            passesHostValuesToCallbacks(obj, builtinMethod) ? guardCallbackArguments(argArray) : argArray,
+            receiver,
+            preparedArguments(obj, builtinMethod, argArray),
           );
         } catch (error) {
           throw thrownToSandbox(error);
@@ -1576,6 +1745,10 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         // Proxy the return value if it's an object or function
         if (isProxyable(result)) {
+          const holder = boundMember ? boundMember.holder : builtinMethod ? wrappedReceiver : undefined;
+          if (holder) {
+            noteRead(holder, result);
+          }
           return proxyWithDepth(result, depth + 1);
         }
 
@@ -1614,8 +1787,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     const proxy = new Proxy((shell ?? obj) as U, shell ? describedOnShell(handler) : handler);
 
     // Cache the proxy with config key
-    if (gateCache) {
-      gateCache.set(obj, proxy);
+    if (ownProxies) {
+      ownProxies.set(obj, proxy);
     } else {
       let objCacheMap = proxyCache.get(obj);
       if (!objCacheMap) {
@@ -1687,30 +1860,6 @@ export function createSecureStandardLibrary(options: SecureProxyOptions = {}): R
 }
 
 /**
- * Whether an object that is not a secure proxy belongs to the host: its prototype chain reaches
- * the host's `Object.prototype`, or it has no prototype at all (the host builds such objects for
- * its results; nothing of the sandbox realm comes out of a secure proxy without a prototype).
- * Every other object was made in the sandbox realm, by the script or for it.
- */
-export function isRawHostObject(value: object): boolean {
-  let current: unknown = value;
-  for (let depth = 0; depth < 32; depth++) {
-    try {
-      current = ObjectGetPrototypeOf(current as object);
-    } catch {
-      return true;
-    }
-    if (current === null) {
-      return depth === 0;
-    }
-    if (current === HostObjectPrototype) {
-      return true;
-    }
-  }
-  return true;
-}
-
-/**
  * Check if an object is a secure proxy
  *
  * @param obj Object to check
@@ -1725,7 +1874,7 @@ export function isSecureProxy(obj: unknown): boolean {
 }
 
 /**
- * The object a secure proxy wraps, or `value` itself when it is not one.
+ * The object a secure proxy wraps or a guard stands for, or `value` itself when it is neither.
  *
  * For host code that must read a sandbox value's internal slots, which a proxy does not carry
  * (a proxied Date fails `Date.prototype.getTime`). Never hand the result back to the sandbox.
@@ -1733,7 +1882,7 @@ export function isSecureProxy(obj: unknown): boolean {
 export function unwrapSecureProxy<T>(value: T): T {
   let current: unknown = value;
   while (current !== null && (typeof current === 'object' || typeof current === 'function')) {
-    const target = proxyToTarget.get(current as object);
+    const target = proxyToTarget.get(current as object) ?? guardedArguments.get(current as object);
     if (target === undefined) break;
     current = target;
   }

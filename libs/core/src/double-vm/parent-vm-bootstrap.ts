@@ -14,7 +14,12 @@
 import type { NormalizedToolNamespace } from '@enclave-vm/ast';
 import type { SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import type { SecurityLevel } from '../types';
-import { HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
+import {
+  HOST_VALUE_READ_ONLY_MESSAGE,
+  HOST_REGEXP_MESSAGE,
+  NOT_PROVIDED_MESSAGE,
+  SOURCE_COMPILER_MESSAGE,
+} from '../global-function-gate';
 import { globalFunctionLimitMessage } from '../tool-bridge';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
@@ -26,7 +31,6 @@ import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
-import { HOST_VALUE_READ_ONLY_MESSAGE } from '../realm-airlock';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
 import { REALM_PROXY_GUARD_SOURCE } from '../realm-proxy';
@@ -378,6 +382,7 @@ export const INNER_REALM_GUARD_SOURCE = `
   var RealmRangeError = RangeError;
   var RealmTypeError = TypeError;
   var freeze = Object.freeze;
+  var defineProperty = Object.defineProperty;
 
   var pad = [];
   for (var i = 0; i < ${STACK_RESERVE_ARGUMENTS}; i++) pad[i] = 0;
@@ -407,7 +412,11 @@ export const INNER_REALM_GUARD_SOURCE = `
     try { var n = reflectGet(thrown, 'name'); if (typeof n === 'string') name = n; } catch (e) { /* keep the default */ }
     try { var m = reflectGet(thrown, 'message'); if (typeof m === 'string') message = m; } catch (e) { /* keep the default */ }
     var Ctor = name === 'RangeError' ? RealmRangeError : (name === 'TypeError' ? RealmTypeError : RealmError);
-    return new Ctor(message);
+    var error = new Ctor(message);
+    if (name && error.name !== name) {
+      defineProperty(error, 'name', { __proto__: null, value: name, writable: true, enumerable: false, configurable: true });
+    }
+    return error;
   }
 
   function wrap(fn, needsReserve) {
@@ -1296,6 +1305,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
     // Fail closed without the classifier: every host function read off a host value is refused.
     const hostCompilesSource = typeof __host_compilesSource__ === 'function' ? __host_compilesSource__ : function() { return true; };
+    // Fail closed without the classifier: no 'stack' of a host value is read.
+    const hostHasEngineStack = typeof __host_hasEngineStack__ === 'function' ? __host_hasEngineStack__ : function() { return true; };
     const hostIsBoxedPrimitive = typeof __host_isBoxedPrimitive__ === 'function' ? __host_isBoxedPrimitive__ : null;
     const hostReceiveRealmAccounting = typeof __host_receiveRealmAccounting__ === 'function' ? __host_receiveRealmAccounting__ : null;
     // What a method of a host function answers in place of the function's source text, or
@@ -1323,6 +1334,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_hasEngineStack__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBoxedPrimitive__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_receiveRealmAccounting__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_functionText__; } catch (e) { /* ignore */ }
@@ -1381,6 +1393,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ReflectGetPrototypeOf = Reflect.getPrototypeOf;
   const __ag_Array = Array;
   const __ag_ArrayIsArray = Array.isArray;
+  const __ag_Object = Object;
+  const __ag_ObjectPrototype = Object.prototype;
+  // The host's Object.prototype: hostConfig is an object literal of the host (see ownerOf)
+  const hostObjectPrototype = __ag_ReflectGetPrototypeOf(hostConfig);
   const __ag_hasOwnProperty = Object.prototype.hasOwnProperty;
   const __ag_FunctionToString = Function.prototype.toString;
   const __ag_ObjectToLocaleString = Object.prototype.toLocaleString;
@@ -1599,16 +1615,31 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // is one Array, whatever made the list.
   var scriptArray = null;
 
-  // Forwarder -> the method it calls, so 'length' and 'name' still describe the method.
+  // Forwarder or guard -> the function it calls, so 'length' and 'name' still describe that function.
   const forwardedMethods = new WeakMap();
 
   // Every proxy createSecureProxy made. (The proxy caches cannot answer "is this a membrane
   // proxy": they are keyed by the wrapped originals as well.)
   const membraneProxies = new WeakSet();
 
-  // The objects that Object(5), Object('text') and Object.create(own) make: they are the script's, made in
-  // its realm, and it holds them without the membrane, like the ones new String('text') and a class make.
+  // The owners that ownerOf takes from a record:
+  // - the objects that Object(5), Object('text') and Object.create(own) make: they are the script's, made
+  //   in its realm, and it holds them without the membrane, like the ones new String('text') and a class
+  //   make. What Object.create makes of null or of an object behind the membrane is of this realm;
   const scriptValues = new WeakSet();
+  const realmValues = new WeakSet();
+  // - what the host provided: the values in globals, what comes out of one of them (a property, the
+  //   result of a built-in method, what such a method hands to a callback; a script cannot write
+  //   there), and the forwarders made for their methods.
+  const providedByHost = new WeakSet();
+
+  // The built-in methods of this realm that hand their arguments on to a method of another object, and the
+  // ones that hand on their text as well. See memberFunction for how they are called.
+  const handsArgumentsOn = new WeakSet([Array.prototype.toLocaleString]);
+  const handsTextOn = new WeakSet();
+  ['match', 'matchAll', 'replace', 'replaceAll', 'search', 'split'].forEach(function(name) {
+    if (typeof String.prototype[name] === 'function') handsTextOn.add(String.prototype[name]);
+  });
 
   // The inner half of the membrane, set as soon as the inner realm exists.
   var __ag_innerMembrane = null;
@@ -1617,9 +1648,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * A function that calls 'method' on 'holder', as 'method.bind(holder)' would, but as a closure
    * of this realm rather than a bound function that keeps the realm of 'method'.
    * With 'guardCallbacks' (a parent-realm method) it guards its callbacks however it is called.
-   * With 'grows' (a method of a host list) what it makes counts toward the memory limit.
+   * 'described' is the function that 'length' and 'name' describe. With 'grows' (a method of a host
+   * list) what it makes counts toward the memory limit.
    */
-  function createMethodForwarder(method, holder, guardCallbacks, grows) {
+  function createMethodForwarder(method, holder, guardCallbacks, described, grows) {
     var before = guardCallbacks ? addingMethods.get(method) : undefined;
     var forwarder = guardCallbacks
       ? (...args) => {
@@ -1631,7 +1663,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           if (grows) chargeHostResult(made, holder);
           return made;
         };
-    forwardedMethods.set(forwarder, method);
+    forwardedMethods.set(forwarder, forwardedMethods.has(described) ? forwardedMethods.get(described) : described);
     return forwarder;
   }
 
@@ -1762,23 +1794,38 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     });
   }
 
+  // The answers of ownerOf. A value without a known owner stays behind the membrane, and a function
+  // among them is called through a guard.
+  const OWNER_UNKNOWN = 0;
+  const OWNER_SCRIPT = 1;
+  const OWNER_REALM = 2;
+  const OWNER_HOST = 3;
+
   /**
-   * Whether a value was created by script code: its prototype chain passes through the inner
-   * realm's Object.prototype. A script Proxy answers for itself here, which is fine: whatever
-   * it claims, it is still a script value.
+   * Whose object or function a value is: by the record, or by a prototype chain that leads to the
+   * Object.prototype of the inner realm, of this realm or of the host. Every other value has no
+   * known owner.
    */
-  function belongsToInnerRealm(value) {
+  function ownerOf(value) {
+    if (scriptValues.has(value)) return OWNER_SCRIPT;
+    if (realmValues.has(value)) return OWNER_REALM;
     var proto = value;
     for (var i = 0; i < 64; i++) {
       try {
         proto = __ag_ReflectGetPrototypeOf(proto);
       } catch (e) {
-        return false;
+        return OWNER_UNKNOWN;
       }
-      if (proto === null) return false;
-      if (proto === innerObjectPrototype) return true;
+      if (proto === null) return OWNER_UNKNOWN;
+      if (proto === innerObjectPrototype) return OWNER_SCRIPT;
+      if (proto === __ag_ObjectPrototype) return OWNER_REALM;
+      if (proto === hostObjectPrototype) return OWNER_HOST;
     }
-    return false;
+    return OWNER_UNKNOWN;
+  }
+
+  function belongsToScript(value) {
+    return ownerOf(value) === OWNER_SCRIPT;
   }
 
   /**
@@ -1793,7 +1840,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (thrown === null || (typeof thrown !== 'object' && typeof thrown !== 'function')) {
       return thrown;
     }
-    if (safeErrors.has(thrown) || membraneProxies.has(thrown) || belongsToInnerRealm(thrown)) {
+    // What a function of the script threw through code of the host (see guardArgumentForHost)
+    if (guardedHostArguments.has(thrown)) {
+      thrown = guardedHostArguments.get(thrown);
+    }
+    if (safeErrors.has(thrown) || membraneProxies.has(thrown) || belongsToScript(thrown)) {
       return thrown;
     }
     var name = 'Error';
@@ -1864,21 +1915,26 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (guardedHostArguments.has(value)) {
       return guardedHostArguments.get(value);
     }
-    if (membraneProxies.has(value) || belongsToInnerRealm(value)) {
+    if (membraneProxies.has(value)) {
       return value;
+    }
+    var owner = ownerOf(value);
+    if (owner === OWNER_SCRIPT) {
+      return value;
+    }
+    // Nothing of the script is in the host but as its guard: whatever else comes out of it is the host's.
+    if (owner !== OWNER_REALM) {
+      providedByHost.add(value);
     }
     return createSecureProxy(value, 0, true);
   }
 
   /**
-   * Arguments for a built-in method of host data. Such a method runs in the host's realm, and
-   * whatever of the script it calls, it calls with the host's own values:
-   *
-   * - a callback (map, forEach, sort, find, ...) receives the elements, the index and the
-   *   collection itself: each callback is replaced by one that receives them wrapped;
-   * - a method of an object argument (the set operations ask the other collection has(element)
-   *   for each element of the receiver): the object is replaced by a guard, see
-   *   guardObjectForHost.
+   * Arguments for a built-in method of host data. Such a method runs in the host's realm, and it is
+   * not the only code there that sees them: the method may call one of them or a method of one (a
+   * callback, has of the other collection in a set operation, toLocaleString of an element), it may
+   * keep one in what it returns, and a method of the host may run on that. All of them get a guard of
+   * this realm instead of a function or object of the script.
    */
   function guardCallbacksForHost(args) {
     var guardedArgs = [];
@@ -1888,123 +1944,141 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return guardedArgs;
   }
 
-  function guardArgumentForHost(value) {
-    if (typeof value === 'function') {
-      return guardedHostArguments.has(value) ? value : guardCallbackForHost(value);
-    }
-    return guardObjectForHost(value);
-  }
-
-  function guardCallbackForHost(callback) {
-    return (...hostArgs) => {
-      for (var i = 0; i < hostArgs.length; i++) {
-        hostArgs[i] = toSandboxValue(hostArgs[i]);
-      }
-      return __ag_ReflectApply(callback, undefined, hostArgs);
-    };
-  }
-
-  // The guard of an object of the script, and what each guard stands for (so that a guard a
-  // built-in hands back, as an element of its result say, is the script's own value again).
+  // The guard of an object or function of the script, one for each, and what each guard stands for (so
+  // that a guard a built-in hands back, as an element of its result say, is the script's own value again).
   const hostArgumentGuards = new WeakMap();
   const guardedHostArguments = new WeakMap();
 
+  function guardArgumentForHost(value) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+      return value;
+    }
+    if (guardedHostArguments.has(value)) {
+      return value;
+    }
+    var guard = hostArgumentGuards.get(value);
+    if (!guard) {
+      guard = typeof value === 'function' ? guardFunctionForHost(value) : guardObjectForHost(value);
+      hostArgumentGuards.set(value, guard);
+    }
+    return guard;
+  }
+
   /**
-   * An object of the script on its way into a built-in method of host data.
-   *
-   * The built-in may look up a method on it and call that method with host values. So it gets a
-   * guard instead: an object of this realm that answers every property read from the script's
-   * object, with a function member replaced by one that passes its arguments through
-   * toSandboxValue (and keeps the script's object as its receiver), and an object member or
-   * result guarded the same way. Its own properties are listed as they are, so a built-in that
-   * copies or serializes the object sees the same data. An array gets a guard that is still an
-   * array, see guardArrayForHost. A value that is behind the membrane already is passed as it is.
+   * A function of the script, called by code of the host: with its receiver and its arguments through
+   * toSandboxValue. What it returns or throws goes to the host, so that is a guard as well.
+   */
+  function guardFunctionForHost(fn) {
+    var guard = {
+      call(...hostArgs) {
+        return callForHost(fn, toSandboxValue(this), hostArgs);
+      }
+    }.call;
+    // A built-in that keeps the function instead of calling it (concat, with) hands back the
+    // script's function, not this one, where the owner of the function is known.
+    if (membraneProxies.has(fn) || belongsToScript(fn)) {
+      guardedHostArguments.set(guard, fn);
+    }
+    return guard;
+  }
+
+  function callForHost(fn, receiver, hostArgs, settles) {
+    for (var i = 0; i < hostArgs.length; i++) {
+      hostArgs[i] = settles && typeof hostArgs[i] === 'function' ? settlerForHost(hostArgs[i]) : toSandboxValue(hostArgs[i]);
+    }
+    try {
+      return guardArgumentForHost(__ag_ReflectApply(fn, receiver, hostArgs));
+    } catch (thrown) {
+      throw guardArgumentForHost(thrown);
+    }
+  }
+
+  /** Does something with an object of the script for code of the host, which gets a guard of what it throws. */
+  function askForHost(operation, args) {
+    try {
+      return __ag_ReflectApply(operation, undefined, args);
+    } catch (thrown) {
+      throw guardArgumentForHost(thrown);
+    }
+  }
+
+  /**
+   * A function that code of the host passed to the 'then' of a value of the script: it awaits the value,
+   * or a callback of a host promise returned it. What the script settles it with goes to the host, so it
+   * is passed as a guard.
+   */
+  function settlerForHost(settle) {
+    return createSecureProxy(function(value) {
+      settle(guardArgumentForHost(value));
+    }, 0, false);
+  }
+
+  /**
+   * An object of the script, for code of the host: an object of this realm that answers every property
+   * read from the script's object, a function member as one that is called on that object and an
+   * object member as a guard. Its own properties are listed as they are, so a built-in that copies or
+   * serializes the object sees the same data. The guard of an array is an array to the host, whose
+   * elements are guards too. What the script throws while the host reads, writes, tests, lists or
+   * describes the object is a guard as well, and so is a value that is behind the membrane.
    */
   function guardObjectForHost(value) {
-    if (value === null || typeof value !== 'object') {
-      return value;
-    }
-    if (membraneProxies.has(value) || guardedHostArguments.has(value)) {
-      return value;
-    }
-    var existing = hostArgumentGuards.get(value);
-    if (existing) {
-      return existing;
-    }
-    if (__ag_ArrayIsArray(value)) {
-      return guardArrayForHost(value);
-    }
-    // Over an empty object of this realm, not over the script's object: a frozen member of the
+    // Over a fresh object of this realm, not over the script's object: a frozen member of the
     // target would have to be reported as it is (proxy invariant), unguarded.
-    var guard = new __ag_ParentProxy(__ag_objectCreate(null), {
+    var isArray = __ag_ArrayIsArray(value);
+    var guard = new __ag_ParentProxy(isArray ? [] : __ag_objectCreate(null), {
       get: function(_shell, property) {
-        return guardMemberForHost(__ag_ReflectGet(value, property, value), value);
+        return readForHost(value, property);
       },
       has: function(_shell, property) {
-        return __ag_ReflectHas(value, property);
+        return askForHost(__ag_ReflectHas, [value, property]);
       },
       // A built-in that lists the object (to copy or to serialize it) sees the script's own
       // properties, each as a data property holding what a read of it gives.
       ownKeys: function() {
-        return __ag_ReflectOwnKeys(value);
+        return askForHost(__ag_ReflectOwnKeys, [value]);
       },
       getOwnPropertyDescriptor: function(_shell, property) {
-        var descriptor = __ag_ReflectGetOwnPropertyDescriptor(value, property);
+        var descriptor = askForHost(__ag_ReflectGetOwnPropertyDescriptor, [value, property]);
         if (!descriptor) {
           return undefined;
         }
         return {
-          value: guardMemberForHost(__ag_ReflectGet(value, property, value), value),
+          value: readForHost(value, property),
           writable: true,
           enumerable: descriptor.enumerable === true,
-          configurable: true
+          configurable: !(isArray && property === 'length')
         };
       },
       // What a built-in stores in the object is a host value like any other.
       set: function(_shell, property, stored) {
-        return __ag_ReflectSet(value, property, toSandboxValue(stored), value);
+        return askForHost(__ag_ReflectSet, [value, property, toSandboxValue(stored), value]);
+      },
+      defineProperty: function(_shell, property, descriptor) {
+        if ('get' in descriptor || 'set' in descriptor) {
+          return false;
+        }
+        return askForHost(__ag_ReflectSet, [value, property, toSandboxValue(descriptor.value), value]);
+      },
+      deleteProperty: function() {
+        return false;
       }
     });
-    hostArgumentGuards.set(value, guard);
     guardedHostArguments.set(guard, value);
     return guard;
   }
 
-  /**
-   * An array of the script on its way into a built-in method of host data. The built-ins read
-   * its length and its elements and spread it (concat), so its guard is a proxy of the array
-   * itself, which is an array to them. An element and the length are answered as they are: they
-   * are data. Every other member is read like a member of an object (guardMemberForHost): an
-   * array can carry methods of its own, and the set operations call size, has and keys of
-   * whatever set-like they are given, with the host's own values. A frozen method of the array
-   * cannot be answered guarded (proxy invariant), so the built-in fails instead of calling it.
-   */
-  function guardArrayForHost(value) {
-    var guard = new __ag_ParentProxy(value, {
-      get: function(target, property) {
-        var member = __ag_ReflectGet(target, property, target);
-        if (property === 'length' || isArrayIndexKey(property)) {
-          return member;
-        }
-        return guardMemberForHost(member, target);
-      },
-      // What a built-in stores in the array is a host value like any other.
-      set: function(target, property, stored) {
-        return __ag_ReflectSet(target, property, toSandboxValue(stored), target);
-      },
-      defineProperty: function(target, property, descriptor) {
-        if ('get' in descriptor || 'set' in descriptor) {
-          return false;
-        }
-        if ('value' in descriptor) {
-          descriptor.value = toSandboxValue(descriptor.value);
-        }
-        return __ag_ReflectDefineProperty(target, property, descriptor);
+  function readForHost(holder, property) {
+    var member = askForHost(__ag_ReflectGet, [holder, property, holder]);
+    if (typeof member !== 'function' || (__ag_ArrayIsArray(holder) && isArrayIndexKey(property))) {
+      return guardArgumentForHost(member);
+    }
+    var method = {
+      call(...hostArgs) {
+        return callForHost(member, holder, hostArgs, property === 'then');
       }
-    });
-    hostArgumentGuards.set(value, guard);
-    guardedHostArguments.set(guard, value);
-    return guard;
+    }.call;
+    guardedHostArguments.set(method, member);
+    return method;
   }
 
   /** Whether a property key is an array index ('0' to '4294967294' in canonical form). */
@@ -2014,21 +2088,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     var index = +property;
     return index >>> 0 === index && index !== 4294967295 && '' + index === property;
-  }
-
-  function guardMemberForHost(member, holder) {
-    if (typeof member !== 'function') {
-      return guardObjectForHost(member);
-    }
-    var method = function() {
-      var hostArgs = [];
-      for (var i = 0; i < arguments.length; i++) {
-        hostArgs[i] = toSandboxValue(arguments[i]);
-      }
-      return guardArgumentForHost(__ag_ReflectApply(member, holder, hostArgs));
-    };
-    guardedHostArguments.set(method, member);
-    return method;
   }
 
   /**
@@ -2042,17 +2101,18 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
       return value;
     }
-    if (membraneProxies.has(value) || safeErrors.has(value) || belongsToInnerRealm(value)) {
+    if (membraneProxies.has(value) || safeErrors.has(value) || belongsToScript(value)) {
       return value;
     }
     return createSecureProxy(value, 0, false);
   }
 
   /**
-   * Arguments for a built-in method of a parent-realm object (see createMethodForwarder). Such a
-   * method (forEach, map, sort, reduce, then, ...) calls a script callback with the elements and
-   * with the collection itself: each callback is replaced by one that receives them through
-   * toScriptValue. The callback keeps its receiver, and what it returns goes back unchanged.
+   * Arguments for a built-in method of a parent-realm object (see createMethodForwarder; for the ones
+   * that hand their arguments on, see handsArgumentsOn). Such a method (forEach, map, sort, reduce,
+   * then, ...) calls a script callback with the elements and with the collection itself: each callback
+   * is replaced by one that receives them through toScriptValue. The callback keeps its receiver, and
+   * what it returns goes back unchanged.
    * One guard per function, so a function stored by one call is found by the next (push, includes).
    * A function that is a guard already is passed as it is.
    */
@@ -2087,19 +2147,88 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const scriptFunctionGuards = new WeakMap();
   const guardedScriptFunctions = new WeakMap();
 
-  function isScriptFunction(value) {
-    return typeof value === 'function' && !membraneProxies.has(value) && belongsToInnerRealm(value);
+  // A function without a known owner is guarded like one of the script's; a read gives it behind the
+  // membrane.
+  function guardScriptFunction(fn) {
+    var guard = scriptFunctionGuards.get(fn);
+    if (!guard) {
+      guard = guardCallbackForRealm(fn);
+      scriptFunctionGuards.set(fn, guard);
+      forwardedMethods.set(guard, fn);
+    }
+    if (!guardedScriptFunctions.has(guard) && (membraneProxies.has(fn) || belongsToScript(fn))) {
+      guardedScriptFunctions.set(guard, fn);
+    }
+    return guard;
   }
 
-  function guardScriptFunction(fn) {
-    var existing = scriptFunctionGuards.get(fn);
-    if (existing) {
-      return existing;
+  // The guards of getters, one for each.
+  const scriptGetterGuards = new WeakMap();
+
+  /**
+   * The guard of a function stored as a getter. A function that the getter answers is answered as its
+   * guard too. A read through the membrane gives the script the function itself.
+   */
+  function guardScriptGetter(fn) {
+    var guard = guardScriptFunction(fn);
+    var getter = scriptGetterGuards.get(fn);
+    if (!getter) {
+      getter = function() {
+        var answer = __ag_ReflectApply(guard, this, []);
+        return needsGuard(answer) ? guardScriptFunction(answer) : answer;
+      };
+      scriptGetterGuards.set(fn, getter);
     }
-    var guard = guardCallbackForRealm(fn);
-    scriptFunctionGuards.set(fn, guard);
-    guardedScriptFunctions.set(guard, fn);
-    return guard;
+    if (guardedScriptFunctions.has(guard)) guardedScriptFunctions.set(getter, fn);
+    return getter;
+  }
+
+  /**
+   * Whether a function is stored on a value of this realm as its guard: every one that is not of this
+   * realm, also one that the script holds behind the membrane.
+   */
+  function needsGuard(value) {
+    return typeof value === 'function' && ownerOf(value) !== OWNER_REALM;
+  }
+
+  /** Whether a function is a class: a constructor whose source text begins with that word (a method can as well). */
+  function isClass(fn) {
+    try {
+      if (!/^class\\b/.test(__ag_ReflectApply(__ag_FunctionToString, fn, []))) return false;
+      __ag_ReflectConstruct(__ag_Object, [], fn);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // The form in which a guarded function is pinned on a value of this realm (see descriptorForRealmValue).
+  const pinnedForms = new WeakMap();
+  const pinnedScriptFunctions = new WeakSet();
+
+  /**
+   * What stands on a value of this realm for a guarded function that is neither configurable nor
+   * writable: a Proxy of the inner realm on the function the guard stands for, which the script may hold.
+   * A call of it runs the guard; everything else (its properties, 'new') is the function's. One per function.
+   * A class stands there itself: it is only ever constructed, and its static members expect it as receiver.
+   */
+  function pinnedForm(guard) {
+    var fn = guardedScriptFunctions.get(guard);
+    if (pinnedScriptFunctions.has(fn) || isClass(fn)) {
+      return fn;
+    }
+    var form = pinnedForms.get(fn);
+    if (!form) {
+      form = __ag_innerMembrane.makeProxy(fn, {
+        apply: function(_target, receiver, args) {
+          return __ag_ReflectApply(guard, receiver, args);
+        }
+      });
+      membraneProxies.add(form);
+      pinnedScriptFunctions.add(form);
+      pinnedForms.set(fn, form);
+    }
+    return form;
   }
 
   /**
@@ -2110,7 +2239,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
       return false;
     }
-    return !membraneProxies.has(value) && !safeErrors.has(value) && !belongsToInnerRealm(value);
+    return !membraneProxies.has(value) && !safeErrors.has(value) && !belongsToScript(value);
+  }
+
+  /**
+   * Whether an object is a plain one of this realm, or has no prototype. The built-in methods of any other
+   * kind (an array, a promise) make their results with the constructor of the value they are called on,
+   * so that one stays the kind's own.
+   */
+  function isPlainObject(obj) {
+    try {
+      var proto = __ag_ReflectGetPrototypeOf(obj);
+      return proto === null || proto === __ag_ObjectPrototype;
+    } catch (e) {
+      return false;
+    }
   }
 
   /**
@@ -2120,7 +2263,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * - A data property that ends up neither configurable nor writable is pinned: the language
    *   requires every later read through a Proxy to answer with exactly what is stored. What is
    *   stored then is the membrane's own answer for the value (its proxy), so that freezing or
-   *   sealing a value does not turn its nested values into raw objects of this realm.
+   *   sealing a value does not turn its nested values into raw objects of this realm. For a function of
+   *   the script it is the pinned form of its guard (see pinnedForm), and the function itself as an
+   *   item of an array. A definition that names such a function has to be reported with that very
+   *   function (proxy invariant), so it is refused.
    */
   function descriptorForRealmValue(obj, property, descriptor, depth) {
     if (descriptor === null || typeof descriptor !== 'object') {
@@ -2131,9 +2277,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     for (var f = 0; f < fields.length; f++) {
       if (fields[f] in descriptor) next[fields[f]] = descriptor[fields[f]];
     }
-    if (isScriptFunction(next.value)) next.value = guardScriptFunction(next.value);
-    if (isScriptFunction(next.get)) next.get = guardScriptFunction(next.get);
-    if (isScriptFunction(next.set)) next.set = guardScriptFunction(next.set);
+    if (needsGuard(next.value)) next.value = guardScriptFunction(next.value);
+    if (needsGuard(next.get)) next.get = guardScriptGetter(next.get);
+    if (needsGuard(next.set)) next.set = guardScriptFunction(next.set);
 
     if ('get' in next || 'set' in next) {
       return next;
@@ -2152,7 +2298,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var writable = 'writable' in next ? next.writable : (currentIsData ? current.writable : false);
     if (!configurable && !writable) {
       var pinned = 'value' in next ? next.value : (currentIsData ? current.value : undefined);
-      if (isRawRealmReference(pinned)) {
+      if (guardedScriptFunctions.has(pinned) && !(__ag_ArrayIsArray(obj) && isArrayIndexKey(property))) {
+        next.value = pinnedForm(pinned);
+        if ('value' in descriptor && descriptor.value !== next.value) {
+          throw createSafeError(
+            "Defining function '" + String(property) + "' as neither configurable nor writable on this value is not supported",
+            'TypeError'
+          );
+        }
+      } else if (isRawRealmReference(pinned)) {
         next.value = createSecureProxy(pinned, depth + 1, false);
       }
     }
@@ -2163,7 +2317,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * An object of this realm on its way behind the membrane: a function of the script that a
    * built-in of this realm stored in it by name (Object.fromEntries, Object.groupBy) is replaced
    * by its guard, as the membrane does for a function the script stores there itself. An array
-   * holds its items by index, which no built-in calls as a method of the array.
+   * holds its items by index, which no built-in calls as a method of the array. Only called for an
+   * object that is known to be of this realm.
    */
   function guardScriptFunctionsOf(obj) {
     var keys;
@@ -2174,7 +2329,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     for (var k = 0; k < keys.length; k++) {
       var own = __ag_getOwnPropertyDescriptor(obj, keys[k]);
-      if (!own || !('value' in own) || !own.writable || !isScriptFunction(own.value)) continue;
+      if (!own || !('value' in own) || !own.writable || !needsGuard(own.value)) continue;
       try {
         obj[keys[k]] = guardScriptFunction(own.value);
       } catch (e) { /* left as it is */ }
@@ -2197,8 +2352,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (membraneProxies.has(result)) {
       return result;
     }
-    if (belongsToInnerRealm(result)) {
+    if (belongsToScript(result)) {
       return createSecureProxy(result, 0, false);
+    }
+    if (ownerOf(result) !== OWNER_REALM) {
+      providedByHost.add(result);
     }
     if (__ag_ArrayIsArray(result)) {
       var copy = [];
@@ -2316,13 +2474,22 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var constructible = shelled && shelledConstructors.has(obj);
     var proxyTarget = !shelled ? obj : (constructible ? newConstructorShell() : newCallableShell());
 
-    // Whether obj is a value of THIS realm: neither the host's nor the script's own (an array a
-    // built-in made, a tool result, a promise of this realm, a forwarder). Decided once, here:
-    // the answer follows the prototype chain, which a script cannot change afterwards (see the
-    // setPrototypeOf trap).
-    var foreign = !host && !belongsToInnerRealm(obj);
-    if (foreign && typeof obj === 'object' && !__ag_ArrayIsArray(obj)) {
+    // Whether obj is neither the host's nor the script's own: a value of THIS realm (an array a
+    // built-in made, a tool result, a promise of this realm, a forwarder), or one whose owner is
+    // not known. Decided once, here.
+    var owner = host ? OWNER_HOST : ownerOf(obj);
+    var foreign = !host && owner !== OWNER_SCRIPT;
+    var ofThisRealm = owner === OWNER_REALM;
+    if (ofThisRealm && typeof obj === 'object' && !__ag_ArrayIsArray(obj)) {
       guardScriptFunctionsOf(obj);
+    }
+
+    // What a read of a value the host provided gives is provided by the host too (see providedByHost).
+    function noteProvided(value) {
+      if (host && value !== null && (typeof value === 'object' || typeof value === 'function') && providedByHost.has(obj)) {
+        providedByHost.add(value);
+      }
+      return value;
     }
 
     // A function read off obj as the script gets it: a method of a host value is called on obj.
@@ -2333,13 +2500,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (host && hostCompilesSource(value)) {
         return createSecureProxy(refuseCompiling, depth + 1, false);
       }
-      // A function of the script that sits on a value of this realm is the script's own: it
-      // gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
-      if (foreign) {
+      // A function of the script that sits on a value of this realm or of the host is the script's
+      // own: it gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
+      var valueOwner = OWNER_UNKNOWN;
+      if (host || foreign) {
         if (guardedScriptFunctions.has(value)) {
           return guardedScriptFunctions.get(value);
         }
-        if (isScriptFunction(value)) {
+        if (guardedHostArguments.has(value)) {
+          return guardedHostArguments.get(value);
+        }
+        if (membraneProxies.has(value)) {
+          return value;
+        }
+        valueOwner = ownerOf(value);
+        if (valueOwner === OWNER_SCRIPT) {
           return value;
         }
       }
@@ -2359,20 +2534,33 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       var hostBuiltin = host && hostIsBuiltinMethod(value);
       // push, sort, Map.prototype.set, ... called on host data would write to the host's
       // own object without ever reaching the set trap.
-      var refusedMethod = hostBuiltin ? refusedHostBuiltin(value, propName, depth) : null;
+      var refusedMethod = host ? refusedHostBuiltin(value, propName, depth) : null;
       if (refusedMethod) {
         return refusedMethod;
       }
-      var growing = foreign && typeof obj === 'object' ? growingListMethod(value, obj) : undefined;
+      // A function without a known owner is called like one of the script's, through its guard.
+      var guardFirst = foreign && valueOwner !== OWNER_REALM;
+      var ofRealm = foreign && !guardFirst && typeof obj === 'object';
+      var growing = ofRealm ? growingListMethod(value, obj) : undefined;
       if (growing !== undefined && __ag_realmAccounting.onCopy !== null) {
         var fill = guarded(function(copy, from) { copyItems(growing, obj, copy, from); });
         // The first call checks that stack is left, for the items that follow at the same depth too
         return __ag_realmAccounting.onCopy(growing, value.length, proxy,
           __ag_innerMembrane.wrap(fill, true), __ag_innerMembrane.wrap(fill, false));
       }
-      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object', hostBuiltin === 'grows');
+      var ofText = foreign && handsTextOn.has(value) && hasSlot(__ag_StringValueOf, obj);
+      var method = createMethodForwarder(
+        guardFirst ? guardScriptFunction(value) : value,
+        ofText ? __ag_ReflectApply(__ag_StringValueOf, obj, []) : obj,
+        ofRealm && !ofText && !handsArgumentsOn.has(value),
+        value,
+        hostBuiltin === 'grows'
+      );
       if (hostBuiltin) {
         ungatedHostFunctions.add(method);
+        providedByHost.add(method);
+      } else if (host && (providedByHost.has(obj) || valueOwner === OWNER_HOST)) {
+        providedByHost.add(method);
       }
       return createSecureProxy(method, depth + 1, host);
     }
@@ -2443,9 +2631,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
             : (property === 'length' ? 0 : '');
         }
 
+        // The stack of an error stays with the code that made it.
+        if (host && property === 'stack' && hostHasEngineStack(obj)) {
+          return undefined;
+        }
+
         // The receiver is obj, not the proxy: an accessor that checks its receiver's internal
         // slot (Map.prototype.size, a typed array's length, ...) rejects a Proxy.
-        var value = __ag_ReflectGet(obj, property, obj);
+        var value = noteProvided(__ag_ReflectGet(obj, property, obj));
 
         // A method is handed out as a forwarder that calls it on the object it was read from
         // (this keeps internal-slot access working for Promises, Dates, ...), then proxied to
@@ -2493,6 +2686,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         if (host) {
           return refuseHostWrite("Defining '" + propName + "'");
         }
+        if (foreign && propName === 'constructor' && !isPlainObject(obj)) {
+          return false;
+        }
         // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
         var definesFixed = descriptor && (descriptor.configurable === false ||
           (!('configurable' in descriptor) && !__ag_hasOwnProperty.call(obj, property)));
@@ -2500,6 +2696,13 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           throw createSafeError(
             "Security violation: Defining non-configurable property '" + propName + "' on a function is blocked."
           );
+        }
+        // An object without a known owner takes data, and no functions.
+        if (foreign && !ofThisRealm) {
+          if (needsGuard(descriptor.value) || needsGuard(descriptor.get) || needsGuard(descriptor.set)) {
+            throw createSafeError("Defining function '" + propName + "' on this value is not supported", 'TypeError');
+          }
+          return __ag_ReflectDefineProperty(obj, property, descriptor);
         }
         return __ag_ReflectDefineProperty(
           obj,
@@ -2525,6 +2728,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       getOwnPropertyDescriptor: function(_target, property) {
         var propName = String(property);
         var descriptor = __ag_ReflectGetOwnPropertyDescriptor(obj, property);
+        if (descriptor) {
+          noteProvided(descriptor.value);
+        }
+        if (host && property === 'stack' && descriptor && descriptor.configurable && hostHasEngineStack(obj)) {
+          return { value: undefined, writable: true, enumerable: descriptor.enumerable, configurable: true };
+        }
 
         // A shelled callable is not the Proxy target, so the engine would reject a
         // non-configurable report (the shell has no such property): describe such a property as
@@ -2819,6 +3028,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     if (typeof hostInvokeGlobal !== 'function') {
       throw createSafeError('Global function bridge is not available');
+    }
+    // The host runs the functions that are known to be its own, on copies of the arguments.
+    if (!providedByHost.has(target) && ownerOf(target) !== OWNER_HOST) {
+      throw createSafeError(${JSON.stringify(NOT_PROVIDED_MESSAGE)}, 'TypeError');
     }
 
     globalFunctionCallCount++;
@@ -3231,8 +3444,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // Create a secure promise that wraps both the promise object and its result
     // Note: We can't just wrap the promise because Promise.then/catch/finally must work
     // Instead, we chain the promise to wrap the result
+    // The object that reports success or failure is made here, whoever owns the data in it.
     return createSecureProxy(promise.then(function(result) {
-      return createSecureProxy(result, 0, hostOwnedResult);
+      return createSecureProxy(result, 0, hostOwnedResult && throwOnError);
     }, function(error) {
       throw launderThrown(error);
     }));
@@ -4159,12 +4373,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       throw createSafeError('Object.create with property descriptors is not allowed (security restriction)');
     }
     // See scriptValues: what the script holds without the membrane is its own. (A proto that is no
-    // object is refused here.)
-    if (proto === null || (typeof proto !== 'object' && typeof proto !== 'function') || membraneProxies.has(proto)) {
-      return Object.create(proto);
-    }
-    var created = innerIntrinsics.objectCreate(proto);
-    scriptValues.add(created);
+    // object is refused below.)
+    var own = proto !== null && (typeof proto === 'object' || typeof proto === 'function') && !membraneProxies.has(proto);
+    var created = own ? innerIntrinsics.objectCreate(proto) : Object.create(proto);
+    (own ? scriptValues : realmValues).add(created);
     return created;
   };
 
@@ -4300,7 +4512,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // (Not as a method of the object: custom globals may have no prototype, as the ones a
       // worker receives do, or an own property of that name.)
       if (__ag_hasOwnProperty.call(hostConfig.globals, uKey)) {
-        var wrappedGlobal = createSecureProxy(hostConfig.globals[uKey], 0, true);
+        var providedGlobal = hostConfig.globals[uKey];
+        if (providedGlobal !== null && (typeof providedGlobal === 'object' || typeof providedGlobal === 'function')) {
+          providedByHost.add(providedGlobal);
+        }
+        var wrappedGlobal = createSecureProxy(providedGlobal, 0, true);
         Object.defineProperty(innerContext, uKey, {
           value: wrappedGlobal,
           writable: false,

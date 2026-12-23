@@ -53,9 +53,75 @@ const SOURCE_COMPILERS: ReadonlySet<unknown> = new Set<unknown>([
 /** What a script is told when it calls a host function that compiles source text */
 export const SOURCE_COMPILER_MESSAGE = 'A host function that compiles code cannot be called';
 
+const HostObjectPrototype: object = Object.prototype;
+
+/**
+ * Whether an object or function is known to be of the host's realm: its prototype chain leads to the
+ * host's `Object.prototype`. Any other value, one of the host without that chain included, is
+ * answered with no.
+ */
+export function isMadeByHost(value: object): boolean {
+  let current: object | null = value;
+  for (let depth = 0; depth < 64; depth++) {
+    try {
+      current = ObjectGetPrototypeOf(current) as object | null;
+    } catch {
+      return false;
+    }
+    if (current === null) return false;
+    if (current === HostObjectPrototype) return true;
+  }
+  return false;
+}
+
+/** What a script is told when it calls a function through a value of the host that is not known to be the host's */
+export const NOT_PROVIDED_MESSAGE = 'Only a function that the host provided can be called here';
+
+const FunctionPrototypeToString = Function.prototype.toString;
+const NATIVE_TEXT_START = 'function ';
+const NATIVE_TEXT_END = '() { [native code] }';
+
+/** The name the engine gives a function without source, in the text it has for it; undefined for any other function. */
+function nativeName(fn: object): string | undefined {
+  let text: string;
+  try {
+    text = ReflectApply(FunctionPrototypeToString, fn, []) as string;
+  } catch {
+    return undefined;
+  }
+  return text.startsWith(NATIVE_TEXT_START) && text.endsWith(NATIVE_TEXT_END)
+    ? text.slice(NATIVE_TEXT_START.length, -NATIVE_TEXT_END.length)
+    : undefined;
+}
+
+/**
+ * The name of a built-in function of another realm of the host, undefined for any other value.
+ *
+ * The built-in functions of the host's own realm are known by identity. A host also passes values it
+ * made in another realm (a `vm` context, a test environment), and those have the same methods as other
+ * functions. The engine's text for such a function names it, and no code can change that text.
+ */
+function builtinNameElsewhere(fn: unknown): string | undefined {
+  return typeof fn === 'function' && !isMadeByHost(fn) ? nativeName(fn) : undefined;
+}
+
+/** Whether a function is a built-in of another realm of the host with one of these names. */
+function isBuiltinElsewhere(fn: unknown, names: ReadonlySet<string>): boolean {
+  const name = builtinNameElsewhere(fn);
+  return name !== undefined && names.has(name);
+}
+
+const SOURCE_COMPILER_NAMES: ReadonlySet<string> = new Set([
+  'Function',
+  'AsyncFunction',
+  'GeneratorFunction',
+  'AsyncGeneratorFunction',
+  'eval',
+]);
+
 /** Whether a value is one of the host's functions that compile source text (Function, eval, ...) */
 export function isSourceCompiler(value: unknown): boolean {
-  return SOURCE_COMPILERS.has(value);
+  return SOURCE_COMPILERS.has(value) || isBuiltinElsewhere(value, SOURCE_COMPILER_NAMES);
 }
 
 /**
@@ -193,50 +259,152 @@ export function builtinMethodHomes(fn: unknown): readonly object[] | undefined {
 }
 
 /**
- * The built-in methods that change the object they are called on (`push`, `sort`, `Map.prototype.set`,
- * `Date.prototype.setTime`, ...).
+ * The built-in methods that only read the value they are called on.
  *
  * A value passed in `globals` is the host's own object, shared by every execution of the enclave. The
- * membrane refuses assignments to it, and these methods are the other way to write to it: called on a
- * host array, Map, Set, Date or typed array they would change what later executions and the host read.
+ * membrane refuses assignments to it, and a built-in method that changes its receiver (`push`, `sort`,
+ * `Map.prototype.set`, `Date.prototype.setTime`, ...) is the other way to write to it. So a script calls
+ * the methods of this list on a value of the host, and no other built-in: a method that is not named
+ * here is refused.
+ *
+ * Every method listed leaves its receiver as it is, with two exceptions. `next` and the other methods of
+ * an iterator (`toArray`, `forEach`, `take`, ...) move the iterator they are called on, and its
+ * `Symbol.dispose` closes it. The methods that run a regular expression may set its `lastIndex`; those
+ * are refused on their own (see {@link isRegExpMatchMethod}).
  */
-const MUTATING_BUILTIN_METHODS: WeakSet<object> = (() => {
+const READ_ONLY_BUILTIN_METHODS: WeakSet<object> = (() => {
   const methods = new WeakSet<object>();
-  const add = (prototype: object, names: readonly string[]): void => {
-    for (const name of names) {
-      const descriptor = ObjectGetOwnPropertyDescriptor(prototype, name);
+  const add = (prototype: object, names: string, symbols: Array<symbol | undefined> = []): void => {
+    for (const key of [...names.split(' '), ...symbols]) {
+      // Not every engine has all of them
+      const descriptor = key === undefined ? undefined : ObjectGetOwnPropertyDescriptor(prototype, key);
       if (descriptor && typeof descriptor.value === 'function') {
         methods.add(descriptor.value);
       }
     }
   };
-  const settersOf = (prototype: object): string[] =>
-    ReflectOwnKeys(prototype).filter((key): key is string => typeof key === 'string' && key.startsWith('set'));
+  const { iterator, toPrimitive } = Symbol;
+  const dispose = (Symbol as { dispose?: symbol }).dispose;
+  const reading =
+    'at entries every filter find findIndex findLast findLastIndex forEach includes indexOf join keys lastIndexOf ' +
+    'map reduce reduceRight slice some toLocaleString toReversed toSorted toString values with';
 
-  add(Array.prototype, ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
-  add(Map.prototype, ['set', 'delete', 'clear']);
-  add(Set.prototype, ['add', 'delete', 'clear']);
-  add(WeakMap.prototype, ['set', 'delete']);
-  add(WeakSet.prototype, ['add', 'delete']);
-  add(Date.prototype, settersOf(Date.prototype));
-  add(ObjectGetPrototypeOf(Uint8Array.prototype), ['set', 'fill', 'sort', 'reverse', 'copyWithin']);
-  add(DataView.prototype, settersOf(DataView.prototype));
-  add(ArrayBuffer.prototype, ['resize', 'transfer', 'transferToFixedLength']);
-  if (typeof SharedArrayBuffer === 'function') {
-    add(SharedArrayBuffer.prototype, ['grow']);
-  }
-  add(RegExp.prototype, ['compile']);
-  add(Object.prototype, ['__defineGetter__', '__defineSetter__']);
+  add(
+    Object.prototype,
+    'hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString toString valueOf __lookupGetter__ __lookupSetter__',
+  );
+  add(Array.prototype, `${reading} concat flat flatMap toSpliced`, [iterator]);
+  add(ObjectGetPrototypeOf(Uint8Array.prototype), `${reading} subarray`, [iterator]);
+  add(Uint8Array.prototype, 'toBase64 toHex');
+  add(Map.prototype, 'entries forEach get has keys values', [iterator]);
+  add(
+    Set.prototype,
+    'difference entries forEach has intersection isDisjointFrom isSubsetOf isSupersetOf keys symmetricDifference ' +
+      'union values',
+    [iterator],
+  );
+  add(WeakMap.prototype, 'get has');
+  add(WeakSet.prototype, 'has');
+  add(ArrayBuffer.prototype, 'slice');
+  add(
+    DataView.prototype,
+    'getBigInt64 getBigUint64 getFloat16 getFloat32 getFloat64 getInt8 getInt16 getInt32 getUint8 getUint16 getUint32',
+  );
+  add(
+    Date.prototype,
+    'getDate getDay getFullYear getHours getMilliseconds getMinutes getMonth getSeconds getTime getTimezoneOffset ' +
+      'getUTCDate getUTCDay getUTCFullYear getUTCHours getUTCMilliseconds getUTCMinutes getUTCMonth getUTCSeconds ' +
+      'getYear toDateString toGMTString toISOString toJSON toLocaleDateString toLocaleString toLocaleTimeString ' +
+      'toString toTemporalInstant toTimeString toUTCString valueOf',
+    [toPrimitive],
+  );
+  add(RegExp.prototype, 'exec test toString', [
+    Symbol.match,
+    Symbol.matchAll,
+    Symbol.replace,
+    Symbol.search,
+    Symbol.split,
+  ]);
+  add(
+    String.prototype,
+    'anchor at big blink bold charAt charCodeAt codePointAt concat endsWith fixed fontcolor fontsize includes indexOf ' +
+      'isWellFormed italics lastIndexOf link localeCompare match matchAll normalize padEnd padStart repeat replace ' +
+      'replaceAll search slice small split startsWith strike sub substr substring sup toLocaleLowerCase ' +
+      'toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimLeft trimRight trimStart valueOf',
+    [iterator],
+  );
+  add(Number.prototype, 'toExponential toFixed toLocaleString toPrecision toString valueOf');
+  add(Boolean.prototype, 'toString valueOf');
+  add(Symbol.prototype, 'toString valueOf', [toPrimitive]);
+  add(BigInt.prototype, 'toLocaleString toString valueOf');
+  add(Error.prototype, 'toString');
+  add(Promise.prototype, 'catch finally then');
+
+  const iterators = [[], new Map(), new Set(), ''].map((source): object => ObjectGetPrototypeOf(source[iterator]()));
+  for (const prototype of iterators) add(prototype, 'next');
+  add(
+    ObjectGetPrototypeOf(iterators[0]), // %IteratorPrototype%
+    'drop every filter find flatMap forEach map reduce some take toArray',
+    [iterator, dispose],
+  );
   return methods;
 })();
 
 /**
- * Whether `fn` is a built-in method that changes its receiver (see {@link MUTATING_BUILTIN_METHODS}).
+ * The methods that change their receiver, of types that are not among the built-in prototypes above. A type is
+ * looked up as a global: not every engine or platform has all of them.
+ */
+const OTHER_MUTATING_METHODS: ReadonlySet<unknown> = (() => {
+  const methods = new Set<unknown>();
+  const add = (type: string, names: RegExp): void => {
+    const prototype = (globalThis as unknown as Record<string, { prototype?: object } | undefined>)[type]?.prototype;
+    for (const key of prototype ? ReflectOwnKeys(prototype) : []) {
+      const method: unknown = ObjectGetOwnPropertyDescriptor(prototype as object, key)?.value;
+      if (key !== 'constructor' && typeof method === 'function' && names.test(String(key))) methods.add(method);
+    }
+  };
+  add('SharedArrayBuffer', /^grow$/);
+  add('DisposableStack', /./);
+  add('AsyncDisposableStack', /./);
+  add('Buffer', /^(?:fill|swap\d+|write\w*|\w+Write)$/);
+  add('URLSearchParams', /^(?:append|delete|set|sort)$/);
+  return methods;
+})();
+
+/** The names of the built-in methods that are not in the list above, for the ones of another realm */
+const MUTATING_BUILTIN_NAMES: ReadonlySet<string> = (() => {
+  const names = new Set<string>();
+  const reading = new Set<string>();
+  for (const method of OTHER_MUTATING_METHODS) {
+    const name = nativeName(method as object);
+    if (name) names.add(name);
+  }
+  for (const prototype of BUILTIN_PROTOTYPES) {
+    for (const key of ReflectOwnKeys(prototype)) {
+      const method: unknown = ObjectGetOwnPropertyDescriptor(prototype, key)?.value;
+      if (key === 'constructor' || typeof method !== 'function') continue;
+      const name = nativeName(method);
+      if (name !== undefined) (READ_ONLY_BUILTIN_METHODS.has(method) ? reading : names).add(name);
+    }
+  }
+  // A name of both kinds says nothing
+  for (const name of reading) names.delete(name);
+  return names;
+})();
+
+/**
+ * Whether `fn` is a built-in method that a script may not call on a value of the host, because it
+ * changes its receiver or is not known to leave it alone (see {@link READ_ONLY_BUILTIN_METHODS}): a
+ * method of the host's realm, or the same one of another realm of the host.
  */
 export function isMutatingBuiltinMethod(fn: unknown): boolean {
-  return (
-    (typeof fn === 'function' || (typeof fn === 'object' && fn !== null)) && MUTATING_BUILTIN_METHODS.has(fn as object)
-  );
+  return isOwnMutatingBuiltinMethod(fn) || (!isBuiltinMethod(fn) && isBuiltinElsewhere(fn, MUTATING_BUILTIN_NAMES));
+}
+
+/** {@link isMutatingBuiltinMethod} for the methods this package knows by identity: the ones of the realm it runs in. */
+export function isOwnMutatingBuiltinMethod(fn: unknown): boolean {
+  if (fn === undefined || fn === null) return false;
+  return OTHER_MUTATING_METHODS.has(fn) || (isBuiltinMethod(fn) && !READ_ONLY_BUILTIN_METHODS.has(fn as object));
 }
 
 /**
@@ -270,25 +438,74 @@ const REGEXP_MATCH_METHODS: WeakSet<object> = (() => {
   return methods;
 })();
 
+const REGEXP_MATCH_NAMES: ReadonlySet<string> = new Set([
+  'test',
+  'exec',
+  'match',
+  'matchAll',
+  'search',
+  ...['match', 'matchAll', 'replace', 'search', 'split'].map((name) => `[Symbol.${name}]`),
+]);
+
 /**
- * Whether `fn` is a built-in method that runs a regular expression (see {@link REGEXP_MATCH_METHODS}).
+ * Whether `fn` is a built-in method that runs a regular expression (see {@link REGEXP_MATCH_METHODS}),
+ * of the host's realm or of another realm of the host.
  */
 export function isRegExpMatchMethod(fn: unknown): boolean {
+  return isOwnRegExpMatchMethod(fn) || (!isBuiltinMethod(fn) && isBuiltinElsewhere(fn, REGEXP_MATCH_NAMES));
+}
+
+/** {@link isRegExpMatchMethod} for the methods this package knows by identity: the ones of the realm it runs in. */
+export function isOwnRegExpMatchMethod(fn: unknown): boolean {
   return (
     (typeof fn === 'function' || (typeof fn === 'object' && fn !== null)) && REGEXP_MATCH_METHODS.has(fn as object)
   );
 }
 
-const FunctionPrototypeToString = Function.prototype.toString;
 const ObjectPrototypeToLocaleString = Object.prototype.toLocaleString;
+const FUNCTION_TEXT_NAMES: ReadonlySet<string> = new Set(['toString', 'toLocaleString']);
 
 /**
  * Whether `fn` is a built-in method that answers with the source text of the function it is
  * called on: `Function.prototype.toString`, and `Object.prototype.toLocaleString`, which calls
- * the `toString` of its receiver.
+ * the `toString` of its receiver. Those of another realm of the host as well. Asked for a receiver
+ * that is a function.
  */
 export function isFunctionTextMethod(fn: unknown): boolean {
-  return fn === FunctionPrototypeToString || fn === ObjectPrototypeToLocaleString;
+  return (
+    fn === FunctionPrototypeToString ||
+    fn === ObjectPrototypeToLocaleString ||
+    isBuiltinElsewhere(fn, FUNCTION_TEXT_NAMES)
+  );
+}
+
+/** The getter of `stack` that a value has or inherits; undefined where `stack` is a data property or there is none. */
+function stackGetter(value: object): unknown {
+  let holder: object | null = value;
+  for (let depth = 0; depth < 64 && holder !== null; depth++) {
+    const own = ObjectGetOwnPropertyDescriptor(holder, 'stack');
+    if (own) return own.get;
+    holder = ObjectGetPrototypeOf(holder) as object | null;
+  }
+  if (holder !== null) throw new RangeError('Prototype chain too long');
+  return undefined;
+}
+
+const ENGINE_STACK_GETTER = stackGetter(new Error());
+
+/**
+ * Whether the `stack` of a value of the host is the one the engine keeps for an error (or for an object that
+ * `Error.captureStackTrace` was called on). A script reads that one as `undefined`, in both VMs. A `stack` that
+ * the host defined itself, as data or with a getter of its own, is a property like any other.
+ */
+export function hasEngineStack(value: object): boolean {
+  try {
+    const getter = stackGetter(value);
+    return getter !== undefined && (getter === ENGINE_STACK_GETTER || builtinNameElsewhere(getter) === '');
+  } catch {
+    // A value that cannot be asked
+    return true;
+  }
 }
 
 /** The longest function name {@link hostFunctionText} repeats */
@@ -347,6 +564,9 @@ export function withoutFunctionSource(text: string, fn: unknown): string {
   }
   return source.length > 0 && text.includes(source) ? text.split(source).join(hostFunctionText(fn)) : text;
 }
+
+/** What a write to a value from `globals` throws, in both VMs. */
+export const HOST_VALUE_READ_ONLY_MESSAGE = 'Values provided by the host are read-only in the sandbox';
 
 /** What a script is told when it runs a regular expression of the host */
 export const HOST_REGEXP_MESSAGE =
@@ -521,7 +741,7 @@ function invokeGlobalFunction(
   if (typeof fn !== 'function') {
     return { ok: false, name: 'TypeError', message: 'Global is not a function' };
   }
-  if (SOURCE_COMPILERS.has(fn)) {
+  if (isSourceCompiler(fn)) {
     return { ok: false, name: 'TypeError', message: SOURCE_COMPILER_MESSAGE };
   }
 
@@ -612,8 +832,14 @@ export interface SandboxRealmBridge {
 export interface GlobalFunctionCallGate {
   /** Whether a call to `target` goes through the gate */
   gates(target: unknown): boolean;
-  /** Run a gated call; returns a sandbox-safe value */
+  /** Run a gated call; returns a sandbox-safe value. Refuses a function that is not known to be the host's */
   call(target: unknown, thisArg: unknown, args: unknown[]): unknown;
+  /**
+   * Told of every object or function of the host that came out of `holder` (a property, or what a built-in
+   * method returned) or, without a holder, that code of the host handed to a function of the script: what
+   * the host provided stays known as the host's.
+   */
+  read(holder: object | undefined, member: object): void;
 }
 
 /** Ask the context's `beforeGlobalCall`; what it throws reaches the script as a safe error */
@@ -635,19 +861,29 @@ function refuseByPolicy(context: ExecutionContext): void {
  * return value like a tool result and re-creates it in the sandbox realm (a promise becomes a
  * sandbox-realm promise), and turns host errors into safe errors.
  *
- * @param ownedBySandbox Whether a function was made in the sandbox realm. Such a function is the
- *   script's own, not a host function: the gate does not take a call to it (it would run it on
- *   copies of its arguments made for the host).
+ * Only a function that is known to be the host's is run, on the copies made for it: one that the
+ * host passed in `globals` or that came out of such a value (a script cannot write there), or one
+ * whose prototype chain says so ({@link isMadeByHost}). Any other function is refused. The same goes for
+ * the receiver: one that is not known to be the host's is left out.
  */
 export function createGlobalFunctionGate(
   context: ExecutionContext,
   realm: SandboxRealmBridge,
   unwrap?: UnwrapSandboxValue,
-  ownedBySandbox?: (value: object) => boolean,
 ): GlobalFunctionCallGate {
   const limits = resultLimits(context);
   const max = resolveMaxGlobalFunctionCalls(context.config);
   let calls = 0;
+
+  const provided = new WeakSet<object>();
+  for (const value of Object.values(context.config.globals ?? {})) {
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) provided.add(value);
+  }
+
+  const isHostValue = (value: unknown): boolean =>
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    (provided.has(value) || isMadeByHost(value));
 
   const settle = (outcome: GlobalCallOutcome): unknown => {
     if (!outcome.ok) {
@@ -657,12 +893,16 @@ export function createGlobalFunctionGate(
   };
 
   return {
-    gates: (target) =>
-      !isBuiltinMethod(target) &&
-      !(ownedBySandbox !== undefined && typeof target === 'function' && ownedBySandbox(target)),
+    gates: (target) => !isBuiltinMethod(target),
+    read: (holder, member) => {
+      if (holder === undefined || provided.has(holder)) provided.add(member);
+    },
     call: (target, thisArg, args) => {
       if (context.aborted) {
         throw createSafeError('Execution aborted');
+      }
+      if (typeof target !== 'function' || !isHostValue(target)) {
+        throw createSafeError(NOT_PROVIDED_MESSAGE, 'TypeError');
       }
       calls++;
       if (calls > max) {
@@ -670,7 +910,8 @@ export function createGlobalFunctionGate(
       }
       refuseByPolicy(context);
 
-      const outcome = invokeGlobalFunction(target, thisArg, args, limits, unwrap, context.hostActivity);
+      const receiver = isHostValue(thisArg) ? thisArg : undefined;
+      const outcome = invokeGlobalFunction(target, receiver, args, limits, unwrap, context.hostActivity);
       if (outcome instanceof Promise) {
         return realm.adoptPromise(outcome.then(settle));
       }

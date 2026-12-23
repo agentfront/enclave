@@ -63,6 +63,23 @@ describe('a function behind createSecureProxy', () => {
   });
 });
 
+describe('the object a function behind createSecureProxy is called on', () => {
+  it('is the one the function was read from, whatever realm they are of', () => {
+    class Counter {
+      #count = 0;
+      add(): number {
+        this.#count += 1;
+        return this.#count;
+      }
+    }
+    const table = runInOwnRealm(`new Map([['a', 1]])`, {}) as Map<string, number>;
+    const host = createSecureProxy({ counter: new Counter(), make: () => new Counter(), table });
+
+    expect([host.counter.add(), host.counter.add(), host.make().add()]).toEqual([1, 2, 1]);
+    expect([host.table.get('a'), host.table.size]).toEqual([1, 1]);
+  });
+});
+
 describe('a write through createSecureProxy', () => {
   const makeHost = () => ({ count: 1, nested: { label: 'nested' } });
 

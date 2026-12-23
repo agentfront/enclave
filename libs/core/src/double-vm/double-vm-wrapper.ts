@@ -33,6 +33,7 @@ import { guardSandboxRejections } from '../sandbox-rejections';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   createHostGlobalFunctionInvoker,
+  hasEngineStack,
   hostFunctionText,
   isBuiltinMethod,
   isFunctionTextMethod,
@@ -404,6 +405,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
     // regular expression are reported as 'match': those it refuses at every security level.
     Object.defineProperty(parentContext, '__host_isMutatingBuiltin__', {
       value: (fn: unknown) => (isRegExpMatchMethod(fn) ? 'match' : isMutatingBuiltinMethod(fn)),
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // The stack the engine keeps for an error of the host: a script reads it as undefined.
+    Object.defineProperty(parentContext, '__host_hasEngineStack__', {
+      value: (value: object) => hasEngineStack(value),
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
     });

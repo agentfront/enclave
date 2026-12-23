@@ -460,8 +460,8 @@ export type ToolBridgeMode = 'string' | 'direct';
  * leaking host-realm objects (Errors, Promises, Functions) into the sandbox.
  *
  * SECURITY WARNING: `mode: 'direct'` disables the string bridge and passes
- * objects directly across realms. This is riskier and requires an explicit
- * acknowledgement.
+ * results directly across realms. This is riskier and requires an explicit
+ * acknowledgement. The handler receives the arguments as JSON data in both modes.
  */
 export interface ToolBridgeConfig {
   /**

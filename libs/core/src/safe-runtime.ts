@@ -16,7 +16,7 @@ import { CallRefusedError } from './refused-call';
 import { ReferenceSidecar } from './sidecar/reference-sidecar';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { ReferenceConfig, isReferenceId } from './sidecar/reference-config';
-import { createSecureProxy, wrapGlobalsWithSecureProxy, SecureProxyOptions } from './secure-proxy';
+import { createSecureProxy, markCopiesArguments, wrapGlobalsWithSecureProxy, SecureProxyOptions } from './secure-proxy';
 import { MemoryTracker } from './memory-tracker';
 import { createTrackedString, createTrackedArray } from './memory-proxy';
 
@@ -188,11 +188,19 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
       throw createSafeError(`Tool request exceeds maximum size (${maxPayloadBytes} bytes)`, 'RangeError');
     }
 
+    // The handler gets the arguments as the direct bridge of the double VM delivers them: data of the host
+    // that is read from that request, within the limits of the request. The objects and functions of the
+    // script stay with the script.
+    const copy: unknown = requestJson && (JSON.parse(requestJson) as { args?: unknown }).args;
+    if (typeof copy !== 'object' || copy === null || Array.isArray(copy)) {
+      throw createSafeTypeError('Tool arguments must be an object');
+    }
+
     // Resolve references if sidecar is available
-    let resolvedArgs = args;
-    if (resolver && resolver.containsReferences(args)) {
+    let resolvedArgs = copy as Record<string, unknown>;
+    if (resolver && resolver.containsReferences(resolvedArgs)) {
       // Predictive check - fail fast before allocation
-      if (resolver.wouldExceedLimit(args)) {
+      if (resolver.wouldExceedLimit(resolvedArgs)) {
         throw createSafeError(
           `Tool arguments would exceed maximum resolved size when references are expanded. ` +
             `Reduce the amount of data being passed to the tool.`,
@@ -200,7 +208,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
       }
 
       try {
-        resolvedArgs = resolver.resolve(args) as Record<string, unknown>;
+        resolvedArgs = resolver.resolve(resolvedArgs) as Record<string, unknown>;
       } catch (error: unknown) {
         if (error instanceof ResolutionLimitError) {
           throw createSafeError(`Failed to resolve references in tool arguments: ${error.message}`);
@@ -685,7 +693,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
 
   // Wrap the tool-call function with a secure proxy
   // This prevents attacks like: callTool['const'+'ructor']
-  const safeCallToolProxy = createSecureProxy(__safe_callTool, proxyOptions);
+  const safeCallToolProxy = createSecureProxy(markCopiesArguments(__safe_callTool), proxyOptions);
 
   if (options?.hostObjects === false) {
     // (Typed as never so that the declared result stays the full runtime below: callers that ask
