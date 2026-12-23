@@ -267,11 +267,16 @@ describe('call positions and the host clock, from the host side', () => {
 
   it('refuses an ordered result over maxToolResultBytes when it settles, and delivers a failure as it was', async () => {
     const failure = new Error('first message');
+    let handlerThrows: () => void = () => undefined;
+    const thrown = new Promise<void>((resolve) => {
+      handlerThrows = resolve;
+    });
     const enclave = new Enclave({
       toolResultOrder: 'call',
       toolHandler: async (_toolName, args) => {
         if (args['kind'] === 'large') return 'x'.repeat(5000);
         await delay(20);
+        handlerThrows();
         throw failure;
       },
     });
@@ -284,7 +289,9 @@ describe('call positions and the host clock, from the host side', () => {
         undefined,
         { maxToolResultBytes: 1000 },
       );
-      await delay(60);
+      await thrown;
+      // One turn of the event loop later the enclave has the failure
+      await delay(0);
       failure.message = 'changed later';
       expect((await pending).value).toEqual([
         ['TOOL_CALL_FAILED', 'first message'],
