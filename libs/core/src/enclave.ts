@@ -74,6 +74,7 @@ import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks } from './deadline-guard';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
+import { DisposedBeforeStartError, disposedBeforeStart, refuseWhenDisposed } from './disposal';
 import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native-adapters';
 import { normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
@@ -313,6 +314,11 @@ export class Enclave {
   private adapter?: SandboxAdapter;
   /** The adapter while it is being created: executions that start at once share it */
   private adapterCreation?: Promise<SandboxAdapter>;
+  /**
+   * How often `dispose()` was called. A run compares it with the count it began with (see
+   * ./disposal): an enclave can be used again after `dispose()`, so there is no permanent mark.
+   */
+  private disposals = 0;
 
   constructor(rawOptions: CreateEnclaveOptions = {}) {
     // Every scalar option has its documented type and range, or the constructor refuses it; and
@@ -611,6 +617,8 @@ export class Enclave {
     toolHandler?: ToolHandler,
     options: EnclaveRunOptions = {},
   ): Promise<ExecutionResult<T>> {
+    const disposalsBefore = this.disposals;
+    const isDisposed = (): boolean => this.disposals !== disposalsBefore;
     if (
       options.maxToolResultBytes !== undefined &&
       (typeof options.maxToolResultBytes !== 'number' ||
@@ -636,6 +644,7 @@ export class Enclave {
         { ...options, onStatement, replayedCalls, replayedCallsResumeAtMs },
         sidecar,
         (call) => (refusal.call ??= call),
+        isDisposed,
       ),
     );
     return this.applyStackTracePolicy(refusal.call ? { ...result, refusedCall: refusal.call } : result);
@@ -668,6 +677,7 @@ export class Enclave {
     options: EnclaveRunOptions,
     sidecar: ReferenceSidecar | undefined,
     onRefusedCall: (refusal: RefusedCall) => void,
+    isDisposed: () => boolean,
   ): Promise<ExecutionResult<T>> {
     const startTime = Date.now();
 
@@ -682,6 +692,14 @@ export class Enclave {
 
     // Set once the execution context exists: ends what the script can still do through the host
     let endExecution: (() => void) | undefined;
+
+    // What a run returns when `dispose()` came before its script started. `dispose()` can come
+    // during every wait below, so each of them is followed by a check (see ./disposal).
+    const notStarted = (): ExecutionResult<T> => ({
+      success: false,
+      error: disposedBeforeStart(),
+      stats: { ...stats, duration: Date.now() - startTime, endTime: Date.now() },
+    });
 
     try {
       // Without a sandbox to run in, the script goes nowhere: not to a scorer, not to a reviewer.
@@ -797,6 +815,7 @@ export class Enclave {
             },
           };
         }
+        if (isDisposed()) return notStarted();
       }
 
       // What the scoring gate scores (Step 2.5): the script before the sidecar replaces its large
@@ -862,7 +881,14 @@ export class Enclave {
       // This runs AFTER AST validation but BEFORE code execution
       let scoringResult: ScoringGateResult | undefined;
       if (this.scoringGate) {
-        scoringResult = await this.scoringGate.evaluate(codeForScoring);
+        try {
+          scoringResult = await this.scoringGate.evaluate(codeForScoring);
+        } catch (error) {
+          // A gate that was disposed while its scorer was being set up has no scorer
+          if (isDisposed()) return notStarted();
+          throw error;
+        }
+        if (isDisposed()) return { ...notStarted(), scoringResult };
 
         if (!scoringResult.allowed) {
           // A refusal without a score is one where the scorer could not answer (failOpen: false):
@@ -908,6 +934,10 @@ export class Enclave {
           const refused = await review.finish<T>(REVIEW_HALTED, stats);
           return scoringResult ? { ...refused, scoringResult } : refused;
         }
+        if (isDisposed()) {
+          const ended = await review.finish(notStarted(), stats);
+          return scoringResult ? { ...ended, scoringResult } : ended;
+        }
       }
 
       // Step 3: Create execution context
@@ -948,12 +978,17 @@ export class Enclave {
         set aborted(value: boolean) {
           abortRequested = value;
         },
+        isDisposed,
         toolHandler: hostToolHandler
-          ? numberToolCalls(
-              trackToolCalls(
-                review?.wrapToolHandler(hostToolHandler, () => context.aborted) ?? hostToolHandler,
-                hostActivity,
+          ? refuseWhenDisposed(
+              numberToolCalls(
+                trackToolCalls(
+                  review?.wrapToolHandler(refuseWhenDisposed(hostToolHandler, isDisposed), () => context.aborted) ??
+                    hostToolHandler,
+                  hostActivity,
+                ),
               ),
+              isDisposed,
             )
           : undefined,
         toolResultOrder: this.toolResultOrder,
@@ -997,10 +1032,20 @@ export class Enclave {
 
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const ONLY_WAITING = Symbol('only waiting');
+      // Whether an adapter has been given the script
+      let handedOver = false;
+      const endedBeforeStart = async (): Promise<ExecutionResult<T>> => {
+        const ended = review ? await review.finish(notStarted(), stats) : notStarted();
+        return scoringResult ? { ...ended, scoringResult } : ended;
+      };
 
       try {
         // Step 4: Execute in sandbox
         const adapter = await this.getAdapter();
+        // The last check, and the only one of a run that neither the scoring gate nor a review
+        // hook held up: nothing below waits before the adapter has the script.
+        if (isDisposed()) return await endedBeforeStart();
+        handedOver = true;
         // Set up timeout. From here on the time is the script's: with a pool that was still
         // starting its workers, a short timeout would otherwise be over before the script began,
         // and a script is never started once its deadline has passed.
@@ -1068,6 +1113,10 @@ export class Enclave {
         clearTimeout(timeoutId);
         hostActivity.close();
         if (review) endExecution?.();
+        // Disposed while the adapter was being created, or while the script waited for a worker
+        if (error instanceof DisposedBeforeStartError || (!handedOver && isDisposed())) {
+          return await endedBeforeStart();
+        }
 
         const thrown = describeThrown(error);
         const failed: ExecutionResult<T> = {
@@ -1292,11 +1341,13 @@ export class Enclave {
    * keeps it)
    */
   private createAdapter(): Promise<SandboxAdapter> {
+    const disposals = this.disposals;
     return createNativeSandboxAdapter({
       adapter: this.config.adapter,
       workerPoolConfig: this.config.workerPoolConfig,
       securityLevel: this.securityLevel,
       doubleVmConfig: this.doubleVmConfig,
+      isDisposed: () => this.disposals !== disposals,
     });
   }
 
@@ -1433,8 +1484,14 @@ export class Enclave {
 
   /**
    * Dispose the enclave and cleanup resources
+   *
+   * A run whose script has not started ends with the code `EXECUTION_ABORTED` and starts nothing.
+   * The script of a run in progress has its further tool calls refused; a call the handler already
+   * has may finish. The script itself is not interrupted, except in the enclave's own worker
+   * threads, which end. A `sandboxAdapter` is the caller's and stays as it is.
    */
   dispose(): void {
+    this.disposals++;
     // An adapter that is still being created is disposed as soon as it exists (see getAdapter)
     this.adapterCreation = undefined;
     if (this.adapter) {

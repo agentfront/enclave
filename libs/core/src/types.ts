@@ -773,6 +773,12 @@ export interface ExecutionContext {
   aborted: boolean;
 
   /**
+   * Whether the enclave was disposed after this run began. An adapter that lets a script wait
+   * (for a free worker) asks once more before it starts the script.
+   */
+  isDisposed?: () => boolean;
+
+  /**
    * Tool handler
    */
   toolHandler?: HostToolHandler;

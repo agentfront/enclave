@@ -38,6 +38,7 @@ import { ReferenceSidecar, REFERENCE_CONFIGS, type ReferenceConfig } from './sid
 import { DEFAULT_SUSPICIOUS_PATTERNS } from './double-vm/suspicious-patterns';
 import type { OperationHistory, ParentValidationConfig } from './double-vm/types';
 import { refuseDynamicImport } from './dynamic-import';
+import { disposedBeforeStart, refuseWhenDisposed } from './disposal';
 import { hostClockReaders } from './realm-clock';
 import { numberToolCalls } from './tool-call-order';
 import {
@@ -483,10 +484,18 @@ export class PortableEnclave {
         'VALIDATION_ERROR',
       );
     }
+    // `dispose()` can come during every wait before the script starts (see ./disposal)
+    const isDisposed = (): boolean => this.disposed;
+    const notStarted = (): ExecutionResult<T> => ({
+      success: false,
+      error: disposedBeforeStart(),
+      stats: { ...stats, duration: Date.now() - startTime, endTime: Date.now() },
+    });
     const validation = await this.validator.validate(transformed, { preScan: { enabled: false } });
     if (!validation.valid) {
       return failure('ValidationError', 'AgentScript validation failed', 'VALIDATION_ERROR', validation.issues);
     }
+    if (isDisposed()) return notStarted();
     if (refuseDynamicImport(transformed)) {
       return failure('SecurityError', 'Dynamic imports are unavailable', 'SECURITY_VIOLATION');
     }
@@ -497,6 +506,8 @@ export class PortableEnclave {
     ) {
       return review.finish<T>(REVIEW_HALTED, stats);
     }
+    // Nothing below waits before the adapter has the script
+    if (isDisposed()) return review ? review.finish(notStarted(), stats) : notStarted();
 
     try {
       if (sidecar && this.references) {
@@ -530,7 +541,13 @@ export class PortableEnclave {
           if (value) abortController.abort();
         },
         toolHandler: hostToolHandler
-          ? numberToolCalls(review?.wrapToolHandler(hostToolHandler, () => context.aborted) ?? hostToolHandler)
+          ? refuseWhenDisposed(
+              numberToolCalls(
+                review?.wrapToolHandler(refuseWhenDisposed(hostToolHandler, isDisposed), () => context.aborted) ??
+                  hostToolHandler,
+              ),
+              isDisposed,
+            )
           : undefined,
         toolResultOrder: this.options.toolResultOrder,
         onRefusedCall,
@@ -581,6 +598,11 @@ export class PortableEnclave {
     }
   }
 
+  /**
+   * End the use of this enclave: `run()` refuses from now on. A run whose script has not started
+   * ends with the code `EXECUTION_ABORTED`; the script of a run in progress is not interrupted,
+   * and its further tool calls are refused.
+   */
   dispose(): void {
     this.disposed = true;
     this.adapter.dispose();

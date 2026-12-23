@@ -41,6 +41,7 @@ import {
   ExecutionAbortedError,
   MessageValidationError,
 } from './errors';
+import { DisposedBeforeStartError } from '../../disposal';
 import { sanitizeStackTrace } from '../../stack-trace';
 import { createConsoleSink } from '../../console-handler';
 import { createHostToolBridge, encodeToolBridgeFailure, encodeToolBridgeRequest } from '../../tool-bridge';
@@ -241,19 +242,13 @@ export class WorkerPoolAdapter implements SandboxAdapter {
    * Execute code in a worker
    */
   async execute<T = unknown>(code: string, context: ExecutionContext): Promise<ExecutionResult<T>> {
-    if (this.disposed) {
-      throw new WorkerPoolDisposedError();
+    let slot: WorkerSlot;
+    try {
+      slot = await this.waitForSlot(context);
+    } catch (error) {
+      // Whatever ended the wait (this pool may be the enclave's own, and disposed with it)
+      throw context.isDisposed?.() ? new DisposedBeforeStartError() : error;
     }
-
-    // Ensure initialized
-    if (!this.initialized) {
-      await this.initialize();
-    }
-
-    this._totalExecutions++;
-
-    // Acquire a worker slot
-    const slot = await this.acquireSlot(context.abortController?.signal);
 
     try {
       const result = await this.executeInSlot<T>(slot, code, context);
@@ -268,6 +263,22 @@ export class WorkerPoolAdapter implements SandboxAdapter {
     } finally {
       this.releaseSlot(slot);
     }
+  }
+
+  /** A worker for this execution, as soon as there is one */
+  private async waitForSlot(context: ExecutionContext): Promise<WorkerSlot> {
+    if (this.disposed) {
+      throw new WorkerPoolDisposedError();
+    }
+
+    // Ensure initialized
+    if (!this.initialized) {
+      await this.initialize();
+    }
+
+    this._totalExecutions++;
+
+    return this.acquireSlot(context.abortController?.signal);
   }
 
   /**
@@ -609,6 +620,10 @@ export class WorkerPoolAdapter implements SandboxAdapter {
     code: string,
     context: ExecutionContext,
   ): Promise<ExecutionResult<T>> {
+    // The enclave was disposed while the script waited for a worker: a pool the host made outlives it
+    if (context.isDisposed?.()) {
+      throw new DisposedBeforeStartError();
+    }
     // The execution was aborted while it waited for a worker (the pool was starting one, or the
     // enclave's timeout passed). An abort event is not repeated for a listener added afterwards,
     // so the worker would run the script with a deadline of its own, after the host's.

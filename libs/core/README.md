@@ -599,6 +599,7 @@ interface ExecutionResult<T> {
 | `SERIALIZATION_LIMIT_EXCEEDED`             | The returned value is larger than the memory limit allows                                                                                    |
 | `EXECUTION_ERROR`                          | The adapter itself failed; with the worker pool `error.name` is the pool's error (`WorkerTimeoutError`, ...)                                 |
 | `ENCLAVE_ERROR`                            | Any other failure outside the sandbox, such as a script with a syntax error                                                                  |
+| `EXECUTION_ABORTED`                        | The enclave was disposed before the script started; with the `InterpreterAdapter` also a tool call after `dispose()`                         |
 | `EXECUTION_TIMEOUT`, `STEP_LIMIT_EXCEEDED` | The timeout and the step budget of the `InterpreterAdapter`                                                                                  |
 
 For the limits `error.message` says which one ended the script: `Script execution timed out ...`, `Maximum iteration limit exceeded ...`, `Maximum tool call limit exceeded ...`.
@@ -740,7 +741,7 @@ An execution the pool ends itself ends its worker too, and the pool starts a new
 | `ExecutionAbortedError`               | The pool was disposed while the execution was in flight, or the script's time had passed before it started (it is not run) |
 | `QueueFullError`, `QueueTimeoutError` | No worker became free: the queue was full, or the wait exceeded `queueTimeoutMs`                                           |
 
-`dispose()` ends the executions in flight with `ExecutionAbortedError` and terminates every worker.
+`dispose()` ends the executions in flight with `ExecutionAbortedError` and terminates every worker. A run of a disposed enclave that was still waiting for a worker is not started and ends with the code `EXECUTION_ABORTED`.
 
 ### The Worker Heap Limit
 

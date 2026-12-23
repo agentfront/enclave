@@ -184,11 +184,16 @@ getEffectiveConfig(): {
 
 #### dispose()
 
-Clean up resources.
+End what the enclave runs and clean up its resources.
 
 ```ts
 dispose(): void
 ```
+
+- A run whose script has not started does not start it: a `run()` that is still validating, scoring, or waiting for a review hook or a free worker ends with the code `EXECUTION_ABORTED`.
+- A tool call a running script makes from then on, and one that is waiting for a review hook, does not reach your handler. The script gets an error with the message `Execution aborted: the enclave was disposed`. If the script does not catch it, the run ends with that message and the code of a failing script (`DOUBLE_VM_EXECUTION_ERROR`, `VM_EXECUTION_ERROR`, or `EXECUTION_ABORTED` with the `InterpreterAdapter`). A call the handler already has may finish.
+- The script itself is not interrupted, in the double VM, in the single VM or by a `sandboxAdapter`: it ends when it finishes or at its `timeout`. With `adapter: 'worker_threads'` its worker is terminated, and the run ends with `EXECUTION_ERROR` and the name `ExecutionAbortedError`.
+- A `run()` that starts after `dispose()` is a new run and works.
 
 **Example:**
 ```ts
@@ -341,6 +346,7 @@ interface ExecutionError {
 | `SERIALIZATION_LIMIT_EXCEEDED` | The returned value is larger than the memory limit allows |
 | `EXECUTION_ERROR` | The adapter itself failed (with the worker pool, `name` is the pool's error) |
 | `ENCLAVE_ERROR` | Any other failure outside the sandbox, such as a syntax error in the script |
+| `EXECUTION_ABORTED` | The enclave was disposed before the script started; with the `InterpreterAdapter` also a tool call after `dispose()` that the script did not catch |
 | `EXECUTION_TIMEOUT`, `STEP_LIMIT_EXCEEDED` | The timeout and the step budget of the `InterpreterAdapter` |
 
 ### ExecutionStats
