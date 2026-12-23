@@ -1,6 +1,12 @@
 import * as acorn from 'acorn';
 import { generate } from 'astring';
-import { extractLargeStrings, shouldExtract, transformConcatenation, transformTemplateLiterals } from '../transforms';
+import {
+  extractLargeStrings,
+  guardComputedMemberKeys,
+  shouldExtract,
+  transformConcatenation,
+  transformTemplateLiterals,
+} from '../transforms';
 
 describe('String Extraction Transform', () => {
   const parseCode = (code: string) =>
@@ -293,6 +299,122 @@ describe('Concatenation Transform', () => {
 
       const output = generate(ast);
       expect(output).toContain('__safe_concat(prefix, suffix)');
+    });
+
+    describe('compound assignment', () => {
+      const rewrite = (code: string, config?: Parameters<typeof transformConcatenation>[1]) => {
+        const ast = acorn.parse(code, {
+          ecmaVersion: 'latest',
+          sourceType: 'script',
+          allowReturnOutsideFunction: true,
+        });
+        const { transformedCount } = transformConcatenation(ast, config);
+        return { transformedCount, output: generate(ast).replace(/\s+/g, ' ').trim() };
+      };
+
+      it.each([
+        ['text += more;', 'text = __safe_concat(text, more);'],
+        ['o.text += more;', 'o.text = __safe_concat(o.text, more);'],
+        ['list[i] += more;', 'list[i] = __safe_concat(list[i], more);'],
+      ])('writes the target of `%s` twice', (code, expected) => {
+        expect(rewrite(code)).toEqual({ transformedCount: 1, output: expected });
+      });
+
+      it.each([
+        ['an element', `at('object', o)[at('key', key)] += 'v';`],
+        ['an element, with a value that calls a function', `at('object', o)[at('key', key)] += at('value', 'v');`],
+      ])('guards the key of %s once, and reads and writes under what the guard returned', (_what, statement) => {
+        const parse = (code: string) => acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'script' });
+        const ast = parse(statement);
+        transformConcatenation(ast);
+        const events: string[] = [];
+        const at = (name: string, value: unknown) => {
+          events.push(name);
+          return value;
+        };
+        const o = { x: 'o' };
+        const key = { toString: () => String(at('conversion', 'x')) };
+
+        expect(guardComputedMemberKeys(ast, parse).guardedCount).toBe(1);
+        new Function('at', 'o', 'key', '__safe_concat', generate(ast))(at, o, key, (a: string, b: string) => a + b);
+
+        expect(o).toEqual({ x: 'ov' });
+        expect(events.slice(0, 3)).toEqual(['object', 'key', 'conversion']);
+        expect(events.filter((event) => event === 'conversion')).toHaveLength(1);
+      });
+
+      it('leaves other operators, and every `+=` where it is switched off', () => {
+        expect(rewrite('n -= 1; pick().n *= 2;').transformedCount).toBe(0);
+        expect(rewrite('pick().text += more;', { compoundAssignment: false })).toEqual({
+          transformedCount: 0,
+          output: 'pick().text += more;',
+        });
+      });
+
+      it.each([
+        ['a member of what a call returns', `at('object', o).x += at('value', 'v');`],
+        ['a computed key', `at('object', o)[at('key', 'x')] += at('value', 'v');`],
+        ['a chain with a getter', `o.inner.x += at('value', 'v');`],
+        ['a key that is converted', `o.inner[{ toString: () => at('conversion', 'x') }] += at('value', 'v');`],
+        ['an object that is not there', `at('object', null)[at('key', 'x')] += at('value', 'v');`],
+        ['a target and a value that append themselves', `at('object', o)[o.inner.x += 'k'] += (o.inner.x += 'v');`],
+        ['a value that waits', `at('object', o).x += await at('value', 'v');`],
+        ['a target that waits', `at('object', await o)[await at('key', 'x')] += at('value', 'v');`],
+        [
+          'a value that uses the function around it',
+          `(function () { at('object', o).x += this + arguments[0]; }).call('t', 'a');`,
+        ],
+        [
+          'a private name',
+          `new (class { #x = 'p'; self() { return this; } go() { at('object', this.self()).#x += at('value', 'v'); at('result', this.#x); } })().go();`,
+        ],
+        [
+          'a member of super',
+          `new (class extends (class { get x() { return at('get', 's'); } set x(v) { at('set', v); } }) { go() { super[at('key', 'x')] += at('value', 'v'); super.x += 'w'; } })().go();`,
+        ],
+        ['a value that calls a function', `at('object', o).x += ((v) => at('value', v))('v');`],
+        [
+          'names like those of the rewritten code',
+          `const __ag_object = 'm', __ag_key = 'k', __ag_held = 'h', __ag_appended = 'a'; o.inner[at('key', 'x')] += __ag_object + __ag_key; o.inner.x += at('value', __ag_held) + __ag_appended;`,
+        ],
+        [
+          'a member of super before the parent was constructed',
+          `new (class extends (class {}) { constructor() { super[at('key', 'x')] += at('value', 'v'); super(); } })();`,
+        ],
+        [
+          'a generator that yields in the value',
+          `const g = (function* () { at('result', at('object', o)[yield 1] += yield 2); })(); g.next(); g.next('x'); g.next('v');`,
+        ],
+      ])('evaluates in the order of the language: %s', async (_what, statement) => {
+        const AsyncFunction = Object.getPrototypeOf(async () => undefined).constructor;
+        const trace = async (code: string): Promise<unknown[]> => {
+          const events: unknown[] = [];
+          const at = (name: string, value: unknown) => {
+            events.push(typeof value === 'object' ? name : `${name} ${String(value)}`);
+            return value;
+          };
+          const inner = { x: 'i' };
+          const o = {
+            x: 'o',
+            get inner() {
+              return at('inner', inner);
+            },
+          };
+          try {
+            await new AsyncFunction('at', 'o', '__safe_concat', code)(at, o, (a: string, b: string) => a + b);
+          } catch (error) {
+            events.push((error as Error).name);
+          }
+          return [...events, inner, { ...o, inner: undefined }];
+        };
+        const ast = acorn.parse(statement, { ecmaVersion: 'latest', allowAwaitOutsideFunction: true });
+        transformConcatenation(ast);
+        const rewritten = generate(ast);
+
+        for (const mode of ['', `'use strict'; `]) {
+          expect(await trace(mode + rewritten)).toEqual(await trace(mode + statement));
+        }
+      });
     });
   });
 

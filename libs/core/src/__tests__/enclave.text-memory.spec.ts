@@ -42,6 +42,37 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
     return result;
   }
 
+  describe('text appended with +=', () => {
+    const TARGETS: Array<[string, string]> = [
+      ['a variable', 's'],
+      ['a property', 'o.s'],
+      ['a property further down', 'o.inner.s'],
+      ['a property of what a call returns', 'pick().s'],
+      ['an element under a computed key', 'list[i + 1]'],
+      ['a property under a template literal', 'o[`s`]'],
+    ];
+    const setup = `let s = 'ab'; const o = { s, inner: { s } }; const list = [s, s]; const i = 0; const pick = () => o;`;
+
+    it.each(TARGETS)('gives the text the operator gives when the target is %s', async (_what, target) => {
+      const result = await run(`${setup} const r = (${target} += 'c' + 1); return [r, ${target}];`);
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual(['abc1', 'abc1']);
+    });
+
+    it('evaluates the object and the key once, before the value, also when the value waits', async () => {
+      const result = await run(
+        `const log = []; const at = (name, value) => { log.push(name); return value; };
+         const o = { s: 'a' };
+         at('object', o)[at('key', 's')] += at('value', 'b');
+         at('object', o)[at('key', 's')] += await callTool('text', {});
+         return [o.s, log];`,
+        { toolHandler: async () => 'c' },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual(['abc', ['object', 'key', 'value', 'object', 'key']]);
+    });
+  });
+
   describe('split', () => {
     it('returns the same pieces as before', async () => {
       const result = await run(`

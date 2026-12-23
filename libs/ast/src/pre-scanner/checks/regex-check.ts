@@ -210,6 +210,8 @@ export function findRegexLiterals(source: string): Array<{
   line: number;
 }> {
   const results: Array<{ pattern: string; flags: string; position: number; end: number; line: number }> = [];
+  // What was read while the end of a literal was looked for (see tryParseRegex)
+  let read: Uint8Array | undefined;
 
   let inString: string | null = null;
   let inTemplateString = false;
@@ -408,7 +410,8 @@ export function findRegexLiterals(source: string): Array<{
       // Division follows: identifier, number, ), ]
       if (token.last !== 'identifier' && token.last !== 'number' && token.last !== 'close') {
         // Try to parse as regex
-        const regexResult = tryParseRegex(source, i);
+        read ??= new Uint8Array(source.length);
+        const regexResult = tryParseRegex(source, i, read);
         if (regexResult) {
           results.push({
             pattern: regexResult.pattern,
@@ -562,52 +565,45 @@ export function findRegexLiterals(source: string): Array<{
   return results;
 }
 
+/** How a character was read while an end was looked for: as part of a character class, or not. */
+const READ_OUTSIDE_CLASS = 1;
+const READ_INSIDE_CLASS = 2;
+
 /**
  * Try to parse a regex literal starting at position
+ *
+ * Whether a literal ends depends on where it is read from and on whether that is inside a
+ * character class, not on where it began. A search that finds an end is followed by a search behind
+ * it, never inside it, so a character that was read before in the same state leads to no end. Each
+ * character is read at most twice.
+ *
+ * @param read What the searches in this source have read, one entry for each character (changed in place)
  */
-function tryParseRegex(source: string, start: number): { pattern: string; flags: string; endIndex: number } | null {
+function tryParseRegex(
+  source: string,
+  start: number,
+  read: Uint8Array,
+): { pattern: string; flags: string; endIndex: number } | null {
   if (source[start] !== '/') return null;
 
-  let pattern = '';
-  let escaped = false;
   let inCharClass = false;
+  let closed = false;
   let i = start + 1;
 
   // Parse pattern
   while (i < source.length) {
     const char = source[i];
-
-    if (escaped) {
-      pattern += char;
-      escaped = false;
-      i++;
-      continue;
-    }
+    const state = inCharClass ? READ_INSIDE_CLASS : READ_OUTSIDE_CLASS;
+    if ((read[i] & state) !== 0) return null;
+    read[i] |= state;
 
     if (char === '\\') {
-      pattern += char;
-      escaped = true;
-      i++;
-      continue;
-    }
-
-    if (char === '[') {
-      inCharClass = true;
-      pattern += char;
-      i++;
-      continue;
-    }
-
-    if (char === ']' && inCharClass) {
-      inCharClass = false;
-      pattern += char;
-      i++;
+      i += 2; // with the character it escapes
       continue;
     }
 
     if (char === '/' && !inCharClass) {
-      // End of pattern
-      i++;
+      closed = true;
       break;
     }
 
@@ -616,14 +612,17 @@ function tryParseRegex(source: string, start: number): { pattern: string; flags:
       return null;
     }
 
-    pattern += char;
+    if (char === '[') inCharClass = true;
+    else if (char === ']') inCharClass = false;
     i++;
   }
 
-  // Empty pattern or unclosed - invalid
-  if (pattern.length === 0 || source[i - 1] !== '/') {
+  // Empty pattern or unclosed - invalid (a source that ends with a slash is taken to close it)
+  const pattern = source.slice(start + 1, closed ? i : source.length);
+  if (pattern.length === 0 || (!closed && !source.endsWith('/'))) {
     return null;
   }
+  if (closed) i++;
 
   // Parse flags (includes ES2022 'd' indices and ES2024 'v' unicodeSets)
   let flags = '';

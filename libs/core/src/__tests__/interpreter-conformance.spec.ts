@@ -55,6 +55,14 @@ const CORPUS: Array<[string, string]> = [
     `let a = 10; a -= 3; a *= 2; a /= 7; a %= 5; a **= 3; let b = null; b ??= 4; let c = 0; c ||= 9; let d = 1; d &&= 6; let e = 6; e |= 1; e &= 5; e ^= 2; e <<= 2; e >>= 1; return [a, b, c, d, e];`,
   ],
   [
+    'compound assignment to a member',
+    `const o = { s: 'a', n: 1, inner: { s: 'b' }, list: ['c', 2] }; const pick = () => o; o.s += 1; o.inner.s += o.s; pick().n += pick().n; o.list[o.n - 1] += 3; o.list[0] += (o.inner.s += '!'); return o;`,
+  ],
+  [
+    'a function that calls itself in the value of a compound assignment',
+    `const o = { inner: { n: 0 }, list: [0, 0] }; const chain = (n) => { if (n === 0) return 0; o.inner.n += chain(n - 1); return 1; }; const pairs = (n) => { if (n === 0) return 0; o.list[n % 2] += pairs(n - 1); return 1; }; return [chain(200), pairs(200), o];`,
+  ],
+  [
     'optional chaining and nullish coalescing',
     `const o = { a: { b: 1 }, f: null }; return [o?.a?.b, o.x?.y, o.f?.(), o.a?.['b'], o.x ?? 'dflt'];`,
   ],
