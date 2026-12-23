@@ -25,7 +25,13 @@
  */
 
 import { createSecureProxy, isRawHostObject, isSecureProxy, unwrapSecureProxy } from './secure-proxy';
-import { HOST_REGEXP_MESSAGE, isMutatingBuiltinMethod, isRegExpMatchMethod } from './global-function-gate';
+import {
+  HOST_REGEXP_MESSAGE,
+  isGrowingBuiltinMethod,
+  isMutatingBuiltinMethod,
+  isRegExpMatchMethod,
+} from './global-function-gate';
+import type { RealmAccounting } from './memory-tracker';
 import { createSafeError, isSafeError } from './safe-error';
 
 /** The sandbox realm's half of the membrane: what INNER_REALM_GUARD_SOURCE evaluates to */
@@ -53,6 +59,8 @@ export interface RealmAirlock {
   isRealmValue(value: object): boolean;
   /** Whether a value is an airlock proxy: the form in which the script holds a value of the host */
   isAirlockProxy(value: object): boolean;
+  /** From here on, the lists and texts that methods of host lists make are charged to `accounting` */
+  chargeTo(accounting: RealmAccounting): void;
 }
 
 // Captured at load: these run while scripts do.
@@ -82,6 +90,21 @@ export const HOST_VALUE_READ_ONLY_MESSAGE = 'Values provided by the host are rea
 export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
   const outward = new WeakMap<object, object>();
   const inward = new WeakMap<object, object>();
+
+  let accounting: RealmAccounting | undefined;
+
+  /** Charges what a method of a host list or iterator made: the slots beyond that list's, or the text. */
+  function chargeResult(result: unknown, receiver: unknown): void {
+    if (typeof result === 'string') {
+      accounting?.chargeText(result.length);
+      return;
+    }
+    const made = unwrapSecureProxy(result);
+    const list = unwrapSecureProxy(receiver);
+    if (ArrayIsArray(made)) {
+      accounting?.charge(made.length - (ArrayIsArray(list) ? list.length : 0));
+    }
+  }
 
   const refuseWrite = (): never => {
     throw createSafeError(HOST_VALUE_READ_ONLY_MESSAGE, 'TypeError');
@@ -189,6 +212,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       }
     }
     const kind = callable ? 'function' : ArrayIsArray(hostProxy) ? 'array' : 'object';
+    const grows = callable && isGrowingBuiltinMethod(unwrapSecureProxy(hostProxy));
 
     // What a script reads for a key. The refusals apply on every read path: a method the get
     // trap withholds must not be had from a property descriptor instead.
@@ -261,7 +285,10 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         }
         // The receiver is the one value the secure proxy needs as its own: it runs a method on
         // the host object behind it, and passes no other receiver on to host code.
-        return toRealm(ReflectApply(hostProxy as (...a: unknown[]) => unknown, toHost(thisArg), passed));
+        const receiver = toHost(thisArg);
+        const result: unknown = ReflectApply(hostProxy as (...a: unknown[]) => unknown, receiver, passed);
+        if (grows) chargeResult(result, receiver);
+        return toRealm(result);
       },
       construct(): never {
         throw createSafeError('Host functions cannot be called with new', 'TypeError');
@@ -277,5 +304,9 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     return proxy;
   }
 
-  return { toRealm, toHost, isRealmValue, isAirlockProxy };
+  function chargeTo(target: RealmAccounting): void {
+    accounting = target;
+  }
+
+  return { toRealm, toHost, isRealmValue, isAirlockProxy, chargeTo };
 }

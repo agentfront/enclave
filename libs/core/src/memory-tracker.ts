@@ -342,10 +342,14 @@ export class MemoryTracker {
   }
 }
 
-/** What the realm's accounting (see ../realm-memory) hands the host. */
-interface RealmAccounting {
+/** What the realm's accounting (see ./realm-memory) hands the host. */
+export interface RealmAccounting {
   chargePending: () => void;
   noteRefusal: (count: number) => void;
+  /** Charges slots, for a list that a method of another realm made */
+  charge: (slots: number) => void;
+  /** The same for the characters of a text */
+  chargeText: (characters: number) => void;
 }
 
 function isRealmAccounting(value: unknown): value is RealmAccounting {

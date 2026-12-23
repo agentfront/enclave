@@ -127,9 +127,12 @@ console.log('Peak memory:', result.stats.memoryUsage);
 
 `memoryLimit` is the enclave's own accounting, not a limit of the engine's heap. It counts the operations that make text and arrays grow:
 
-- **Text**: concatenation (`a + b`, and `x += y`, which is charged like `x + y`), the methods that multiply their input (`repeat`, `padStart`, `padEnd`, `join`), the text the other methods that make text add (`replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`, `encodeURIComponent`, `escape`), the elements of `split`, and the text `JSON.stringify` writes. One call of `JSON.stringify` writes at most 32 MB (16,777,216 chars), also with a higher limit or none; it checks the deadline as it writes.
+- **Text**: concatenation (`a + b`, and `x += y`, which is charged like `x + y`), the methods that multiply their input (`repeat`, `padStart`, `padEnd`, `join`), the text the other methods that make text add (`replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`, `encodeURIComponent`, `escape`), the text `String.raw` makes, the elements of `split` and the matches of `match` with a global pattern, and the text `JSON.stringify` writes. One call of `JSON.stringify` writes at most 32 MB (16,777,216 chars), also with a higher limit or none; it checks the deadline as it writes.
 - **Sets and Maps**: every new entry of a `Set` or `Map` is charged 16 bytes before it is added. Adding a value a Set already holds, or setting a key a Map already has, costs nothing.
 - **Arrays**: no array has more slots than the limit holds, at 8 bytes per slot, and the slots an operation adds are charged: `push`, `unshift`, `splice`, a write to an element beyond the end, an assignment to `length`, `Array(n)`, the elements `concat`, `flat`, `flatMap` and a spread literal add, and what `Array.from` makes out of something that is not an array.
+- **Lists made of something other than an array**: `toArray` of an iterator, `Object.keys`, `values`, `entries` and `getOwnPropertyNames` of a text, and a copying method (`slice`, `map`, `toSorted`, ...) called on an object with a `length` or on a text cost 8 bytes for each item.
+
+What is added to a list that a tool or `Object.keys` returned, and what `concat`, `flat`, `flatMap`, `toSpliced`, `join`, `toString` and `toLocaleString` make of it, counts as for a list the script made itself. Made of a list from `globals`, a list is charged for the slots beyond that list's length and a text for its length.
 
 The slots count whether they hold anything or not, because that is what a built-in works through. An array used as a sparse map is therefore charged for its whole length, and refused above the limit:
 

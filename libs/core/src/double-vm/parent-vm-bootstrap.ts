@@ -953,8 +953,7 @@ ${stackTraceHardeningCode}
     return result;
   }
 
-  function __ag_innerTemplate(quasis) {
-    var values = __ag_ArrayProto.slice.call(arguments, 1);
+  function __ag_innerTemplate(quasis, ...values) {
     var parts = [];
     var hasReferences = false;
 
@@ -1614,13 +1613,85 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * A function that calls 'method' on 'holder', as 'method.bind(holder)' would, but as a closure
    * of this realm rather than a bound function that keeps the realm of 'method'.
    * With 'guardCallbacks' (a parent-realm method) it guards its callbacks however it is called.
+   * With 'grows' (a method of a host list) what it makes counts toward the memory limit.
    */
-  function createMethodForwarder(method, holder, guardCallbacks) {
+  function createMethodForwarder(method, holder, guardCallbacks, grows) {
+    var before = guardCallbacks ? addingMethods.get(method) : undefined;
     var forwarder = guardCallbacks
-      ? (...args) => __ag_ReflectApply(method, holder, guardCallbacksForRealm(args))
-      : (...args) => __ag_ReflectApply(method, holder, args);
+      ? (...args) => {
+          if (before !== undefined && args.length > before) __ag_realmAccounting.charge(args.length - before);
+          return __ag_ReflectApply(method, holder, guardCallbacksForRealm(args));
+        }
+      : (...args) => {
+          var made = __ag_ReflectApply(method, holder, args);
+          if (grows) chargeHostResult(made, holder);
+          return made;
+        };
     forwardedMethods.set(forwarder, method);
     return forwarder;
+  }
+
+  // The methods of this realm's lists that count toward the memory limit when a script calls them.
+  // push, unshift and splice change the list: they run here, and what they add is charged (the
+  // number is how many arguments are not items). The others make a longer list or a text, and the
+  // script gets its own realm's on a copy of the list (see onCopy in ../realm-memory).
+  const addingMethods = new WeakMap([
+    [Array.prototype.push, 0], [Array.prototype.unshift, 0], [Array.prototype.splice, 2]
+  ]);
+  const growingMethods = new WeakMap([
+    [__ag_ReflectGetPrototypeOf(__ag_ReflectGetPrototypeOf([].values())), ['toArray']],
+    [Array.prototype, ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString']]
+  ].flatMap(([prototype, names]) =>
+    names.filter((name) => typeof prototype[name] === 'function').map((name) => [prototype[name], name])));
+
+  function growingListMethod(value, list) {
+    var name = growingMethods.get(value);
+    return name === 'toString' && growingMethods.get(list.join) !== 'join' ? undefined : name;
+  }
+
+  /**
+   * Puts the items of a list of this realm (or what an iterator of it yields) into 'copy', an array
+   * of the script's realm, each as the script may hold it. For flatMap, whose callback can change
+   * the list, it is the first item at or after 'from'.
+   */
+  function copyItems(name, list, copy, from) {
+    if (name === 'toArray') {
+      var next = list.next;
+      for (var count = 0; ; count++) {
+        var step = __ag_ReflectApply(next, list, []);
+        if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+          throw createSafeError('Iterator result ' + String(step) + ' is not an object', 'TypeError');
+        }
+        if (step.done) return;
+        __ag_realmAccounting.anotherItem(count + 1);
+        copy[count] = toScriptValue(step.value);
+      }
+    }
+    var length = from === 0 ? list.length : copy.length;
+    for (var i = from; i < length; i++) {
+      if (!(i in list)) continue;
+      copy[i] = toScriptValue(list[i]);
+      if (name === 'flatMap') break;
+    }
+    if (copy.length !== length) copy.length = length;
+  }
+
+  // The refusal of a charge below. 'call' and 'apply' of a list method pass through the host (see
+  // callHostFunction), which hands on the text of an error only.
+  var hostResultRefusal = null;
+
+  /** Charges what a method of a host list or iterator made: the slots beyond that list's, or the text. */
+  function chargeHostResult(made, holder) {
+    try {
+      if (typeof made === 'string') {
+        __ag_realmAccounting.chargeText(made.length);
+      } else if (__ag_ArrayIsArray(made)) {
+        __ag_realmAccounting.charge(made.length - (__ag_ArrayIsArray(holder) ? holder.length : 0));
+      }
+    } catch (refusal) {
+      hostResultRefusal = refusal;
+      throw refusal;
+    }
   }
 
   /** A function of this realm that answers with a fixed text (see hostFunctionText). */
@@ -2288,7 +2359,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (refusedMethod) {
         return refusedMethod;
       }
-      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
+      var growing = foreign && typeof obj === 'object' ? growingListMethod(value, obj) : undefined;
+      if (growing !== undefined && __ag_realmAccounting.onCopy !== null) {
+        var fill = guarded(function(copy, from) { copyItems(growing, obj, copy, from); });
+        // The first call checks that stack is left, for the items that follow at the same depth too
+        return __ag_realmAccounting.onCopy(growing, value.length, proxy,
+          __ag_innerMembrane.wrap(fill, true), __ag_innerMembrane.wrap(fill, false));
+      }
+      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object', hostBuiltin === 'grows');
       if (hostBuiltin) {
         ungatedHostFunctions.add(method);
       }
@@ -2704,7 +2782,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   /**
    * Parse the host invoker's JSON envelope into a parent-realm value, or throw its error.
    */
-  function decodeGlobalFunctionResult(envelopeJson) {
+  function decodeGlobalFunctionResult(envelopeJson, refusal) {
     if (typeof envelopeJson !== 'string') {
       throw createSafeError('Global function bridge returned an invalid response');
     }
@@ -2720,6 +2798,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (envelope.ok === true) {
       return __ag_hasOwnProperty.call(envelope, 'value') ? envelope.value : undefined;
     }
+    if (refusal) throw refusal;
     var failure = envelope.error;
     var message = (failure && typeof failure.message === 'string') ? failure.message : 'Global function call failed';
     var name = (failure && typeof failure.name === 'string') ? failure.name : 'Error';
@@ -2751,9 +2830,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // The script's 'this' is never passed: a method read off a host object is a forwarder that
     // already calls it on that object, and a bare host function has no receiver to honor. The
     // host sanitizes the arguments into plain host data before the function sees them.
+    hostResultRefusal = null;
     var outcome = hostInvokeGlobal(target, undefined, args);
     if (typeof outcome === 'string') {
-      return createSecureProxy(decodeGlobalFunctionResult(outcome));
+      return createSecureProxy(decodeGlobalFunctionResult(outcome, hostResultRefusal));
     }
 
     // A host function that returned a thenable: settle to a sanitized parent-realm value. The
@@ -4033,9 +4113,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     'getOwnPropertyDescriptors'
   ];
 
+  // The objects that stand for a text, as the script holds them
+  const textObjects = new WeakSet();
+
   var SafeObject = function(value) {
     if (value === null || value === undefined) return {};
-    return Object(value);
+    // The object of a primitive is one of the inner realm, whose methods count what they make
+    var object = createSecureProxy(innerIntrinsics.Object(value), 0, false);
+    if (typeof value === 'string') textObjects.add(object);
+    return object;
   };
 
   // Copy safe static methods
@@ -4048,6 +4134,19 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var m = safeObjectMethods[i];
     if (m in Object) SafeObject[m] = Object[m];
   }
+
+  // The lists of a text have an item for each character, counted like the ones Array.from makes of it
+  ['keys', 'values', 'entries', 'getOwnPropertyNames'].forEach(function(name) {
+    var list = Object[name];
+    SafeObject[name] = { [name](value) {
+      if (typeof value === 'string' || textObjects.has(value) ||
+          (value !== null && typeof value === 'object' && hostIsBoxedPrimitive !== null && hostIsBoxedPrimitive(value))) {
+        // (The names of a text include its length)
+        __ag_realmAccounting.makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), 'Object.' + name);
+      }
+      return list(value);
+    } }[name];
+  });
 
   // Safe Object.create without property descriptors
   SafeObject.create = function(proto, props) {
@@ -4076,6 +4175,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var getIntrinsicsCode =
       '({ ' +
       '  Array: Array, ' +
+      '  Object: Object, ' +
       '  objectAssign: Object.assign, ' +
       '  String: String, ' +
       '  Number: Number, ' +
