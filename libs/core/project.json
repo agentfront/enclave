@@ -52,7 +52,6 @@
         "deleteOutputPath": false,
         "outputPath": "libs/core/dist",
         "main": "libs/core/src/index.ts",
-        "additionalEntryPoints": ["libs/core/src/worker.ts"],
         "tsConfig": "libs/core/tsconfig.lib.json",
         "format": ["cjs"],
         "declaration": true,
@@ -107,38 +106,18 @@
         }
       }
     },
-    "build-esm-worker": {
-      "executor": "@nx/esbuild:esbuild",
+    "build-worker-entry": {
+      "executor": "nx:run-commands",
       "dependsOn": ["build-esm"],
-      "outputs": ["{options.outputPath}/worker.mjs"],
+      "inputs": ["production", "^production"],
+      "outputs": ["{projectRoot}/dist/worker.js", "{projectRoot}/dist/esm/worker.mjs"],
       "options": {
-        "outputPath": "libs/core/dist/esm",
-        "deleteOutputPath": false,
-        "main": "libs/core/src/worker.ts",
-        "tsConfig": "libs/core/tsconfig.lib.json",
-        "format": ["esm"],
-        "declaration": false,
-        "bundle": true,
-        "thirdParty": false,
-        "platform": "node",
-        "esbuildOptions": {
-          "outExtension": { ".js": ".mjs" },
-          "external": [
-            "@babel/standalone",
-            "@enclave-vm/types",
-            "@enclave-vm/ast",
-            "acorn",
-            "acorn-walk",
-            "astring",
-            "zod",
-            "vectoriadb"
-          ]
-        }
+        "command": "node libs/core/worker-build.cjs"
       }
     },
     "build-esm-browser": {
       "executor": "nx:run-commands",
-      "dependsOn": ["build-esm-worker"],
+      "dependsOn": ["build-worker-entry"],
       "inputs": ["production", "^production"],
       "outputs": ["{projectRoot}/dist/esm/browser.mjs"],
       "options": {
@@ -147,7 +126,7 @@
     },
     "build": {
       "executor": "nx:run-commands",
-      "dependsOn": ["build-cjs", "build-esm", "build-esm-worker", "build-esm-browser"],
+      "dependsOn": ["build-cjs", "build-esm", "build-worker-entry", "build-esm-browser"],
       "options": {
         "command": "node scripts/strip-dist-from-pkg.js libs/core/dist/package.json"
       }
