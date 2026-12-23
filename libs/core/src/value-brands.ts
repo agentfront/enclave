@@ -8,6 +8,7 @@ export type ValueBrands = Readonly<
     | 'isGeneratorObject'
     | 'isMap'
     | 'isMapIterator'
+    | 'isNativeError'
     | 'isPromise'
     | 'isProxy'
     | 'isRegExp'

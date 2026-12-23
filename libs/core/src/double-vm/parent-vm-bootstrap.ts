@@ -17,7 +17,7 @@ import type { SecurityLevel } from '../types';
 import { HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
 import { globalFunctionLimitMessage } from '../tool-bridge';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
-import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
+import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import { realmTickSource } from '../deadline-guard';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
@@ -2913,6 +2913,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // More members to visit than the limit has bytes: a tool request is refused, a console object is written as text
   var TOO_MANY = {};
   var textWithin = ${TEXT_WITHIN_SOURCE}(__ag_ArrayIsArray, __ag_String, WeakSet, __ag_objectCreate, TOO_LARGE);
+  var utf8Length = ${UTF8_LENGTH_SOURCE}(__ag_StringCharCodeAt);
   function stringifyWithin(value, limit) {
     var bytes = 0;
     var visits = 0;
@@ -3380,13 +3381,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       }
       // The line is measured as it is built: an object is written within the room the limit leaves
       var output = '';
+      var outputBytes = 0;
       for (var i = 0; i < arguments.length; i++) {
         var a = arguments[i];
         var text;
         if (a === undefined) text = 'undefined';
         else if (a === null) text = 'null';
         else if (typeof a === 'object') {
-          var room = maxConsoleBytes - consoleStats.totalBytes - output.length - (i > 0 ? 1 : 0);
+          var room = maxConsoleBytes - consoleStats.totalBytes - outputBytes - (i > 0 ? 1 : 0);
           try {
             if (room <= 0) throw TOO_LARGE;
             try {
@@ -3407,9 +3409,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           }
         } else text = String(a);
         output += (i > 0 ? ' ' : '') + text;
-        if (consoleStats.totalBytes + output.length > maxConsoleBytes) break;
+        outputBytes += (i > 0 ? 1 : 0) + utf8Length(text, maxConsoleBytes);
+        if (consoleStats.totalBytes + outputBytes > maxConsoleBytes) break;
       }
-      consoleStats.totalBytes += output.length;
+      consoleStats.totalBytes += outputBytes;
       if (consoleStats.totalBytes > maxConsoleBytes) {
         throw createSafeError('Console output size limit exceeded (max: ' + maxConsoleBytes + ' bytes). This limit prevents I/O flood attacks.');
       }

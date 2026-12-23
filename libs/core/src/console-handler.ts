@@ -4,6 +4,7 @@
  * @packageDocumentation
  */
 
+import { utf8LengthWithin } from './bounded-json';
 import { hasHostStackReserve } from './stack-reserve';
 
 /** A console method a script can call. */
@@ -22,6 +23,7 @@ export type ConsoleHandler = (level: ConsoleLevel, message: string) => void;
 
 export interface ConsoleLimits {
   maxConsoleCalls: number;
+  /** The most bytes all lines together take in UTF-8 */
   maxConsoleOutputBytes: number;
 }
 
@@ -38,13 +40,13 @@ export function createConsoleSink(
   limits: ConsoleLimits,
 ): (level: unknown, message: unknown) => void {
   let callCount = 0;
-  let totalLength = 0;
+  let totalBytes = 0;
 
   return (level: unknown, message: unknown): void => {
     if (!CONSOLE_LEVELS.has(level) || typeof message !== 'string') return;
     callCount++;
-    totalLength += message.length;
-    if (callCount > limits.maxConsoleCalls || totalLength > limits.maxConsoleOutputBytes) return;
+    totalBytes += utf8LengthWithin(message, limits.maxConsoleOutputBytes);
+    if (callCount > limits.maxConsoleCalls || totalBytes > limits.maxConsoleOutputBytes) return;
     try {
       if (!hasHostStackReserve()) return;
       Promise.resolve(handler(level as ConsoleLevel, message)).catch(ignoreRejection);
@@ -120,6 +122,32 @@ export const TEXT_WITHIN_SOURCE = `
 `.trim();
 
 /**
+ * Source of a factory of `utf8Length(text, limit)` for a realm, given its own `charCodeAt`: the
+ * bytes a text takes in UTF-8, or something above `limit` where it takes more. Counting stops there.
+ */
+export const UTF8_LENGTH_SOURCE = `
+(function (charCodeAt) {
+  'use strict';
+  var apply = Reflect.apply;
+  return function utf8Length(text, limit) {
+    // No char takes less than a byte, so a text of more chars than the limit is not read
+    var bytes = text.length;
+    for (var i = 0; i < text.length && bytes <= limit; i++) {
+      var code = apply(charCodeAt, text, [i]);
+      if (code < 0x80) continue;
+      bytes += code < 0x800 ? 1 : 2;
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        // The two chars of a pair take four bytes together
+        var next = apply(charCodeAt, text, [i + 1]);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+    }
+    return bytes;
+  };
+})
+`.trim();
+
+/**
  * Evaluated in a sandbox realm, returns `install(write, maxCalls, maxBytes)`, which builds the
  * script's console there: a frozen, null-prototype object whose realm-local methods format their
  * arguments, enforce the limits with realm errors, then call `write(level, line)` and discard its
@@ -178,6 +206,7 @@ export const CONSOLE_FACTORY_SOURCE = `
   // More members to visit than the limit has characters: the object is written as text instead
   var TOO_MANY = {};
   var textWithin = ${TEXT_WITHIN_SOURCE}(isArray, toText, WeakSet, Object.create, TOO_LARGE);
+  var utf8Length = ${UTF8_LENGTH_SOURCE}(charCodeAt);
   function stringifyWithin(value, limit) {
     var length = 0;
     var visits = 0;
@@ -253,23 +282,26 @@ export const CONSOLE_FACTORY_SOURCE = `
         // The line is measured as it is built: what an argument may add is the room the limit
         // leaves, so the work done on a line that does not fit is in proportion to the limit.
         var line = '';
+        var lineBytes = 0;
         for (var i = 0; i < args.length; i++) {
           var separator = i === 0 ? '' : ' ';
           var text;
           try {
-            text = formatArgument(args[i], maxBytes - totalBytes - line.length - separator.length);
+            text = formatArgument(args[i], maxBytes - totalBytes - lineBytes - separator.length);
           } catch (e) {
             if (e !== TOO_LARGE) throw e;
             totalBytes = maxBytes + 1;
             throw tooLarge();
           }
+          lineBytes += separator.length;
+          lineBytes += utf8Length(text, maxBytes - totalBytes - lineBytes);
           line += separator + text;
-          if (totalBytes + line.length > maxBytes) {
+          if (totalBytes + lineBytes > maxBytes) {
             totalBytes = maxBytes + 1;
             throw tooLarge();
           }
         }
-        totalBytes += line.length;
+        totalBytes += lineBytes;
         if (totalBytes > maxBytes) {
           throw tooLarge();
         }

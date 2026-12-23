@@ -52,4 +52,4 @@ if (require.main === module) {
     .catch(() => process.exit(1));
 }
 
-module.exports = { browserBuildOptions, refuseNodeBuiltins };
+module.exports = { browserBuildOptions, browserVariants, external, refuseNodeBuiltins, sourceRoot };

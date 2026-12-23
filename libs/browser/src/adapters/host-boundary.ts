@@ -15,6 +15,7 @@
 
 import type { ExecutionStats } from '../types';
 import type { SerializedError, WorkerExecutionStats } from './iframe-protocol';
+import { utf8ByteLength } from '../utils/utf8-byte-length';
 
 /** Error code of an execution that was ended because the sandbox broke the protocol */
 export const PROTOCOL_VIOLATION_CODE = 'PROTOCOL_VIOLATION';
@@ -213,6 +214,32 @@ export function copyToolArguments(args: Record<string, unknown>): Record<string,
   ) as Record<string, unknown>;
 }
 
+const ErrorIsError = (Error as { isError?: (value: unknown) => boolean }).isError;
+const ObjectToString = Object.prototype.toString;
+
+/** Whether a value is an error, of the page or of another realm (a frame). */
+function isError(value: unknown): value is { name: unknown; message: unknown } {
+  if (value === null || typeof value !== 'object') return false;
+  if (value instanceof Error || ErrorIsError?.(value)) return true;
+  return ErrorIsError === undefined && ObjectToString.call(value) === '[object Error]';
+}
+
+/**
+ * The JSON text of what a tool returned. An error in it is written as its name and message, as
+ * @enclave-vm/core hands it to a script; what else an error carries stays with the page.
+ */
+export function toolResultJson(result: unknown): string | undefined {
+  return JSON.stringify(result, function (this: Record<string, unknown>, key: string, value: unknown) {
+    // Where an error has a toJSON method, `value` is what that made of it
+    const error = isError(value) ? value : this[key];
+    if (!isError(error)) return value;
+    return {
+      name: typeof error.name === 'string' ? error.name : 'Error',
+      message: typeof error.message === 'string' ? error.message : '',
+    };
+  });
+}
+
 /** Nothing is dropped from a console line: it is printed, not merged into host objects */
 const NO_KEYS: ReadonlySet<string> = new Set();
 
@@ -314,9 +341,9 @@ export function normalizeStats(stats: WorkerExecutionStats): ExecutionStats {
  * Counts console output against the limits of the execution, as the inner iframe does before it
  * sends a line. The host console is the host's: what reaches it is the host's to bound.
  *
- * A line is measured by the JSON text of the copy the host makes of it, and that copy is what is
- * printed: what reaches the console is what was counted. A value that is not plain data is not a
- * line the inner iframe wrote; it has no such copy and is dropped.
+ * A line is measured by the JSON text of the copy the host makes of it, in UTF-8 bytes, and that
+ * copy is what is printed: what reaches the console is what was counted. A value that is not
+ * plain data is not a line the inner iframe wrote; it has no such copy and is dropped.
  */
 export class ConsoleBudget {
   private calls = 0;
@@ -344,7 +371,9 @@ export class ConsoleBudget {
       // An item or a key takes two characters of JSON text or more, so a line with more of them
       // than bytes are left is over the limit before it is measured.
       copy = copyConsoleArguments(args, this.maxBytes - this.bytes);
-      size = JSON.stringify(copy).length;
+      const text = JSON.stringify(copy);
+      // No char takes less than a byte: a text of more chars than the limit is not encoded
+      size = text.length > this.maxBytes ? text.length : utf8ByteLength(text);
     } catch {
       // Not plain data, too deep or too large. The inner iframe only sends what it measured
       // itself; output whose size is unknown is not within any limit.

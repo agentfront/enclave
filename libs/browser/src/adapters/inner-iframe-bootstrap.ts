@@ -110,6 +110,7 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
   var _freeze = Object.freeze;
   var _hasOwnProperty = Object.prototype.hasOwnProperty;
   var _ReflectOwnKeys = Reflect.ownKeys;
+  var _charCodeAt = String.prototype.charCodeAt;
   var _ErrorConstructor = Error;
 
   // A step of the setup that did not take effect. The script is not started then: a sandbox
@@ -782,6 +783,23 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
   // ============================================================
   // Console Implementation (relayed via postMessage)
   // ============================================================
+  // The bytes a text takes in UTF-8, or something above the limit where it takes more. No char
+  // takes less than a byte, so a text of more chars than the limit is not read.
+  function utf8Length(text, limit) {
+    var bytes = text.length;
+    for (var i = 0; i < text.length && bytes <= limit; i++) {
+      var code = _ReflectApply(_charCodeAt, text, [i]);
+      if (code < 0x80) continue;
+      bytes += code < 0x800 ? 1 : 2;
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        // The two chars of a pair take four bytes together
+        var next = _ReflectApply(_charCodeAt, text, [i + 1]);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+    }
+    return bytes;
+  }
+
   var safeConsole = {};
   ['log', 'warn', 'error', 'info'].forEach(function(level) {
     safeConsole[level] = function() {
@@ -810,7 +828,7 @@ function generateInnerIframeScript(userCode: string, config: SerializedIframeCon
 
       // Output that cannot be measured is not within the limit: it is dropped, not sent uncounted.
       var size;
-      try { size = JSON.stringify(args).length; } catch(e) { return; }
+      try { size = utf8Length(JSON.stringify(args), ${maxConsoleOutputBytes}); } catch(e) { return; }
       consoleOutputBytes += size;
       if (consoleOutputBytes > ${maxConsoleOutputBytes}) return;
 

@@ -88,7 +88,7 @@ The constructor checks the options below and throws a `TypeError` for a value ou
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `consoleHandler` | `(level, message) => void` | - | Receive the script's `console.log/info/warn/error/debug` calls instead of the host console; allows `console` at every security level |
-| `maxConsoleOutputBytes` | number | 1MB | Maximum total console output in bytes |
+| `maxConsoleOutputBytes` | number | 1MB | Maximum total console output in bytes, counted in UTF-8 |
 | `maxConsoleCalls` | number | 1000 | Maximum number of console calls |
 
 Without a `consoleHandler`, `console` is allowed only at `PERMISSIVE` and writes to the host process console. With one, scripts may use `console` at every security level and each call reaches the handler instead:
@@ -302,13 +302,16 @@ It differs from the VM adapters in what isolates a script. There is one realm: t
 - Of an iterator (`values()`, `keys()`, `entries()` of an array) only `next` can be called. `for…of`, spread and destructuring work as usual.
 - A BigInt is limited to 1,048,576 bits. Beyond the size of a number, what it holds is charged to the allocation budget and working on it counts as steps.
 - A text made by `+` is charged to the allocation budget in full when it is made. A variable that is appended to (`s += x`) is charged for what is appended, and in full once its value is used for anything else.
+- An error a script catches is charged for its texts and members, and a tool error that `throwOnError: false` returns as data by its serialized size, like any other answer of a tool. A member that is added to an object is charged 16 bytes, and an item of an array 8 bytes, also in the array of a rest element or a rest parameter and among the spread arguments of a call; a `for...in` takes 8 bytes for each key. A `[key, value]` pair that `Object.entries` makes, or that a Map or `entries()` gives to a spread, `Array.from`, a `Set` or the variable of a loop is charged 16 bytes more; `for (const [key, value] of map)` takes the pairs apart and is not charged for them. What was charged is not given back: a loop that catches some thousands of errors can use up a budget of 1 MB.
+- A function is charged 32 bytes when it is made, and the variables of a call or a block when a function first holds them: 16 bytes, and 16 for each. An arrow function that is written as the callback of an array method, `Array.from`, `replace`, `replaceAll` or the `forEach` of a `Set` or `Map` is charged nothing, so `items.filter((item) => item.id === id)` in a loop is free. An arrow function that is called where it is written, `((a) => a + 1)(x)`, is charged nothing either, and neither is a `+=` that the transform turns into such a call (`totals[item.type].sum += price(item)`); a function made inside it that outlives the call is charged as any other. A `Date`, a `Set` and a `Map` are charged 16 bytes besides their entries.
+- Calls that have not returned are charged by the most they hold together, once that is more than 16 KB: 320 bytes for a call, 16 for each of its variables, 80 for each level its statements and expressions are nested, and what a function that is called where it is written holds. It is seen in a deep recursion and in large or nested `parallel` batches: a batch of 100 calls needs about 100 KB, more with longer callbacks.
 - A script cannot catch the allocation limit, the step limit or the timeout: no `catch` or `finally` of the script runs after one of them.
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `maxSteps` | `5000000` | Evaluated nodes, and the work built-ins do for the script, before the execution is ended with `STEP_LIMIT_EXCEEDED` (bounds loops) |
 | `maxCallDepth` | `256` | How deep calls may nest, along one chain of calls. A script that goes deeper gets the engine's own `RangeError: Maximum call stack size exceeded`. A callback is one call deeper than the function that invokes it; the tasks of a `parallel` batch each continue the chain that started the batch and do not add up |
-| `maxPendingCalls` | `4096` | Calls of the whole execution that have not returned yet (running or waiting), over all its chains |
+| `maxPendingCalls` | `4096` | Calls of the whole execution that have not returned yet (running or waiting), over all its chains. What they hold also counts toward the allocation budget |
 | `maxAllocationBytes` | `67108864` | What a script may allocate, as the interpreter estimates it; the execution's `memoryLimit` applies when it is lower |
 
 The interpreter can also report each statement a script runs, which the VM adapters cannot without instrumenting the code: pass `onStatement` (and `maxStatementEvents`, default 10,000) to `run()`. Each event is `{ line, column, type, step }`, the statement's place in the script as written, its ESTree type and the steps taken so far, with no value of the script. A hook that throws ends the run with `STATEMENT_HOOK_FAILED`. See [Statement events](/api-reference/enclave-vm#statement-events).

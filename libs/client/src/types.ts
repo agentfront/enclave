@@ -17,7 +17,8 @@ import type { SessionId, StreamEvent, SessionLimits, ErrorPayload, ToolProgressP
  */
 export interface EnclaveClientConfig {
   /**
-   * Middleware base URL (e.g., 'https://api.example.com')
+   * Middleware base URL (e.g., 'https://api.example.com'). The address the server is reached at:
+   * the client does not follow redirects.
    */
   baseUrl: string;
 
@@ -62,7 +63,8 @@ export interface EnclaveClientConfig {
   maxEventLength?: number;
 
   /**
-   * Custom fetch implementation (for Node.js or testing)
+   * Custom fetch implementation (for Node.js or testing). It is called with
+   * `redirect: 'manual'`, and an answer that is a redirect is an error of the request.
    */
   fetch?: typeof fetch;
 }
