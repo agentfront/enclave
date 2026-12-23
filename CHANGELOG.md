@@ -26,6 +26,7 @@ For detailed changes to individual packages, see their respective changelogs:
 - `@enclave-vm/broker`: the error of a generated OpenAPI tool carries the first 4,096 characters of the upstream's answer; an answer that breaks off keeps the text that was read. `libs/broker/README.md` describes the text.
 - `@enclave-vm/broker`: a successful answer with a JSON content type that is not JSON fails the call with `HTTP <status>: the answer is not valid JSON`. A specification that is not JSON has a fixed error text too.
 - `@enclave-vm/client`: a request that is answered with a redirect ends with `SESSION_ERROR`, also one from http to https. Set `baseUrl` to the address the server is reached at.
+- `@enclave-vm/core`: with `validate: false` and a `memoryLimit`, some array methods are slower in the whole thread once a script has run: see "Memory Tracking" in the configuration docs.
 
 ## [2.21.0] - 2026-11-24
 

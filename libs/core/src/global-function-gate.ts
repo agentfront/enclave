@@ -159,6 +159,29 @@ export function isBuiltinMethod(fn: unknown): boolean {
 }
 
 /**
+ * The built-in methods that make a longer list or a text out of a list, and `toArray` of an
+ * iterator. What they make of a value from `globals` counts toward the memory limit of the script
+ * that calls them.
+ */
+const GROWING_BUILTIN_METHODS: ReadonlySet<unknown> = (() => {
+  const lists = Array.prototype as unknown as Record<string, unknown>;
+  const typedArrays = ObjectGetPrototypeOf(Uint8Array.prototype) as Record<string, unknown>;
+  const iterators = ObjectGetPrototypeOf(ObjectGetPrototypeOf([][Symbol.iterator]())) as Record<string, unknown>;
+  const methods = new Set<unknown>([
+    ...['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString'].map((name) => lists[name]),
+    ...['join', 'toLocaleString'].map((name) => typedArrays[name]),
+    iterators['toArray'],
+  ]);
+  methods.delete(undefined);
+  return methods;
+})();
+
+/** Whether `fn` is a built-in method that makes a longer list or a text (see {@link GROWING_BUILTIN_METHODS}). */
+export function isGrowingBuiltinMethod(fn: unknown): boolean {
+  return GROWING_BUILTIN_METHODS.has(fn);
+}
+
+/**
  * The built-in prototypes `fn` is a method of, or undefined when it is not a built-in method
  * (see {@link isBuiltinMethod}). The membrane of the single VM runs such a method on a value of
  * the host that has one of them in its prototype chain.

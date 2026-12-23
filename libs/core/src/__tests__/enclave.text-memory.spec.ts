@@ -234,4 +234,32 @@ describe.each(MODES)('text methods and memoryLimit (%s)', (_mode, doubleVm) => {
       await refused(`return '\ufdfa'.repeat(40000).normalize('NFKD').length;`);
     });
   });
+  describe('the HTML methods', () => {
+    it.each([
+      ['anchor', 1],
+      ['big', 0],
+      ['blink', 0],
+      ['bold', 0],
+      ['fixed', 0],
+      ['fontcolor', 1],
+      ['fontsize', 1],
+      ['italics', 0],
+      ['link', 1],
+      ['small', 0],
+      ['strike', 0],
+      ['sub', 0],
+      ['sup', 0],
+    ])('%s returns the text of the language and answers for its name and its parameters', async (name, parameters) => {
+      const result = await run(`
+        const asked = [];
+        const value = { toString: () => { asked.push('value'); return 'a "b" & c'; } };
+        const method = 'x'.${name};
+        return ['<x>'.${name}(value), ''.${name}(), method.name, method.length, asked.length];
+      `);
+      expect(result.error).toBeUndefined();
+      const text = (receiver: string, ...given: unknown[]) =>
+        (receiver as unknown as Record<string, (...args: unknown[]) => string>)[name](...given);
+      expect(result.value).toEqual([text('<x>', 'a "b" & c'), text(''), name, parameters, parameters]);
+    });
+  });
 });
