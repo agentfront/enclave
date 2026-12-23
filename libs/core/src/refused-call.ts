@@ -23,6 +23,20 @@ const REFUSED_CALL_CODES: ReadonlySet<unknown> = new Set<RefusedCallCode>([
   'SUSPICIOUS_SEQUENCE',
 ]);
 
+/**
+ * A tool call the enclave refuses in front of the host's handler. The bridges tell it from an error
+ * of the handler: a script gets it thrown also with `{ throwOnError: false }`.
+ */
+export class CallRefusedError extends Error {
+  constructor(
+    message: string,
+    /** The code of the reply to the script, where it has one */
+    readonly replyCode?: string,
+  ) {
+    super(message);
+  }
+}
+
 export function refusedCallOf(code: unknown, toolName?: unknown, pattern?: unknown): RefusedCall | undefined {
   if (!REFUSED_CALL_CODES.has(code)) return undefined;
   return {

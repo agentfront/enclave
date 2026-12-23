@@ -70,6 +70,10 @@ export function notSearchableText(value: unknown, key: string): string {
   return `Cannot use 'in' operator to search for '${shortened(key)}' in ${primitiveText(value)}`;
 }
 
+export function notAnEntryText(value: unknown): string {
+  return `Iterator value ${typeof value === 'function' ? typeof value : primitiveText(value)} is not an entry object`;
+}
+
 export function notIterableText(value: unknown, source?: PatternSource): string {
   if (source === 'loop') return '.for is not iterable';
   if (source !== undefined && source !== 'nested') {

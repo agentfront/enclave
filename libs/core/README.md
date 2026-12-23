@@ -155,7 +155,7 @@ interface CreateEnclaveOptions {
   secureProxyConfig?: Partial<SecureProxyLevelConfig>; // Override the membrane settings of the level
 
   // Where the sandbox runs
-  adapter?: 'vm' | 'worker_threads'; // In this process (default) or in a pool of worker threads ('isolated-vm' is reserved, not implemented)
+  adapter?: 'vm' | 'worker_threads'; // In this process (default) or in a pool of worker threads ('isolated-vm' is reserved and refused)
   workerPoolConfig?: Partial<WorkerPoolConfig>;
   sandboxAdapter?: SandboxAdapter; // An adapter of your own
 
@@ -167,7 +167,7 @@ interface CreateEnclaveOptions {
   // Console
   consoleHandler?: ConsoleHandler; // Receive console calls as (level, message) instead of the host console (see "Console Handler")
   maxConsoleCalls?: number; // Maximum console calls (default: by security level)
-  maxConsoleOutputBytes?: number; // Maximum total console output (default: by security level)
+  maxConsoleOutputBytes?: number; // Maximum total console output in UTF-8 bytes (default: by security level)
 
   // Custom globals
   globals?: Record<string, unknown>; // Additional globals for the VM
@@ -207,7 +207,9 @@ The constructor checks its options and throws a `TypeError` for a value outside 
 
 - A limit is a finite integer in its range: `timeout` from 1 to 2147483647 (the longest delay a timer holds); `maxIterations`, `maxSanitizeDepth` and `maxSanitizeProperties` at least 1; `maxToolCalls`, `maxConsoleCalls`, `maxConsoleOutputBytes`, `maxGlobalFunctionCalls` and `memoryLimit` at least 0. `Infinity`, `NaN` and a value of another type (a numeric string, `null`) are refused. The one exception is `toolCallGraceMs`, a number of at least 0 for which `Infinity` means "wait without limit".
 - A switch is a boolean: `validate`, `transform`, `sanitizeStackTraces`, `allowFunctionsInGlobals`, `allowBuiltins`, `doubleVm.enabled`, and the switches of `secureProxyConfig` and `doubleVm.parentValidation`.
-- `securityLevel` is one of the four levels.
+- `securityLevel` is one of the four levels, and `adapter` is `'vm'` or `'worker_threads'`.
+- `doubleVm.parentValidation.allowedOperationPattern` is a `RegExp`; a pattern given as text is refused. `blockedOperationPatterns` is a list of `RegExp`, and `suspiciousPatterns` a list of detectors with a `detect` function.
+- The second argument of `run()` is a tool handler: anything else than a function rejects with a `TypeError`.
 - `validate: false` and `transform: false` each print a `console.warn` once per process, at the first construction that sets them, naming what the option turns off. Run code you do not trust with both on.
 - An option passed as `undefined` is an option that was not set: it has its default, which is the security level's value where the level sets one. A wrapper can forward `{ maxIterations: opts.maxIterations }` whether or not its caller set it.
 
@@ -221,12 +223,16 @@ The constructor checks its options and throws a `TypeError` for a value outside 
 
 `memoryLimit` (default 1 MB; `0` switches it off) is the enclave's own accounting of the operations that make data grow. It is not a limit of the engine's heap.
 
-- **Text**: concatenation (`a + b`, and `x += y`, which is charged like `x + y`), the methods that multiply their input (`repeat`, `padStart`, `padEnd`, `join`), the text the other methods that make text add (`replace`, `replaceAll`, `concat`, `normalize`, the case conversions, `encodeURI`, `encodeURIComponent`, `escape`), the elements of `split`, and the text `JSON.stringify` writes. One call of `JSON.stringify` writes at most 32 MB (16,777,216 chars), also with a higher limit or none; it checks the deadline as it writes.
+- **Text**: concatenation (`a + b`, and `x += y`, which is charged like `x + y`), the methods that multiply their input (`repeat`, `padStart`, `padEnd`, `join`), the text the other methods that make text add (`replace`, `replaceAll`, `concat`, `normalize`, the case conversions, the HTML methods such as `link` and `anchor`, `encodeURI`, `encodeURIComponent`, `escape`), the text `String.raw` makes, the elements of `split` and the matches of `match` with a global pattern, and the text `JSON.stringify` writes. One call of `JSON.stringify` writes at most 32 MB (16,777,216 chars), also with a higher limit or none; it checks the deadline as it writes.
 - **Arrays**: no single array is larger than the limit holds, at 8 bytes per element, and what an operation adds is charged: `push`, `unshift`, `splice`, `fill`, the elements `concat`, `flat`, `flatMap` and a spread literal add, and what `Array.from` makes out of something that is not an array.
+- **Lists made of something other than an array**: `toArray` of an iterator, `Object.keys`, `values`, `entries` and `getOwnPropertyNames` of a text, and a copying method (`slice`, `map`, `toSorted`, ...) called on an object with a `length` or on a text cost 8 bytes for each item.
+- **Lists of a tool, of `Object.keys` and of the host**: what is added to a list that a tool or `Object.keys` returned, and what `concat`, `flat`, `flatMap`, `toSpliced`, `join`, `toString` and `toLocaleString` make of it, counts as for a list of the script. Made of a list from `globals`, a list is charged for the elements beyond that list's length and a text for its length.
 - **Sets and Maps**: every new entry of a script's `Set` or `Map` is charged (16 bytes) before it is added, in both VMs and in the interpreter. The VMs charge them while the transform runs (`transform: true`, the default).
 - **Not counted by the VM adapter**: a copy is free, so a script can hold many arrays that are each within the limit; object literals are not counted.
 
-The portable interpreter additionally charges copied host-function results and tool responses by their serialized size to the cumulative allocation budget.
+The portable interpreter additionally charges copied host-function results and tool responses by their serialized size to the cumulative allocation budget. It also charges a function when it is made, the variables a function holds, and what calls that have not returned hold together. An arrow function written as the callback of an array method, or called where it is written, is free.
+
+With `validate: false`, and with the preset `standard` or `permissive`, a memory limit has a price outside the script. Once such an enclave with a memory limit (1 MB unless you set it) has run a script, `slice`, `map`, `filter` and `splice` are slower for every array in the same thread, those of your application included, for as long as the thread lives: on Node.js 24, `slice` of 1,000 items takes about 20 µs instead of 0.2, `map` of 1,000 items 22 µs instead of 1 and `filter` of 10 items 0.35 µs instead of 0.02; `concat`, `flat` and `flatMap` take about 0.05 µs more per call. An enclave with validation on and another preset, or with `memoryLimit: 0`, does not cause this, and with `adapter: 'worker_threads'` it stays in the worker's thread.
 
 A script that goes over the limit fails with `MEMORY_LIMIT_EXCEEDED`, and a script cannot switch the accounting off or reset it. With a limit set, a returned value whose serialized size is estimated above the limit (above 50 MB where the limit is larger) fails with `SERIALIZATION_LIMIT_EXCEEDED`. The limit is an estimate: where the host must survive whatever a script allocates, use the [worker pool](#worker-pool-adapter), whose workers have a heap limit of the engine, or a child process or container with a memory limit of the operating system.
 
@@ -525,7 +531,7 @@ Every call from the script into a function from `globals` (including functions n
 
 - it is refused once the execution is aborted, and counts toward `maxGlobalFunctionCalls` (default: 10 × `maxToolCalls`), not toward `maxToolCalls`;
 - its arguments are copied into plain host data first, the way tool arguments are: the function receives null-prototype objects, arrays, primitives and `Date`s, never a live script value, and a call that passes a function or a symbol is refused. The script's `this` is not passed either;
-- in the double VM (the default) it shares the operation rate limit (`doubleVm.parentValidation.maxOperationsPerSecond`) with tool calls;
+- it shares the operation rate limit (`doubleVm.parentValidation.maxOperationsPerSecond`) with tool calls: in the double VM (the default) always, in the single VM and with the `InterpreterAdapter` when you set the limit;
 - its return value is sanitized like a tool result: the script receives a plain-data copy, and a value containing functions or symbols, or exceeding the sanitize depth/size limits, is refused;
 - an error it throws reaches the script as a plain error without the host stack;
 - calling it with `new` is refused.
@@ -599,6 +605,7 @@ interface ExecutionResult<T> {
 | `SERIALIZATION_LIMIT_EXCEEDED`             | The returned value is larger than the memory limit allows                                                                                    |
 | `EXECUTION_ERROR`                          | The adapter itself failed; with the worker pool `error.name` is the pool's error (`WorkerTimeoutError`, ...)                                 |
 | `ENCLAVE_ERROR`                            | Any other failure outside the sandbox, such as a script with a syntax error                                                                  |
+| `EXECUTION_ABORTED`                        | The enclave was disposed before the script started; with the `InterpreterAdapter` also a tool call after `dispose()`                         |
 | `EXECUTION_TIMEOUT`, `STEP_LIMIT_EXCEEDED` | The timeout and the step budget of the `InterpreterAdapter`                                                                                  |
 
 For the limits `error.message` says which one ended the script: `Script execution timed out ...`, `Maximum iteration limit exceeded ...`, `Maximum tool call limit exceeded ...`.
@@ -740,7 +747,7 @@ An execution the pool ends itself ends its worker too, and the pool starts a new
 | `ExecutionAbortedError`               | The pool was disposed while the execution was in flight, or the script's time had passed before it started (it is not run) |
 | `QueueFullError`, `QueueTimeoutError` | No worker became free: the queue was full, or the wait exceeded `queueTimeoutMs`                                           |
 
-`dispose()` ends the executions in flight with `ExecutionAbortedError` and terminates every worker.
+`dispose()` ends the executions in flight with `ExecutionAbortedError` and terminates every worker. A run of a disposed enclave that was still waiting for a worker is not started and ends with the code `EXECUTION_ABORTED`.
 
 ### The Worker Heap Limit
 
@@ -819,7 +826,7 @@ const enclave = new Enclave({
 
 | Option                      | Type                    | Default | Description                                         |
 | --------------------------- | ----------------------- | ------- | --------------------------------------------------- |
-| `validateOperationNames`    | `boolean`               | `true`  | Enable operation name validation                    |
+| `validateOperationNames`    | `boolean`               | `true`  | Check names against `allowedOperationPattern`       |
 | `allowedOperationPattern`   | `RegExp`                | -       | Allowlist pattern for operation names               |
 | `blockedOperationPatterns`  | `RegExp[]`              | -       | Blocklist patterns for operation names              |
 | `maxOperationsPerSecond`    | `number`                | `100`   | Rate limit for operations per second                |
@@ -827,6 +834,8 @@ const enclave = new Enclave({
 | `rapidEnumerationThreshold` | `number`                | `30`    | Max same-operation calls in 5 seconds               |
 | `rapidEnumerationOverrides` | `Record<string,number>` | `{}`    | Per-operation thresholds (overrides default)        |
 | `suspiciousPatterns`        | `SuspiciousPattern[]`   | `[]`    | Custom pattern detectors, next to the built-in ones |
+
+With a `sandboxAdapter`, and with `doubleVm: { enabled: false }`, there is no parent VM: the enclave applies the members you set itself, in front of the tool handler and without the defaults above. The built-in patterns and the threshold of 30 then apply with `blockSuspiciousSequences: true`, and `rapidEnumerationThreshold: N` lets N calls pass, where the parent VM lets one more pass.
 
 ### Built-in Suspicious Patterns
 
@@ -864,6 +873,8 @@ const enclave = new Enclave({
   },
 });
 ```
+
+An entry of the history is `{ operationName, timestamp, argKeys }`. The detector is carried into the parent VM as the text of its function: it can use its three parameters and the built-ins, and nothing of the code around it. A function that cannot be carried over (a generator, one with `await`, a bound function) is refused by the constructor. A detector that throws refuses the call. Without a parent VM the detector is called in your process, as the function it is; the constructor then refuses an async function, a generator and a class.
 
 ## Script Analysis
 
@@ -1003,7 +1014,7 @@ const enclave = new Enclave({
 | Option           | Default                        | Description                                                                                     |
 | ---------------- | ------------------------------ | ----------------------------------------------------------------------------------------------- |
 | `scorer`         | `'disabled'`                   | Which scorer answers                                                                            |
-| `scoring`        | -                              | Progressive scoring: the rule-based scorer first, a detailed scorer for scripts that score high |
+| `scoring`        | -                              | Progressive scoring: the rules first, a detailed scorer for high scores; goes ahead of `scorer` |
 | `blockThreshold` | 70                             | A script with a score at or above it is not run                                                 |
 | `warnThreshold`  | 40                             | A script with a score at or above it runs, with `scoringResult.warned` set                      |
 | `failOpen`       | `true`                         | Whether a script runs when the scorer cannot give its answer                                    |
@@ -1033,7 +1044,7 @@ The `local-llm` scorer loads no model: without a `customAnalyzer` it scores with
 
 ### Custom Analyzer
 
-A custom analyzer replaces the keyword heuristic of the `local-llm` scorer, for example with a call to a model or a static analyzer of your own:
+A custom analyzer replaces the keyword heuristic of the `local-llm` scorer, for example with a call to a model or a static analyzer of your own. One call may take `localLlm.timeoutMs` (default 5000); an analyzer that has not answered by then has failed, like one that throws:
 
 ```typescript
 import { Enclave, type LocalLlmConfig } from '@enclave-vm/core';

@@ -60,7 +60,7 @@ Every numeric option on this page (`timeout`, `maxToolCalls`, `maxIterations`, `
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `maxConsoleOutputBytes` | number | varies | Maximum total console output in bytes |
+| `maxConsoleOutputBytes` | number | varies | Maximum total console output in bytes, counted in UTF-8 |
 | `maxConsoleCalls` | number | varies | Maximum number of console calls |
 
 ## Security Level Comparison
@@ -141,6 +141,8 @@ const enclave = new BrowserEnclave({
 });
 ```
 
+A member that is `undefined` or `null` was not set and keeps its default; the same holds for the members of `secureProxyConfig`. The constructor throws a `TypeError` for a value it cannot apply: an `allowedOperationPattern` that is not a `RegExp` (text, or what JSON leaves of one), `blockedOperationPatterns` that are not a list of `RegExp`, a `maxOperationsPerSecond` that is not a finite number, and a `rapidEnumerationThreshold` or override that is not an integer of at least 1.
+
 ### Built-in Suspicious Patterns
 
 These patterns are detected automatically when `blockSuspiciousSequences` is enabled:
@@ -182,7 +184,7 @@ const enclave = new BrowserEnclave({
 });
 ```
 
-A call a pattern detects is refused: the script's `callTool` rejects with `Suspicious pattern detected: <description> [<id>]` and the handler is not called. A function-based pattern that throws refuses the call as well. Both kinds are off when `blockSuspiciousSequences` is `false`. The constructor throws a `TypeError` for an entry of `suspiciousPatterns` without a `detect` function.
+A call a pattern detects is refused: the script's `callTool` rejects with `Suspicious pattern detected: <description> [<id>]` and the handler is not called. A pattern that throws refuses the call as well; for a `detectBody` the message is then `Suspicious pattern detector failed: <description> [<id>]`. Both kinds are off when `blockSuspiciousSequences` is `false`. The constructor throws a `TypeError` for an entry of `suspiciousPatterns` without a `detect` function and for an entry of `customSerializablePatterns` without a `detectBody`.
 
 ## Custom Globals
 

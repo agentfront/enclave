@@ -9,23 +9,31 @@
 // Each global here is a frozen stand-in that has only the members listed below, each of them a
 // function that returns data and changes nothing but data the script owns.
 
-import { notIterableText, valueText } from './error-text';
+import { notAnEntryText, notIterableText, valueText } from './error-text';
 import {
+  addsMember,
   arrayLikeItems,
   assertArrayTextWithinLimit,
   assertStorable,
+  callsArgument,
   chargedBeforeCall,
+  chargedItems,
   checkArrayWrite,
   convertsArguments,
   convertsBeforeCall,
   createScriptError,
+  handsOutPairs,
   isBlockedKey,
   isScriptData,
   isScriptError,
   libraryMethod,
+  makesPairs,
   mapsItems,
   MAX_ARRAY_LENGTH,
   MAX_JOIN_LENGTH,
+  MEMBER_BYTES,
+  nameBytes,
+  PAIR_BYTES,
   takesArraysAsData,
 } from './interpreter';
 import { COLLECTION_ENTRY_BYTES } from '../memory-tracker';
@@ -202,81 +210,92 @@ chargedBeforeCall(SafeJSON['parse'] as object, (args) => parsedJsonCost(String(a
 takesArraysAsData(SafeJSON['stringify'] as object);
 
 // ── Object ───────────────────────────────────────────────────────────────────
-const SafeObject = frozenRecord({
-  keys: (value: unknown): string[] => dataKeys(value),
-  values: (value: unknown): unknown[] => dataKeys(value).map((key) => (value as Record<string, unknown>)[key]),
-  entries: (value: unknown): Array<[string, unknown]> =>
-    dataKeys(value).map((key) => [key, (value as Record<string, unknown>)[key]]),
-  fromEntries(entries: unknown): Record<string, unknown> {
-    const result: Record<string, unknown> = {};
-    let count = 0;
-    if (entries === null || entries === undefined) throw new TypeError('undefined is not iterable');
-    for (const entry of entries as Iterable<unknown>) {
-      if (++count > MAX_ARRAY_LENGTH) tooLong();
-      if (entry === null || typeof entry !== 'object') {
-        throw new TypeError(`Iterator value ${String(entry)} is not an entry object`);
+/**
+ * `Object` for one interpreter. An array it returns is charged by the interpreter, as what every
+ * built-in returns is; the members and the pairs made here are charged as they are made.
+ */
+function objectFacade(charge: (bytes: number) => void): Record<string, unknown> {
+  const facade = frozenRecord({
+    keys: (value: unknown): string[] => dataKeys(value),
+    values: (value: unknown): unknown[] => dataKeys(value).map((key) => (value as Record<string, unknown>)[key]),
+    entries(value: unknown): Array<[string, unknown]> {
+      const keys = dataKeys(value);
+      charge(keys.length * PAIR_BYTES);
+      return keys.map((key) => [key, (value as Record<string, unknown>)[key]]);
+    },
+    fromEntries(entries: unknown): Record<string, unknown> {
+      const result: Record<string, unknown> = {};
+      let count = 0;
+      if (entries === null || entries === undefined) throw new TypeError('undefined is not iterable');
+      for (const entry of entries as Iterable<unknown>) {
+        if (++count > MAX_ARRAY_LENGTH) tooLong();
+        if (entry === null || typeof entry !== 'object') throw new TypeError(notAnEntryText(entry));
+        assertArrayTextWithinLimit((entry as Record<number, unknown>)[0]);
+        const key = String((entry as Record<number, unknown>)[0]);
+        if (isBlockedKey(key)) continue;
+        charge(nameBytes((entry as Record<number, unknown>)[0], key));
+        const value = (entry as Record<number, unknown>)[1];
+        assertStorable(result, key, value);
+        if (addsMember(result, key)) charge(MEMBER_BYTES);
+        result[key] = value;
       }
-      assertArrayTextWithinLimit((entry as Record<number, unknown>)[0]);
-      const key = String((entry as Record<number, unknown>)[0]);
-      if (isBlockedKey(key)) continue;
-      const value = (entry as Record<number, unknown>)[1];
-      assertStorable(result, key, value);
-      result[key] = value;
-    }
-    return result;
-  },
-  assign(target: unknown, ...sources: unknown[]): unknown {
-    // Only data the script owns is written to; a global, a function or a date is not.
-    if (target === null || target === undefined) throw new TypeError('Cannot convert undefined or null to object');
-    if (!isScriptData(target) || Object.isFrozen(target)) {
-      throw new TypeError('Object.assign needs an object or array the script created as its target');
-    }
-    // Every write is checked before any is made: a write that is refused leaves the target as it
-    // was. (What the call writes is charged when it returns; a call that throws halfway would
-    // leave a growth behind that nothing charged.) Two passes over the sources, so that nothing is
-    // held for each member: the first checks each write (an array's length followed across them)
-    // and keeps only the lengths it converted, at most one per source; the second makes the writes,
-    // reading each source again, so a source that is the target itself sees the writes before it,
-    // as in the language. Script data has no getters, so a second read gives what the first did.
-    const targetIsArray = Array.isArray(target);
-    const lengths: unknown[] = [];
-    let length = targetIsArray ? (target as unknown[]).length : 0;
-    for (const source of sources) {
-      if (source === null || source === undefined) continue;
-      for (const key of dataKeys(source)) {
-        const value = (source as Record<string, unknown>)[key];
-        assertStorable(target, key, value);
-        // An index or a length is held to the longest array a script may make, as in an assignment
-        if (targetIsArray) {
-          const checked = checkArrayWrite(target as unknown[], key, value, length);
-          length = checked.length;
-          if (key === 'length') lengths.push(checked.value);
+      return result;
+    },
+    assign(target: unknown, ...sources: unknown[]): unknown {
+      // Only data the script owns is written to; a global, a function or a date is not.
+      if (target === null || target === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      if (!isScriptData(target) || Object.isFrozen(target)) {
+        throw new TypeError('Object.assign needs an object or array the script created as its target');
+      }
+      // Every write is checked before any is made: a write that is refused leaves the target as it
+      // was. (A new member is charged as it is written, and a refused charge ends the run; an array
+      // is charged when the call returns, so a call that throws halfway would leave a growth behind
+      // that nothing charged.) Two passes over the sources, so that nothing is held for each
+      // member: the first checks each write (an array's length followed across them) and keeps only
+      // the lengths it converted, at most one per source; the second makes the writes, reading each
+      // source again, so a source that is the target itself sees the writes before it, as in the
+      // language. Script data has no getters, so a second read gives what the first did.
+      const targetIsArray = Array.isArray(target);
+      const lengths: unknown[] = [];
+      let length = targetIsArray ? (target as unknown[]).length : 0;
+      for (const source of sources) {
+        if (source === null || source === undefined) continue;
+        for (const key of dataKeys(source)) {
+          const value = (source as Record<string, unknown>)[key];
+          assertStorable(target, key, value);
+          // An index or a length is held to the longest array a script may make, as in an assignment
+          if (targetIsArray) {
+            const checked = checkArrayWrite(target as unknown[], key, value, length);
+            length = checked.length;
+            if (key === 'length') lengths.push(checked.value);
+          }
         }
       }
-    }
-    let nextLength = 0;
-    for (const source of sources) {
-      if (source === null || source === undefined) continue;
-      for (const key of dataKeys(source)) {
-        (target as Record<string, unknown>)[key] =
-          targetIsArray && key === 'length' ? lengths[nextLength++] : (source as Record<string, unknown>)[key];
+      let nextLength = 0;
+      for (const source of sources) {
+        if (source === null || source === undefined) continue;
+        for (const key of dataKeys(source)) {
+          if (addsMember(target as object, key)) charge(MEMBER_BYTES);
+          (target as Record<string, unknown>)[key] =
+            targetIsArray && key === 'length' ? lengths[nextLength++] : (source as Record<string, unknown>)[key];
+        }
       }
-    }
-    return target;
-  },
-  freeze: (value: unknown): unknown => (isScriptData(value) ? Object.freeze(value) : value),
-  isFrozen: (value: unknown): boolean => Object.isFrozen(value),
-  is: (left: unknown, right: unknown): boolean => Object.is(left, right),
-  hasOwn(value: unknown, key: unknown): boolean {
-    assertArrayTextWithinLimit(key);
-    const name = String(key);
-    return !isBlockedKey(name) && Object.prototype.hasOwnProperty.call(Object(value), name);
-  },
-});
-
-// Arrays are data to every member of `Object` (a key that is an array is measured where it is
-// converted, above).
-for (const key of Object.keys(SafeObject)) takesArraysAsData(SafeObject[key] as object);
+      return target;
+    },
+    freeze: (value: unknown): unknown => (isScriptData(value) ? Object.freeze(value) : value),
+    isFrozen: (value: unknown): boolean => Object.isFrozen(value),
+    is: (left: unknown, right: unknown): boolean => Object.is(left, right),
+    hasOwn(value: unknown, key: unknown): boolean {
+      assertArrayTextWithinLimit(key);
+      const name = String(key);
+      return !isBlockedKey(name) && Object.prototype.hasOwnProperty.call(Object(value), name);
+    },
+  });
+  // Arrays are data to every member of `Object` (a key that is an array is measured where it is
+  // converted, above).
+  for (const key of Object.keys(facade)) takesArraysAsData(facade[key] as object);
+  return facade;
+}
 
 // ── Array ────────────────────────────────────────────────────────────────────
 function makeArray(args: unknown[]): unknown[] {
@@ -427,7 +446,7 @@ const SAFE_ERRORS: ReadonlyArray<[string, ErrorType]> = ERROR_TYPES.map((name) =
 
 // ── Set and Map ──────────────────────────────────────────────────────────────
 
-/** What the Set and Map of one execution charge their new entries to and call a callback through. */
+/** What the Set and Map of one execution charge their new entries to and call a callback through; `Object` charges to it too. */
 export interface CollectionRuntime {
   charge(bytes: number): void;
   call(fn: unknown, args: unknown[]): unknown;
@@ -503,17 +522,21 @@ function collectionType(
   const methods: Record<string, unknown> = {
     [growName]: libraryMethod(takesArraysAsData(grow)),
     toJSON: libraryMethod(function toJSON(this: Collection): unknown[] {
-      return jsonFormOf(this, Reflect.apply(iterate, this, []));
+      const items = Reflect.apply(iterate, this, []);
+      return jsonFormOf(this, chargedItems(makesPairs(this) ? handsOutPairs(items) : items, runtime.charge));
     }),
-    forEach: libraryMethod(async function forEach(this: Collection, callback: unknown): Promise<undefined> {
-      if (typeof callback !== 'function') {
-        throw new TypeError(`The callback of ${name}.forEach is not a function`);
-      }
-      for (const [key, value] of Reflect.apply(entries, this, [])) {
-        await runtime.call(callback, [value, key, this]);
-      }
-      return undefined;
-    }),
+    forEach: callsArgument(
+      libraryMethod(async function forEach(this: Collection, callback: unknown): Promise<undefined> {
+        if (typeof callback !== 'function') {
+          throw new TypeError(`The callback of ${name}.forEach is not a function`);
+        }
+        for (const [key, value] of Reflect.apply(entries, this, [])) {
+          await runtime.call(callback, [value, key, this]);
+        }
+        return undefined;
+      }),
+      0,
+    ),
   };
   for (const reader of readerNames) {
     methods[reader] = builtInPrototype[reader];
@@ -533,7 +556,13 @@ function collectionType(
   COLLECTION_PROTOTYPES.add(prototype);
   return {
     facade: takesArraysAsData(Object.freeze(facade)),
-    make: (args) => Reflect.construct(BuiltIn, args[0] === undefined || args[0] === null ? [] : [args[0]], facade),
+    // A Set keeps the pairs it is given, a Map takes them apart
+    make: ([items]) =>
+      Reflect.construct(
+        BuiltIn,
+        items === undefined || items === null ? [] : [growName === 'add' ? chargedItems(items, runtime.charge) : items],
+        facade,
+      ),
     isInstance: (value) => typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === prototype,
   };
 }
@@ -558,10 +587,10 @@ function mapType(runtime: CollectionRuntime): CollectionType {
   return collectionType(Map, 'Map', MAP_READERS, 'set', set, runtime);
 }
 
+/** The standard globals that are the same for every interpreter */
 const SAFE_GLOBALS: Readonly<Record<string, unknown>> = Object.freeze({
   Math: SafeMath,
   JSON: SafeJSON,
-  Object: SafeObject,
   Array: SafeArray,
   String: SafeString,
   Number: SafeNumber,
@@ -658,21 +687,24 @@ for (const name of Object.keys(MATH_PARAMETERS)) {
 
 /**
  * The standard globals for one interpreter. The values are shared between interpreters: all of
- * them are frozen and none of them keeps state, except `Set` and `Map`, made for `runtime`.
+ * them are frozen and none of them keeps state, except `Set`, `Map` and `Object`, made for `runtime`.
  *
- * @param runtime The execution the Set and Map charge and call through; without one they hold nothing
+ * @param runtime The execution the Set and Map charge and call through, and `Object` charges to;
+ *   without one a Set or Map holds nothing, and what `Object` makes is not counted
  */
 export function createSafeGlobals(runtime: CollectionRuntime = NOT_RUNNING, host: HostClock = {}): SafeGlobals {
   const collections: Array<[string, CollectionType]> = [
     ['Set', setType(runtime)],
     ['Map', mapType(runtime)],
   ];
+  const object = objectFacade(runtime === NOT_RUNNING ? () => undefined : runtime.charge);
   const date = host.clock ? hostDate(host.clock) : undefined;
   const types: Array<[string, CollectionType]> = [...SAFE_ERRORS, ...collections];
   if (date) types.push(['Date', date]);
   return {
     globals: {
       ...SAFE_GLOBALS,
+      Object: object,
       ...(host.random ? { Math: hostMath(host.random) } : {}),
       ...(date ? { Date: date.facade } : {}),
       ...Object.fromEntries(collections.map(([name, type]) => [name, type.facade])),
@@ -686,7 +718,7 @@ export function createSafeGlobals(runtime: CollectionRuntime = NOT_RUNNING, host
     instanceChecks: new Map<unknown, (value: unknown) => boolean>([
       [SafeDate, (value) => value instanceof Date],
       [SafeArray, (value) => Array.isArray(value)],
-      [SafeObject, (value) => (typeof value === 'object' && value !== null) || typeof value === 'function'],
+      [object, (value) => (typeof value === 'object' && value !== null) || typeof value === 'function'],
       ...types.map(([, type]): [unknown, (value: unknown) => boolean] => [type.facade, type.isInstance]),
     ]),
   };

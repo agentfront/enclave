@@ -79,6 +79,20 @@ const UNIMPLEMENTED_OPTION_HINTS: Readonly<Record<string, string>> = {
   reconnect: 'Use `autoReconnect`, `maxReconnectAttempts` and `reconnectDelay`.',
 };
 
+/** The statuses `fetch` follows as a redirect. */
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/** The server answered with a redirect. Asking again gives the same answer. */
+class RedirectError extends EnclaveClientError {
+  constructor() {
+    super(
+      'SESSION_ERROR',
+      'The server answered with a redirect, which this client does not follow. ' +
+        'Set `baseUrl` to the address the server is reached at',
+    );
+  }
+}
+
 /**
  * One connection of a session: the request that opened it and the stream it carries.
  */
@@ -378,7 +392,7 @@ export class EnclaveClient {
 
     try {
       return await this.withDeadline('Getting the session', async (signal) => {
-        const response = await this.config.fetch(url, {
+        const response = await this.request(url, {
           method: 'GET',
           headers: this.buildHeaders(),
           signal,
@@ -472,7 +486,7 @@ export class EnclaveClient {
 
     try {
       await this.withDeadline('Stopping the session', async (signal) => {
-        const response = await this.config.fetch(url, {
+        const response = await this.request(url, {
           method: 'DELETE',
           headers: this.sessionHeaders(session),
           signal,
@@ -519,7 +533,7 @@ export class EnclaveClient {
       session.creating = true;
       let response: Response;
       try {
-        response = await this.config.fetch(url, {
+        response = await this.request(url, {
           method: 'POST',
           headers: {
             ...this.sessionHeaders(session),
@@ -560,7 +574,7 @@ export class EnclaveClient {
     const query = session.lastSequence >= 0 ? `?fromSeq=${session.lastSequence + 1}` : '';
 
     await this.runConnection(session, async (signal) => {
-      const response = await this.config.fetch(`${url}${query}`, {
+      const response = await this.request(`${url}${query}`, {
         method: 'GET',
         headers: {
           ...this.buildHeaders(),
@@ -682,6 +696,11 @@ export class EnclaveClient {
     if (!this.isCurrent(session, connection)) return;
 
     this.closeConnection(session);
+
+    if (error instanceof RedirectError) {
+      this.failSession(session, error);
+      return;
+    }
 
     if (error instanceof NdjsonLineTooLongError) {
       // The same event would come again on a replay
@@ -903,6 +922,20 @@ export class EnclaveClient {
         },
       );
     });
+  }
+
+  /**
+   * Send a request to the server at `baseUrl`. An answer that is a redirect is an error, the same
+   * one everywhere: a browser gives an opaque answer that does not say where it points to
+   * (`type: 'opaqueredirect'`), other runtimes give the answer itself.
+   */
+  private async request(url: string, init: RequestInit): Promise<Response> {
+    const response = await this.config.fetch(url, { ...init, redirect: 'manual' });
+    if (response.type === 'opaqueredirect' || REDIRECT_STATUSES.has(response.status)) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new RedirectError();
+    }
+    return response;
   }
 
   /**

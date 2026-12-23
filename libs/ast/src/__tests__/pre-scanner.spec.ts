@@ -228,6 +228,21 @@ describe('PreScanner', () => {
         expect(issues).toHaveLength(warnings);
       });
     });
+
+    describe('slashes next to a literal', () => {
+      const literals = (code: string) => new PreScanner({ preset: 'standard' }).scan(code).stats.regexCount;
+
+      it.each([
+        ['a line that ends inside a character class', 'a = /[;\nb = /c/;', 1],
+        ['a line that ends after an escape', 'a = /\\/\nb = /c/;', 1],
+        ['a class that is closed further on', 'a = /[/]b/; c = /d/;', 2],
+        ['a slash that is escaped', 'a = /\\/b/; c = /d/;', 2],
+        ['a class that is left open, in the same line', 'a = /[; b = /c/;', 1],
+        ['a class that the source ends in', 'a = /[b/', 1],
+      ])('finds the literals next to %s', (_what, code, count) => {
+        expect(literals(code)).toBe(count);
+      });
+    });
   });
 
   describe('Stats Collection', () => {

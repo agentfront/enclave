@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types as nodeTypes } from 'node:util';
+import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
 import { build, type Metafile } from 'esbuild';
 import * as ts from 'typescript';
@@ -319,6 +320,22 @@ describe('the browser variants of Node.js-only modules', () => {
     ['an object with a Date prototype', Object.create(Date.prototype)],
     ['an object faking a toStringTag', { [Symbol.toStringTag]: 'Map' }],
     ['a Proxy of a Map', new Proxy(new Map(), {})],
+    ['an Error', new TypeError('failed')],
+    ['an Error of another realm', runInNewContext(`new TypeError('failed')`)],
+    [
+      'an Error with a toStringTag of its own',
+      Object.defineProperty(new Error('failed'), Symbol.toStringTag, { value: 'Failure' }),
+    ],
+    ['an object with an Error prototype', Object.create(Error.prototype)],
+    ['an object with a text member named stack', { stack: 'text' }],
+    [
+      'an object whose toStringTag throws',
+      {
+        get [Symbol.toStringTag]() {
+          throw new Error('refused');
+        },
+      },
+    ],
   ];
   const brands = Object.keys(browserTypes).filter((brand) => brand !== 'isProxy') as Array<
     Exclude<keyof typeof browserTypes, 'isProxy'>
@@ -327,6 +344,21 @@ describe('the browser variants of Node.js-only modules', () => {
   it.each(values)('tell %s apart as node:util types does', (_name, value) => {
     for (const brand of brands) {
       expect([brand, browserTypes[brand](value)]).toEqual([brand, nodeTypes[brand](value)]);
+    }
+  });
+
+  it('tell an Error apart where the runtime has no Error.isError', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(Error, 'isError');
+    Reflect.deleteProperty(Error, 'isError');
+    try {
+      jest.isolateModules(() => {
+        const { types } = require('../value-brands.browser') as { types: typeof browserTypes };
+        for (const [name, value] of values) {
+          expect([name, types.isNativeError(value)]).toEqual([name, nodeTypes.isNativeError(value)]);
+        }
+      });
+    } finally {
+      if (descriptor) Object.defineProperty(Error, 'isError', descriptor);
     }
   });
 

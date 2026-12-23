@@ -257,6 +257,7 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
       toolNamespaces: config.toolNamespaces,
       realmGlobalAllowlist: config.realmGlobalAllowlist,
       freezeBuiltinPrototypes: config.freezeBuiltinPrototypes === true,
+      setsArrayConstructor: config.setsArrayConstructor === true,
       referenceConfig: config.referenceConfig,
       replayedCalls: config.replayedCalls,
       replayedCallsResumeAtMs: config.replayedCallsResumeAtMs,

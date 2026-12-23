@@ -11,6 +11,8 @@
  * @packageDocumentation
  */
 
+import { types } from './value-brands';
+
 /**
  * Options for value sanitization
  */
@@ -40,9 +42,9 @@ export interface SanitizeOptions {
   allowErrors?: boolean;
 
   /**
-   * Returns the object to check for a Date, Map, Set or RegExp in place of a wrapper around it
-   * (the single VM's secure proxy, which has no internal slots). Only builtins are read from the
-   * unwrapped object; everything else is still read through `value`.
+   * Returns the object to check for a Date, Error, Map, Set or RegExp in place of a wrapper around
+   * it (the single VM's secure proxy, which has no internal slots). Only builtins are read from
+   * the unwrapped object; everything else is still read through `value`.
    */
   unwrap?: (value: object) => object;
 
@@ -139,6 +141,24 @@ function regExpToString(value: object): string {
 function isPlainObject(value: object): boolean {
   const prototype = ObjectGetPrototypeOf(value);
   return prototype === null || ObjectGetPrototypeOf(prototype) === null;
+}
+
+/**
+ * Whether `value` is an error, of this realm or another one: `instanceof` does not recognize an
+ * error made in another realm (`node:vm`, a test runner, a frame).
+ */
+function isError(value: object, inspected: object): boolean {
+  return value instanceof Error || types.isNativeError(inspected);
+}
+
+/**
+ * What an error is copied as: its name and message, never its stack or what else it carries.
+ * Only texts are taken: a name or message that is something else is left out.
+ */
+function errorTexts(value: object): { name: string; message: string } {
+  const name = readProperty(value, 'name');
+  const message = readProperty(value, 'message');
+  return { name: typeof name === 'string' ? name : 'Error', message: typeof message === 'string' ? message : '' };
 }
 
 /**
@@ -328,23 +348,10 @@ function sanitizeObjectValue(
     return ReflectApply(DateProtoToISOString, inspected, []) as string;
   }
 
-  // Handle Error objects
-  if (value instanceof Error) {
-    // Read via Reflect.get and coerce to strings so a hostile getter cannot smuggle a
-    // non-string (e.g. an unsanitized object) into the output.
-    const rawName = ReflectGet(value, 'name');
-    const rawMessage = ReflectGet(value, 'message');
-    const name = typeof rawName === 'string' ? rawName : 'Error';
-    const message = typeof rawMessage === 'string' ? rawMessage : '';
-    if (allowErrors) {
-      // Convert to plain object with safe properties only
-      return {
-        name,
-        message,
-        // Do NOT include stack trace - could leak host information
-      };
-    }
-    return { error: message };
+  // Handle Error objects, including another realm's
+  if (isError(value, inspected)) {
+    const texts = errorTexts(value);
+    return allowErrors ? texts : { error: texts.message };
   }
 
   // Handle RegExp objects (convert to their /source/flags string)
@@ -536,7 +543,7 @@ function estimateStringSize(str: string): number {
  * @param depth Current recursion depth (internal)
  * @param maxDepth Maximum recursion depth (default 2000 to handle deep structures)
  * @param currentPath Set tracking the current ancestor path (for circular detection only)
- * @param mapsAsEntries Count a Map as the array of its `[key, value]` pairs (see SanitizeOptions)
+ * @param options How a Map is counted, and what a wrapper stands for (see SanitizeOptions)
  * @returns Estimated serialized size in bytes
  * @throws Error if estimated size exceeds maxBytes or depth limit
  */
@@ -546,7 +553,7 @@ export function estimateSerializedSize(
   depth = 0,
   maxDepth = 2000,
   currentPath: Set<object> = new Set(),
-  mapsAsEntries = false,
+  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap'> = {},
 ): number {
   // SECURITY: `value` is what the script returned, BEFORE it is sanitized: it may be an object of
   // another realm, or a script-made Proxy. This walk therefore follows the same discipline as
@@ -627,7 +634,7 @@ export function estimateSerializedSize(
           depth + 1,
           maxDepth,
           currentPath,
-          mapsAsEntries,
+          options,
         );
         // JSON.stringify turns undefined/function/symbol array elements into null (4 bytes)
         if (elementSize === 0) elementSize = 4;
@@ -658,67 +665,13 @@ export function estimateSerializedSize(
       return CIRCULAR_MARKER_BYTES;
     }
 
-    // Handle special objects. Only values that are not plain objects pay for the brand checks.
-    if (!isPlainObject(object)) {
-      if (hasBrand(DateProtoGetTime, object)) {
-        return 26; // ISO date string with quotes: "2024-01-01T00:00:00.000Z"
-      }
-      if (hasBrand(RegExpProtoSourceGetter, object)) {
-        // "{}" to JSON.stringify; sanitizeValue makes it the text `/source/flags`. The larger one.
-        return estimateStringSize(regExpToString(object));
-      }
-      // sanitizeValue copies a Map into an object of its string keys and a Set into an array of
-      // its items; neither has own keys, so the walk below would count each as "{}".
-      const isMap = hasBrand(MapProtoSizeGetter, object);
-      if (isMap || hasBrand(SetProtoSizeGetter, object)) {
-        currentPath.add(object);
-        try {
-          let size = 2; // braces or brackets
-          let first = true;
-          const add = (bytes: number): void => {
-            size += bytes;
-            if (maxBytes > 0 && size > maxBytes) {
-              throw new Error(
-                `${isMap ? 'Map' : 'Set'} serialization would exceed limit: estimated ${size}+ > ${maxBytes} bytes. ` +
-                  `This often indicates repeated references to large strings that expand during JSON serialization.`,
-              );
-            }
-          };
-          const estimateMember = (member: unknown, levels: number): number =>
-            estimateSerializedSize(member, maxBytes, depth + levels, maxDepth, currentPath, mapsAsEntries);
-          if (isMap && mapsAsEntries) {
-            const entries = ReflectApply(MapProtoEntries, object, []) as IterableIterator<[unknown, unknown]>;
-            for (const [key, entryValue] of entries) {
-              if (!first) size += 1; // comma
-              first = false;
-              // [key,value], where undefined, a function or a symbol is null
-              add(3);
-              add(estimateMember(key, 2) || 4);
-              add(estimateMember(entryValue, 2) || 4);
-            }
-          } else if (isMap) {
-            const entries = ReflectApply(MapProtoEntries, object, []) as IterableIterator<[unknown, unknown]>;
-            for (const [key, entryValue] of entries) {
-              if (typeof key !== 'string' || DANGEROUS_KEYS.has(key)) continue;
-              if (!first) size += 1; // comma
-              first = false;
-              add(estimateStringSize(key) + 1); // "key":
-              add(estimateMember(entryValue, 1));
-            }
-          } else {
-            const items = ReflectApply(SetProtoValues, object, []) as IterableIterator<unknown>;
-            for (const item of items) {
-              if (!first) size += 1; // comma
-              first = false;
-              // undefined, a function or a symbol becomes null in an array (4 bytes)
-              add(estimateMember(item, 1) || 4);
-            }
-          }
-          return size;
-        } finally {
-          currentPath.delete(object);
-        }
-      }
+    // Builtins are recognized the way sanitizeValue recognizes them, also behind a wrapper
+    const inspected = options.unwrap ? options.unwrap(object) : object;
+
+    // Only values that are not plain objects pay for the brand checks
+    if (!isPlainObject(inspected)) {
+      const builtinSize = estimateBuiltinSize(object, inspected, maxBytes, depth, maxDepth, currentPath, options);
+      if (builtinSize !== undefined) return builtinSize;
     }
 
     // Add to current path for descendant checks
@@ -748,7 +701,7 @@ export function estimateSerializedSize(
         size += estimateStringSize(key) + 1; // "key":
 
         // Value
-        size += estimateSerializedSize(propValue, maxBytes, depth + 1, maxDepth, currentPath, mapsAsEntries);
+        size += estimateSerializedSize(propValue, maxBytes, depth + 1, maxDepth, currentPath, options);
 
         // Check limit incrementally to fail fast
         if (maxBytes > 0 && size > maxBytes) {
@@ -758,7 +711,11 @@ export function estimateSerializedSize(
           );
         }
       }
-      return size;
+      // An error is its own members to JSON.stringify; sanitizeValue makes it its name and message.
+      // The larger one.
+      return isError(object, inspected)
+        ? Math.max(size, estimateSerializedSize(errorTexts(object), maxBytes, depth, maxDepth, currentPath))
+        : size;
     } finally {
       // Remove from current path (we're done with this branch), also when the limit was hit
       currentPath.delete(object);
@@ -766,6 +723,69 @@ export function estimateSerializedSize(
   }
 
   return 0;
+}
+
+/**
+ * The part of {@link estimateSerializedSize} for a Date, RegExp, Map or Set (`inspected`, which is
+ * `value` or what `value` wraps), undefined for any other object. Apart, so that a level of plain
+ * objects or arrays takes little of the stack.
+ */
+function estimateBuiltinSize(
+  value: object,
+  inspected: object,
+  maxBytes: number,
+  depth: number,
+  maxDepth: number,
+  currentPath: Set<object>,
+  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap'>,
+): number | undefined {
+  if (hasBrand(DateProtoGetTime, inspected)) {
+    return 26; // ISO date string with quotes: "2024-01-01T00:00:00.000Z"
+  }
+  if (hasBrand(RegExpProtoSourceGetter, inspected)) {
+    // "{}" to JSON.stringify; sanitizeValue makes it the text `/source/flags`. The larger one.
+    return estimateStringSize(regExpToString(inspected));
+  }
+  // sanitizeValue copies a Map into an object of its string keys, or into the array of its pairs,
+  // and a Set into an array of its items; neither has own keys to walk.
+  const isMap = hasBrand(MapProtoSizeGetter, inspected);
+  if (!isMap && !hasBrand(SetProtoSizeGetter, inspected)) return undefined;
+
+  currentPath.add(value);
+  try {
+    const members = ReflectApply(isMap ? MapProtoEntries : SetProtoValues, inspected, []) as IterableIterator<unknown>;
+    // The members of a pair are one level below the pair
+    const memberDepth = depth + (isMap && options.mapsAsEntries ? 2 : 1);
+    let size = 2; // braces or brackets
+    for (const member of members) {
+      // An undefined, function or symbol becomes null in an array (4 bytes)
+      if (!isMap) {
+        size += estimateSerializedSize(member, maxBytes, memberDepth, maxDepth, currentPath, options) || 4;
+      } else if (options.mapsAsEntries) {
+        // [key,value]
+        size +=
+          estimateSerializedSize((member as unknown[])[0], maxBytes, memberDepth, maxDepth, currentPath, options) || 4;
+        size +=
+          estimateSerializedSize((member as unknown[])[1], maxBytes, memberDepth, maxDepth, currentPath, options) || 4;
+        size += 3;
+      } else {
+        const key = (member as unknown[])[0];
+        if (typeof key !== 'string' || DANGEROUS_KEYS.has(key)) continue;
+        size += estimateStringSize(key) + 1; // "key":
+        size += estimateSerializedSize((member as unknown[])[1], maxBytes, memberDepth, maxDepth, currentPath, options);
+      }
+      if (maxBytes > 0 && size > maxBytes) {
+        throw new Error(
+          `${isMap ? 'Map' : 'Set'} serialization would exceed limit: estimated ${size}+ > ${maxBytes} bytes. ` +
+            `This often indicates repeated references to large strings that expand during JSON serialization.`,
+        );
+      }
+      size += 1; // comma
+    }
+    return size > 2 ? size - 1 : size; // no comma after the last one
+  } finally {
+    currentPath.delete(value);
+  }
 }
 
 /**
@@ -785,16 +805,16 @@ function readProperty(target: object, key: string | number): unknown {
  *
  * @param value Value to check
  * @param maxBytes Maximum allowed serialized bytes
- * @param options How a Map is counted (see SanitizeOptions)
+ * @param options How a Map is counted, and what a wrapper stands for (see SanitizeOptions)
  * @returns Object with ok status and estimated size or error message
  */
 export function checkSerializedSize(
   value: unknown,
   maxBytes: number,
-  options: Pick<SanitizeOptions, 'mapsAsEntries'> = {},
+  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap'> = {},
 ): { ok: true; estimatedBytes: number } | { ok: false; error: string } {
   try {
-    const estimatedBytes = estimateSerializedSize(value, maxBytes, 0, undefined, undefined, options.mapsAsEntries);
+    const estimatedBytes = estimateSerializedSize(value, maxBytes, 0, undefined, undefined, options);
     return { ok: true, estimatedBytes };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Unknown error' };

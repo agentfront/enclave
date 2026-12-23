@@ -55,7 +55,7 @@ const client = new EnclaveClient({
 
 | Option                 | Type                     | Default        | Meaning                                                                                                                                                                                                                            |
 | ---------------------- | ------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `baseUrl`              | `string`                 | Required       | Base URL of the broker's routes (a trailing `/` is removed)                                                                                                                                                                        |
+| `baseUrl`              | `string`                 | Required       | Base URL of the broker's routes (a trailing `/` is removed). The address the broker is reached at: the client does not follow redirects                                                                                            |
 | `headers`              | `Record<string, string>` | none           | Headers sent with every request                                                                                                                                                                                                    |
 | `timeout`              | `number`                 | `60000`        | How long the client waits for the server, in milliseconds: for the answer to a request, and for the next event on an open stream (there, never less than two heartbeat intervals). When it runs out the connection counts as lost. |
 | `autoReconnect`        | `boolean`                | `true`         | Reconnect when the connection is lost                                                                                                                                                                                              |
@@ -204,14 +204,14 @@ try {
 
 `error.code` is one of the client's codes, or the code that the broker sent with the end of the session:
 
-| Code               | Meaning                                                                                                            |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `CANCELLED`        | The session was cancelled with `cancel()`, `cancelSession()` or the `signal`                                       |
-| `TIMEOUT`          | The broker did not answer, or sent no event, within the time the client waits                                      |
-| `NETWORK_ERROR`    | A request failed, or the stream ended before the session was complete                                              |
-| `PARSE_ERROR`      | The answer cannot be read: an event longer than `maxEventLength`, an encrypted event, or a response without a body |
-| `SESSION_ERROR`    | The broker refused to start the session, the session id is not valid, or the id is already running on this client  |
-| `RECONNECT_FAILED` | The broker refused a reconnection                                                                                  |
+| Code               | Meaning                                                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CANCELLED`        | The session was cancelled with `cancel()`, `cancelSession()` or the `signal`                                                                              |
+| `TIMEOUT`          | The broker did not answer, or sent no event, within the time the client waits                                                                             |
+| `NETWORK_ERROR`    | A request failed, or the stream ended before the session was complete                                                                                     |
+| `PARSE_ERROR`      | The answer cannot be read: an event longer than `maxEventLength`, an encrypted event, or a response without a body                                        |
+| `SESSION_ERROR`    | The broker refused to start the session, the session id is not valid, the id is already running on this client, or a request was answered with a redirect |
+| `RECONNECT_FAILED` | The broker refused a reconnection                                                                                                                         |
 
 ## Security notes
 

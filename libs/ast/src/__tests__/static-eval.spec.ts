@@ -432,6 +432,25 @@ describe('static evaluation of a property key', () => {
       expect(resolveStaticKey(ast, key)).toEqual(resolveStaticKey(ast, key));
       expect(resolveStaticKey(undefined, key)).toEqual({ names: ['alpha'], unresolved: false });
     });
+
+    it.each([
+      ['a choice between two lists', 'const all = flag ? first : second;'],
+      ['calls that return a list', 'const pass = (list) => list; const all = flag ? pass(first) : pass(second);'],
+      ['properties that hold a list', 'const all = { p: first, q: second }[flag];'],
+    ])('names what an element may be, in the order it is found: %s', (_what, statement) => {
+      const prelude = `const first = ['alpha', 'beta']; const second = ['beta', 'gamma']; ${statement}`;
+
+      expect(keyOf('all[index]', { variables: true, prelude })).toEqual({
+        names: ['alpha', 'beta', 'gamma'],
+        unresolved: false,
+      });
+    });
+
+    it('keeps what is stored into a list as often as it is stored', () => {
+      const prelude = `const list = ['a']; list.push('l'); list.push('l'); list.push('y');`;
+
+      expect(keyOf(`list.join('')`, { variables: true, prelude }).names).toContain('ally');
+    });
   });
 });
 

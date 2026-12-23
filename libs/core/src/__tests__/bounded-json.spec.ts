@@ -4,7 +4,7 @@
 
 import * as vm from 'vm';
 import { JsonTooLargeError, quotedJsonLength, stringifyWithin, textWithin } from '../bounded-json';
-import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
+import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
 
 const SAMPLES = [
   'plain',
@@ -95,6 +95,19 @@ describe.each([
   });
 });
 
+describe('utf8Length of a realm', () => {
+  const utf8Length = vm.runInNewContext(`${UTF8_LENGTH_SOURCE}(String.prototype.charCodeAt)`) as (
+    text: string,
+    limit: number,
+  ) => number;
+
+  it.each(SAMPLES)('counts the bytes of %j, and says that they are more than one byte less', (text) => {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    expect(utf8Length(text, bytes)).toBe(bytes);
+    expect(utf8Length(text, bytes - 1)).toBeGreaterThan(bytes - 1);
+  });
+});
+
 describe('the handler console', () => {
   /** A realm with the handler console, and the longest text its JSON.stringify returned */
   function createConsole(maxBytes: number) {
@@ -118,7 +131,10 @@ describe('the handler console', () => {
     return context;
   }
 
-  it.each(SAMPLES)('writes { [%j]: text } at its written length and refuses it one byte under', (text) => {
+  // Written with as many bytes as characters
+  const ASCII_SAMPLES = SAMPLES.filter((text) => /^[\x20-\x7e]*$/.test(JSON.stringify(text)));
+
+  it.each(ASCII_SAMPLES)('writes { [%j]: text } at its written length and refuses it one byte under', (text) => {
     const written = JSON.stringify({ [text]: text });
     const fits = createConsole(written.length);
     vm.runInContext(`console.log({ [${JSON.stringify(text)}]: ${JSON.stringify(text)} })`, fits);

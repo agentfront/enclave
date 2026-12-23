@@ -218,6 +218,12 @@ describe('StaticCallTargetRule', () => {
       const result2 = await validator.validate('callTool("users:anything", {});');
       expect(result2.valid).toBe(true);
     });
+
+    it('should allow every tool name without a list', async () => {
+      const validator = new JSAstValidator([new StaticCallTargetRule({ allowedToolNames: undefined })]);
+
+      expect((await validator.validate('callTool("users:list", {});')).valid).toBe(true);
+    });
   });
 
   describe('custom target functions', () => {

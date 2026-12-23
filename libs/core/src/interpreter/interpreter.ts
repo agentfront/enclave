@@ -167,8 +167,31 @@ const CLOCK_CHECK_STEPS = 256;
 /** How many steps a script gets to finish with what the host delivered, whatever the clock says */
 const DELIVERY_GRACE_STEPS = 10_000;
 
-/** What a copied variable of a scope is charged, as a property of an object is */
-const BINDING_BYTES = 16;
+/** What a slot of an array is charged */
+export const SLOT_BYTES = 8;
+
+/** What a member of an object is charged */
+export const MEMBER_BYTES = 16;
+
+/** What a `[key, value]` pair is charged: the slots of its array */
+export const PAIR_BYTES = 2 * SLOT_BYTES;
+
+/** What a function a script can hold is charged when it is made */
+const FUNCTION_BYTES = 32;
+
+/** What the variables of a call or a block are charged when a function first holds them: this, and each variable */
+const SCOPE_BYTES = 16;
+const VARIABLE_BYTES = 16;
+
+/** What a call holds until it returns, in the units above: this, its variables, and each level it is nested */
+const CALL_BYTES = 320;
+const LEVEL_BYTES = 80;
+
+/** The nodes that take a level: the parts of a program that can wait for something inside them */
+const LEVELS = /(?:Statement|Declaration|Expression|TemplateLiteral|Pattern)$/;
+
+/** What the unfinished calls of a run may hold together before they are charged */
+const UNCHARGED_CALL_BYTES = 16 * 1024;
 
 /**
  * What a built-in may work through for one step of the budget: chars it reads or compares, items
@@ -359,7 +382,47 @@ const RECEIVERS: Readonly<Record<ValueKind, { noun: string; accepts(receiver: un
  * (`for…of`, a spread, a destructuring), and whatever else an engine puts on its iterators
  * (methods that take a callback among them) is not on the list.
  */
-const ARRAY_ITERATOR_NEXT: unknown = (Object.getPrototypeOf([][Symbol.iterator]()) as { next?: unknown }).next;
+const ARRAY_ITERATOR_NEXT: unknown = nextOf([].values());
+
+/** `next` of every iterator a script can hold */
+const ITERATOR_NEXT_METHODS = new Set([ARRAY_ITERATOR_NEXT, nextOf(new Set().values()), nextOf(new Map().values())]);
+
+function nextOf(iterator: object): unknown {
+  return (Object.getPrototypeOf(iterator) as { next?: unknown }).next;
+}
+
+const MapProtoEntries: unknown = Map.prototype.entries;
+
+/** The methods whose iterator makes a `[key, value]` pair for each item */
+const PAIR_METHODS = new Set<unknown>([Array.prototype.entries, Set.prototype.entries, MapProtoEntries]);
+
+const PAIR_ITERATORS = new WeakSet<object>();
+
+/** Declare that `iterator` makes a `[key, value]` pair for each item, or hands on those another one makes. */
+export function handsOutPairs<T extends object>(iterator: T): T {
+  PAIR_ITERATORS.add(iterator);
+  return iterator;
+}
+
+/** Whether going through `iterable` makes a `[key, value]` pair for each item: a Map, or what `entries()` returns. */
+export function makesPairs(iterable: unknown): boolean {
+  if (typeof iterable !== 'object' || iterable === null) return false;
+  return (
+    PAIR_ITERATORS.has(iterable) || (iterable as { [Symbol.iterator]?: unknown })[Symbol.iterator] === MapProtoEntries
+  );
+}
+
+/** What `iterable` yields, for a consumer that keeps it: a pair that is made on the way is charged first. */
+export function chargedItems<T>(iterable: T, charge: (bytes: number) => void): T | Iterable<unknown> {
+  return makesPairs(iterable) ? chargedPairs(iterable as Iterable<unknown>, charge) : iterable;
+}
+
+function* chargedPairs(iterable: Iterable<unknown>, charge: (bytes: number) => void): Generator<unknown> {
+  for (const pair of iterable) {
+    charge(PAIR_BYTES);
+    yield pair;
+  }
+}
 
 /** Functions this library puts on a value it hands to a script, rather than under a global name */
 const LIBRARY_FUNCTIONS = new WeakSet<object>();
@@ -409,11 +472,26 @@ const ITEM_MAPPERS = new WeakSet<object>();
 /** Declare that the interpreter calls the second argument of `fn` itself, for each item `fn` returns. */
 export function mapsItems<F extends object>(fn: F): F {
   ITEM_MAPPERS.add(fn);
-  return fn;
+  return callsArgument(fn, 1);
 }
 
 /** The string methods that take a function for the replacement, as their second argument */
 const REPLACE_METHODS = new Set(['replace', 'replaceAll']);
+
+/** For the methods that call a function they are given and keep nothing of it: the place of that argument */
+const CALLBACK_PLACES = new WeakMap<object, number>();
+for (const [method, name] of ARRAY_METHODS) {
+  if (HIGHER_ORDER_ARRAY_METHODS.has(name)) callsArgument(method as object, 0);
+}
+for (const [method, name] of STRING_METHODS) {
+  if (REPLACE_METHODS.has(name)) callsArgument(method as object, 1);
+}
+
+/** Declare that `fn` calls its argument at `place` before it returns, and never holds it any longer. */
+export function callsArgument<F extends object>(fn: F, place: number): F {
+  CALLBACK_PLACES.set(fn, place);
+  return fn;
+}
 
 /** What each match holds until a text with replacements is put together */
 const MATCH_BYTES = 16;
@@ -659,6 +737,13 @@ export function isScriptError(value: unknown): boolean {
   return typeof value === 'object' && value !== null && SCRIPT_ERRORS.has(value);
 }
 
+/** What an error made by {@link createScriptError} is charged: its texts and its members. */
+function scriptErrorBytes(error: Readonly<Record<string, string>>): number {
+  let bytes = 0;
+  for (const key of Object.keys(error)) bytes += MEMBER_BYTES + error[key].length * 2;
+  return bytes;
+}
+
 /** The value of a `let` or `const` whose declaration has not run yet */
 const UNINITIALIZED = Symbol('uninitialized');
 
@@ -677,7 +762,8 @@ interface Slot {
 
 /** A lexical scope with a parent chain and per-binding const protection. */
 class Scope {
-  private readonly vars = new Map<string, Slot>();
+  /** Made for the first variable: many scopes have none */
+  private vars: Map<string, Slot> | undefined = undefined;
   /**
    * How many calls deep the code of this scope runs: 0 for the program, and for the body of a
    * function one more than where it was called from. A block inside has the depth around it.
@@ -690,7 +776,7 @@ class Scope {
    * holds it. A block inside has the name around it; a function inside does not.
    */
   accumulator: string | undefined;
-  /** Whether a function made in this scope or one inside it can read its variables later */
+  /** Whether a function made in this scope or one inside it can read its variables later: they are charged then */
   captured = false;
 
   constructor(
@@ -713,39 +799,43 @@ class Scope {
     return new Scope(this, depth);
   }
 
-  /** Mark this scope, and the scopes around it, as read by a function. */
+  /** Mark this scope, and the scopes around it, as held by a function, and charge the ones that were not. */
   capture(): void {
-    if (this.captured) return;
-    this.captured = true;
-    this.parent?.capture();
+    const bytes = this.hold();
+    if (bytes > 0) this.settle(bytes);
   }
 
-  /** How many variables this scope holds. */
-  get size(): number {
-    return this.vars.size;
+  private hold(): number {
+    if (this.captured) return 0;
+    this.captured = true;
+    return SCOPE_BYTES + (this.vars?.size ?? 0) * VARIABLE_BYTES + (this.parent?.hold() ?? 0);
+  }
+
+  private add(name: string, slot: Slot): void {
+    this.vars ??= new Map();
+    if (this.captured && !this.vars.has(name)) this.settle(VARIABLE_BYTES);
+    this.vars.set(name, slot);
   }
 
   /** A scope beside this one with a copy of its variables: the next pass of a `for (let …)` loop. */
   copy(): Scope {
     const scope = new Scope(this.parent);
     scope.accumulator = this.accumulator;
-    for (const [name, slot] of this.vars) {
-      scope.vars.set(name, { ...slot });
-    }
+    for (const [name, slot] of this.vars ?? []) scope.add(name, { ...slot });
     return scope;
   }
 
   declare(name: string, value: unknown, mutable: boolean): void {
-    this.vars.set(name, { value, mutable, owed: 0 });
+    this.add(name, { value, mutable, owed: 0 });
   }
 
   /** Reserve the names a block declares: until the declaration runs, using one is an error. */
   hoist(names: readonly string[]): void {
-    for (const name of names) this.vars.set(name, { value: UNINITIALIZED, mutable: true, owed: 0 });
+    for (const name of names) this.add(name, { value: UNINITIALIZED, mutable: true, owed: 0 });
   }
 
   has(name: string): boolean {
-    return this.vars.has(name) || (this.parent?.has(name) ?? false);
+    return (this.vars?.has(name) ?? false) || (this.parent?.has(name) ?? false);
   }
 
   /**
@@ -754,7 +844,7 @@ class Scope {
    * it): everything else reads through {@link get}.
    */
   slot(name: string): Slot | undefined {
-    return this.vars.get(name) ?? this.parent?.slot(name);
+    return this.vars?.get(name) ?? this.parent?.slot(name);
   }
 
   /** The variable as it is stored, which has to exist and to have a value. */
@@ -822,6 +912,165 @@ function lexicalNames(body: ESTree.Statement[]): readonly string[] {
     LEXICAL_NAMES.set(body, names);
   }
   return names;
+}
+
+/** The scope the statements of a block run in: one of their own when they declare something. */
+function blockScope(body: ESTree.Statement[], scope: Scope): Scope {
+  const declares = body.some(({ type }) => type === 'VariableDeclaration' || type === 'FunctionDeclaration');
+  return declares ? scope.child() : scope;
+}
+
+/** The arrow functions that were found to be called in place (see {@link calledInPlace}) */
+const CALLED_IN_PLACE = new WeakSet<ESTree.Node>();
+
+/**
+ * The arrow function a call calls in place: one that is written there, `((a) => a + 1)(x)`, or one
+ * that such a function ends by returning, `((a) => (b) => a + b)(x)(y)`. A `+=` can be rewritten to
+ * either. The script has no name for it and gets it nowhere as a value, so nothing holds it once
+ * the call has returned.
+ */
+function calledInPlace(callee: ESTree.Node): ESTree.ArrowFunctionExpression | undefined {
+  if (callee.type === 'ArrowFunctionExpression') return callee;
+  if (callee.type !== 'CallExpression' || callee.callee.type !== 'ArrowFunctionExpression') return undefined;
+  const { body } = callee.callee;
+  const last = body.type === 'BlockStatement' ? body.body[body.body.length - 1] : undefined;
+  const returned = last?.type === 'ReturnStatement' ? last.argument : body;
+  return returned?.type === 'ArrowFunctionExpression' ? returned : undefined;
+}
+
+/** The statements of a function, and what they consist of: where a `var` can be declared */
+const STATEMENTS = /^(?:\w+Statement|VariableDeclaration|SwitchCase|CatchClause)$/;
+
+/** The statements that have a scope of their own, and those whose body has one besides */
+const SCOPED = /^(?:Block|Switch|For|ForOf|ForIn)Statement$/;
+const LOOPS = /^(?:For|ForOf|ForIn|While|DoWhile)Statement$/;
+
+/** The names `var` declares in one scope of a function, and how many variables it holds with those around it */
+interface VarScope {
+  names: Set<string>;
+  around?: VarScope;
+  held: number;
+}
+
+/**
+ * How many variables the parameters and the `var` declarations of a function make, whichever
+ * statement declares them. Each name counts once for the whole function. Blocks inside one another
+ * that declare the same name have a variable each: where that makes more, those are counted.
+ */
+function variablesOf(fn: FunctionNode): number {
+  const all = new Set(fn.params.flatMap(boundNames));
+  const scopes: VarScope[] = [];
+  const open = (names: Set<string>, around?: VarScope): VarScope => {
+    const scope = { names, around, held: 0 };
+    scopes.push(scope);
+    return scope;
+  };
+  const pending: Array<{ node: ESTree.Node; scope: VarScope }> = [];
+  const outermost = open(new Set(all));
+  if (fn.body.type === 'BlockStatement') {
+    for (const node of fn.body.body) pending.push({ node, scope: outermost });
+  }
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    const { node } = next;
+    if (!STATEMENTS.test(node.type)) continue;
+    if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+      for (const name of node.declarations.flatMap(({ id }) => boundNames(id))) {
+        all.add(name);
+        next.scope.names.add(name);
+      }
+    }
+    const scope = SCOPED.test(node.type) ? open(new Set(), next.scope) : next.scope;
+    const body = LOOPS.test(node.type) ? (node as ESTree.WhileStatement).body : undefined;
+    for (const child of childrenOf(node)) {
+      pending.push({ node: child, scope: child === body ? open(new Set(), scope) : scope });
+    }
+  }
+  let most = all.size;
+  // A scope comes after the one around it
+  for (const scope of scopes) {
+    scope.held = scope.names.size + (scope.around?.held ?? 0);
+    most = Math.max(most, scope.held);
+  }
+  return most;
+}
+
+const HELD_BY_CALL = new WeakMap<FunctionNode, number>();
+
+/**
+ * What a call of a function holds until it returns, at most: along the way to the innermost
+ * expression, the variables in scope, the arguments of the calls and what each level takes.
+ */
+function heldByCall(fn: FunctionNode): number {
+  const known = HELD_BY_CALL.get(fn);
+  if (known !== undefined) return known;
+  let most = 0;
+  const pending: Array<{ node: ESTree.Node; around: number }> = [];
+  const visit = (nodes: ESTree.Node[], around: number): void => {
+    for (const node of nodes) pending.push({ node, around });
+  };
+  visit([...fn.params, fn.body], CALL_BYTES + variablesOf(fn) * VARIABLE_BYTES);
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    const { node, around } = next;
+    const bytes = around + (LEVELS.test(node.type) ? LEVEL_BYTES : 0) + heldByNode(node);
+    most = Math.max(most, bytes);
+    // A function inside runs in calls of its own
+    if (/Function/.test(node.type)) continue;
+    // `a + b + c` is worked out in one place, however long it is
+    if (isSum(node) && isSum(node.left)) {
+      visit([node.left], around);
+      visit([node.right], bytes);
+    } else visit(childrenOf(node), bytes);
+  }
+  HELD_BY_CALL.set(fn, most);
+  return most;
+}
+
+/**
+ * What a node takes beyond its level while what is inside it runs: the variables it declares, or
+ * the arguments of a call. Those of a `var` are counted with the function (see {@link variablesOf}).
+ */
+function heldByNode(node: ESTree.Node): number {
+  switch (node.type) {
+    case 'BlockStatement':
+      return lexicalNames(node.body).length * VARIABLE_BYTES;
+    case 'SwitchStatement':
+      return node.cases.flatMap(({ consequent }) => lexicalNames(consequent)).length * VARIABLE_BYTES;
+    case 'ForStatement':
+      return node.init?.type === 'VariableDeclaration' ? lexicalNames([node.init]).length * VARIABLE_BYTES : 0;
+    case 'ForOfStatement':
+    case 'ForInStatement':
+      return node.left.type === 'VariableDeclaration' ? lexicalNames([node.left]).length * VARIABLE_BYTES : 0;
+    case 'CatchClause':
+      return node.param ? boundNames(node.param).length * VARIABLE_BYTES : 0;
+    case 'CallExpression':
+      return heldInPlace(node.callee) + node.arguments.length * SLOT_BYTES;
+    case 'NewExpression':
+      return node.arguments.length * SLOT_BYTES;
+    case 'MemberExpression':
+      // The object and the member are worked out in two steps
+      return LEVEL_BYTES;
+    default:
+      return 0;
+  }
+}
+
+/** What a function that is called in place takes until the call returns: itself, and the variables of the call that returned it. */
+function heldInPlace(callee: ESTree.Node): number {
+  if (!calledInPlace(callee)) return 0;
+  if (callee.type !== 'CallExpression') return FUNCTION_BYTES;
+  const returning = callee.callee as ESTree.ArrowFunctionExpression;
+  const lexical = returning.body.type === 'BlockStatement' ? lexicalNames(returning.body.body).length : 0;
+  return FUNCTION_BYTES + SCOPE_BYTES + (variablesOf(returning) + lexical) * VARIABLE_BYTES;
+}
+
+function isSum(node: ESTree.Node): node is ESTree.BinaryExpression {
+  return node.type === 'BinaryExpression' && node.operator === '+';
+}
+
+function childrenOf(node: ESTree.Node): ESTree.Node[] {
+  return Object.values(node)
+    .flat()
+    .filter((value): value is ESTree.Node => typeof (value as ESTree.Node | null)?.type === 'string');
 }
 
 /** The operands that `node` appends to the variable `name` when it is `name + a + b…`, in order. */
@@ -922,6 +1171,9 @@ export class Interpreter {
   private steps = 0;
   /** Calls that have not returned: the running ones and the ones waiting on an `await` */
   private pendingCalls = 0;
+  /** What they hold (see {@link heldByCall}), and the most they were charged for so far */
+  private pendingBytes = 0;
+  private chargedPendingBytes = UNCHARGED_CALL_BYTES;
   /**
    * The depth of whatever is making a call right now, for the function of the script that call
    * starts. A function of the script is a host function too, and a built-in, `parallel` or a
@@ -1238,10 +1490,11 @@ export class Interpreter {
     }
   }
 
-  /** Charge what a host function returned, when that is a string or an array. */
+  /** Charge what a host function returned, when that is a string, an array or an error. */
   private chargeValue(value: unknown): void {
     if (typeof value === 'string') this.charge(value.length * 2);
-    else if (Array.isArray(value)) this.charge(value.length * 8);
+    else if (Array.isArray(value)) this.charge(value.length * SLOT_BYTES);
+    else if (isScriptError(value)) this.charge(scriptErrorBytes(value as Record<string, string>));
   }
 
   // ── Statements ─────────────────────────────────────────────────────────────
@@ -1276,7 +1529,7 @@ export class Interpreter {
         return this.evalExpr(expression, scope);
       }
       case 'BlockStatement':
-        return this.execBlock(node.body, scope.child());
+        return this.execBlock(node.body, blockScope(node.body, scope));
       case 'IfStatement':
         if (await this.evalTest(node.test, scope)) return this.execStatement(node.consequent, scope);
         if (node.alternate) return this.execStatement(node.alternate, scope);
@@ -1353,7 +1606,8 @@ export class Interpreter {
   /** Run one iteration of a loop body. @returns false when the loop is to stop */
   private async runLoopBody(body: ESTree.Statement, scope: Scope): Promise<boolean> {
     try {
-      await this.execStatement(body, scope);
+      // A block has a scope of its own when it needs one
+      await this.execStatement(body, body.type === 'BlockStatement' ? scope : scope.child());
     } catch (e) {
       if (e instanceof BreakSignal) return false;
       if (!(e instanceof ContinueSignal)) throw e;
@@ -1365,7 +1619,10 @@ export class Interpreter {
     if (node.await) throw new InterpreterError('for await is not supported');
     const iterable = await this.evalExpr(node.right, scope);
     if (!isIterable(iterable)) throw new TypeError(notIterableText(iterable, node.right));
-    for (const item of iterable as Iterable<unknown>) {
+    // A pattern takes a pair apart and keeps nothing of it
+    const target = node.left.type === 'VariableDeclaration' ? node.left.declarations[0].id : node.left;
+    const keepsItems = target.type !== 'ArrayPattern' && target.type !== 'ObjectPattern';
+    for (const item of (keepsItems ? this.itemsOf(iterable) : iterable) as Iterable<unknown>) {
       this.tick();
       const inner = scope.child();
       await this.bindLoopVariable(node.left, item, inner);
@@ -1377,7 +1634,9 @@ export class Interpreter {
     const object = await this.evalExpr(node.right, scope);
     if (object === null || object === undefined) return;
     // Own enumerable string keys: a plain object or an array has no enumerable inherited ones.
-    for (const key of Object.keys(object as object)) {
+    const keys = Object.keys(object as object);
+    this.charge(keys.length * SLOT_BYTES);
+    for (const key of keys) {
       this.tick();
       if (BLOCKED_KEYS.has(key)) continue;
       const inner = scope.child();
@@ -1395,14 +1654,12 @@ export class Interpreter {
     // Each pass of a `for (let …)` loop has its own variables: copied before the update once a function holds them
     const bindsPerPass = node.init?.type === 'VariableDeclaration' && node.init.kind === 'let';
     const nextPass = (): void => {
-      if (!bindsPerPass || !pass.captured) return;
-      this.charge(pass.size * BINDING_BYTES);
-      pass = pass.copy();
+      if (bindsPerPass && pass.captured) pass = pass.copy();
     };
     nextPass();
     while (node.test ? await this.evalTest(node.test, pass) : true) {
       this.tick();
-      if (!(await this.runLoopBody(node.body, pass.child()))) break;
+      if (!(await this.runLoopBody(node.body, pass))) break;
       nextPass();
       if (node.update) await this.evalExpr(node.update, pass);
     }
@@ -1411,14 +1668,14 @@ export class Interpreter {
   private async execWhile(node: ESTree.WhileStatement, scope: Scope): Promise<void> {
     while (await this.evalTest(node.test, scope)) {
       this.tick();
-      if (!(await this.runLoopBody(node.body, scope.child()))) break;
+      if (!(await this.runLoopBody(node.body, scope))) break;
     }
   }
 
   private async execDoWhile(node: ESTree.DoWhileStatement, scope: Scope): Promise<void> {
     do {
       this.tick();
-      if (!(await this.runLoopBody(node.body, scope.child()))) break;
+      if (!(await this.runLoopBody(node.body, scope))) break;
     } while (await this.evalTest(node.test, scope));
   }
 
@@ -1445,7 +1702,7 @@ export class Interpreter {
 
   private async execTry(node: ESTree.TryStatement, scope: Scope): Promise<void> {
     try {
-      await this.execBlock(node.block.body, scope.child());
+      await this.execBlock(node.block.body, blockScope(node.block.body, scope));
     } catch (thrown) {
       // `return`, `break` and `continue` pass through, and so does whatever ended the run: a
       // script cannot catch its way past the step budget, an abort or the allocation budget.
@@ -1455,7 +1712,9 @@ export class Interpreter {
       await this.execBlock(node.handler.body.body, inner);
     } finally {
       // Nothing of the script runs once the run has been ended.
-      if (node.finalizer && this.fatal === undefined) await this.execBlock(node.finalizer.body, scope.child());
+      if (node.finalizer && this.fatal === undefined) {
+        await this.execBlock(node.finalizer.body, blockScope(node.finalizer.body, scope));
+      }
     }
   }
 
@@ -1465,7 +1724,11 @@ export class Interpreter {
    */
   private toScriptValue(thrown: unknown): unknown {
     if (thrown instanceof ScriptThrown) return thrown.value;
-    if (!(thrown instanceof Error)) return createScriptError('Error', 'Host operation failed');
+    if (!(thrown instanceof Error)) {
+      const generic = createScriptError('Error', 'Host operation failed');
+      this.chargeValue(generic);
+      return generic;
+    }
     const known = this.errorCopies.get(thrown);
     if (known) return known;
     const code = (thrown as { code?: unknown }).code;
@@ -1475,6 +1738,8 @@ export class Interpreter {
       typeof code === 'string' ? code : undefined,
     );
     this.errorCopies.set(thrown, copy);
+    // Charged where the script gets it, whichever operation made the text
+    this.chargeValue(copy);
     return copy;
   }
 
@@ -1504,20 +1769,18 @@ export class Interpreter {
       case 'ArrayExpression': {
         const arr: unknown[] = [];
         for (const el of node.elements) {
-          if (el == null) {
-            arr.push(undefined);
-          } else if (el.type === 'SpreadElement') {
+          if (el?.type === 'SpreadElement') {
             this.spreadInto(arr, await this.evalExpr(el.argument, scope));
-          } else {
-            arr.push(await this.evalExpr(el, scope));
+            continue;
           }
+          const item = el == null ? undefined : await this.evalExpr(el, scope);
+          this.charge(SLOT_BYTES);
+          arr.push(item);
         }
-        this.charge(arr.length * 8);
         return arr;
       }
       case 'ObjectExpression': {
         const obj: Record<string, unknown> = {};
-        let count = 0;
         for (const prop of node.properties) {
           if (prop.type === 'SpreadElement') {
             const spread = await this.evalExpr(prop.argument, scope);
@@ -1526,8 +1789,8 @@ export class Interpreter {
                 this.tick();
                 if (!BLOCKED_KEYS.has(k)) {
                   assertStorable(obj, k, v);
+                  this.charge(MEMBER_BYTES);
                   obj[k] = v;
-                  count++;
                 }
               }
             }
@@ -1538,10 +1801,9 @@ export class Interpreter {
           if (BLOCKED_KEYS.has(key)) throw new InterpreterError(`Forbidden property key: ${key}`);
           const member = await this.evalExpr(prop.value as ESTree.Expression, scope);
           assertStorable(obj, key, member);
+          this.charge(MEMBER_BYTES);
           obj[key] = member;
-          count++;
         }
-        this.charge(count * 16);
         return obj;
       }
       case 'UnaryExpression':
@@ -1596,6 +1858,7 @@ export class Interpreter {
       case 'AssignmentExpression':
         return this.evalAssignment(node, scope);
       case 'ArrowFunctionExpression':
+        return this.makeFunction(node, scope, '', !CALLED_IN_PLACE.has(node));
       case 'FunctionExpression':
         return this.makeFunction(node, scope);
       default:
@@ -1708,18 +1971,22 @@ export class Interpreter {
 
   private async evalTemplate(node: ESTree.TemplateLiteral, scope: Scope): Promise<string> {
     let out = '';
+    // Charged as it is written: the values are evaluated in between
+    const add = (part: string): void => {
+      out += part;
+      if (out.length > MAX_JOIN_LENGTH) throw new InterpreterError(TEXT_TOO_LONG);
+      this.charge(part.length * 2);
+    };
     for (let i = 0; i < node.quasis.length; i++) {
-      out += node.quasis[i].value.cooked ?? '';
+      add(node.quasis[i].value.cooked ?? '');
       if (i < node.expressions.length) {
         const value = await this.evalExpr(node.expressions[i], scope);
         this.arrayOperands(value);
         this.bigIntAsText(value);
-        out += String(value);
-        if (out.length > MAX_JOIN_LENGTH) throw new InterpreterError(TEXT_TOO_LONG);
+        add(String(value));
       }
     }
     this.work(out.length * WRITE_WORK);
-    this.charge(out.length * 2);
     return out;
   }
 
@@ -1824,8 +2091,8 @@ export class Interpreter {
 
   /**
    * `a + b + c`: the operands from left to right, and one sum after the other. Only the last
-   * sum is a value the script gets hold of, and it is charged in full; the ones before it are
-   * part of it.
+   * sum is a value the script gets hold of; the ones before it are part of it, so each is
+   * charged for what it adds to the one before.
    */
   private async evalSum(node: ESTree.BinaryExpression, scope: Scope): Promise<unknown> {
     const operands: ESTree.Expression[] = [];
@@ -1836,11 +2103,15 @@ export class Interpreter {
     }
     if (first.type === 'PrivateIdentifier') throw new InterpreterError('Private names are not supported');
     let sum = await this.evalExpr(first, scope);
+    let chargedLength = 0;
     for (let i = operands.length - 1; i >= 0; i--) {
       // Each sum is a step (the outermost one was counted when this expression was reached)
       if (i < operands.length - 1) this.tick();
       const right = await this.evalExpr(operands[i], scope);
-      sum = this.binary('+', sum, right, i > 0);
+      sum = this.binary('+', sum, right, true);
+      if (typeof sum !== 'string') continue;
+      this.charge((sum.length - chargedLength) * 2);
+      chargedLength = sum.length;
     }
     return sum;
   }
@@ -1848,8 +2119,8 @@ export class Interpreter {
   /**
    * Apply a binary operator to two values.
    *
-   * @param partOfSum - The result of `+` is an operand of the next `+` and nothing else: the
-   *   caller charges for the text that comes of it
+   * @param partOfSum - The result of `+` is one of the sums of a longer one: the caller charges
+   *   for the text that comes of it
    */
   private binary(operator: string, left: unknown, right: unknown, partOfSum = false): unknown {
     if (typeof left !== 'bigint' && typeof right !== 'bigint') return this.operate(operator, left, right, partOfSum);
@@ -2005,36 +2276,70 @@ export class Interpreter {
     assertStorable(object, key, value);
     if (Array.isArray(object)) {
       const checked = checkArrayWrite(object, key, value);
-      if (checked.length > object.length) this.charge((checked.length - object.length) * 8);
+      if (checked.length > object.length) this.charge((checked.length - object.length) * SLOT_BYTES);
       value = checked.value;
     }
+    if (addsMember(object, key)) this.charge(MEMBER_BYTES);
     (object as Record<string, unknown>)[key] = value;
   }
 
-  /** Append what an iterable yields to an array, one step and one length check per item. */
-  private spreadInto(
-    target: unknown[],
-    iterable: unknown,
-    refusal = 'Spread syntax requires ...iterable[Symbol.iterator] to be a function',
-  ): void {
-    if (!isIterable(iterable)) throw new TypeError(refusal);
-    for (const value of iterable as Iterable<unknown>) {
-      this.tick();
-      if (target.length >= MAX_ARRAY_LENGTH) {
-        throw new InterpreterError(`An array cannot be longer than ${MAX_ARRAY_LENGTH} items`);
-      }
-      target.push(value);
-    }
+  /** What an iterable yields, for a consumer that keeps it (see {@link chargedItems}). */
+  private itemsOf(iterable: unknown): unknown {
+    return chargedItems(iterable, (bytes) => this.charge(bytes));
   }
 
+  /** Append what an iterable yields to an array, one step and one length check per item, each item charged. */
+  private spreadInto(target: unknown[], iterable: unknown): void {
+    if (!isIterable(iterable)) {
+      throw new TypeError('Spread syntax requires ...iterable[Symbol.iterator] to be a function');
+    }
+    for (const value of this.itemsOf(iterable) as Iterable<unknown>) this.append(target, value);
+  }
+
+  private append(target: unknown[], value: unknown): void {
+    this.tick();
+    if (target.length >= MAX_ARRAY_LENGTH) {
+      throw new InterpreterError(`An array cannot be longer than ${MAX_ARRAY_LENGTH} items`);
+    }
+    this.charge(SLOT_BYTES);
+    target.push(value);
+  }
+
+  /**
+   * What the elements of an array pattern take of an iterable: an item for each, and for a rest
+   * element the array of the others. Nothing beyond that is read.
+   */
+  private itemsFor(elements: ESTree.ArrayPattern['elements'], iterable: unknown, refusal: string): unknown[] {
+    if (!isIterable(iterable)) throw new TypeError(refusal);
+    const rest = elements[elements.length - 1]?.type === 'RestElement' ? ([] as unknown[]) : undefined;
+    const single = rest ? elements.length - 1 : elements.length;
+    const items: unknown[] = [];
+    if (elements.length === 0) return items;
+    for (const value of this.itemsOf(iterable) as Iterable<unknown>) {
+      if (items.length < single) {
+        this.tick();
+        items.push(value);
+        if (items.length === single && !rest) break;
+      } else if (rest) this.append(rest, value);
+    }
+    if (rest) items[single] = rest;
+    return items;
+  }
+
+  /** @param callback - The place of an argument the called function only calls (see {@link CALLBACK_PLACES}) */
   private async evalArguments(
     nodes: Array<ESTree.Expression | ESTree.SpreadElement>,
     scope: Scope,
+    callback?: number,
   ): Promise<unknown[]> {
     const args: unknown[] = [];
     for (const a of nodes) {
       if (a.type === 'SpreadElement') this.spreadInto(args, await this.evalExpr(a.argument, scope));
-      else args.push(await this.evalExpr(a, scope));
+      else if (a.type === 'ArrowFunctionExpression' && args.length === callback) {
+        this.tick();
+        // Nothing can hold it when the call returns
+        args.push(this.makeFunction(a, scope, '', false));
+      } else args.push(await this.evalExpr(a, scope));
     }
     return args;
   }
@@ -2055,6 +2360,8 @@ export class Interpreter {
     }
     const value = construct(args);
     this.chargeValue(value);
+    // A date, a Set or a Map, without its entries
+    if (!Array.isArray(value) && !isScriptError(value)) this.charge(MEMBER_BYTES);
     return value;
   }
 
@@ -2070,6 +2377,8 @@ export class Interpreter {
     } else if (node.callee.type === 'Super') {
       throw new InterpreterError('super is not supported');
     } else {
+      const inPlace = calledInPlace(node.callee);
+      if (inPlace) CALLED_IN_PLACE.add(inPlace);
       fn = await this.evalExpr(node.callee, scope);
       thisArg = undefined;
     }
@@ -2077,7 +2386,7 @@ export class Interpreter {
       throw new ChainShortCircuit();
     }
 
-    const args = await this.evalArguments(node.arguments, scope);
+    const args = await this.evalArguments(node.arguments, scope, CALLBACK_PLACES.get(fn as object));
     if (typeof fn !== 'function') throw new TypeError(`${expressionText(node.callee)} is not a function`);
     return this.callFunction(fn, thisArg, args, scope.depth);
   }
@@ -2108,7 +2417,7 @@ export class Interpreter {
       const target: unknown = thisArg;
       if (fn === FunctionProtoBind) return this.bindFunction(target, args[0], args.slice(1));
       thisArg = args[0];
-      args = fn === FunctionProtoCall ? args.slice(1) : this.argumentList(args[1]);
+      args = fn === FunctionProtoCall ? this.restOf(args, 1) : this.argumentList(args[1]);
       fn = target;
     }
     if (typeof fn !== 'function') throw new TypeError(`${valueText(fn)} is not a function`);
@@ -2123,7 +2432,7 @@ export class Interpreter {
     // A built-in or host function runs in one step of the engine, which nothing can interrupt:
     // the clock is read before it starts.
     this.checkClock();
-    const own = this.enterCall(depth);
+    const own = this.enterCall(depth, CALL_BYTES);
     try {
       args = this.checkBuiltinCall(fn, thisArg, args);
       // Higher-order array methods must AWAIT the (async) interpreter callbacks —
@@ -2132,6 +2441,7 @@ export class Interpreter {
       if (arrayMethod !== undefined && HIGHER_ORDER_ARRAY_METHODS.has(arrayMethod) && typeof args[0] === 'function') {
         return await this.callArrayMethod(thisArg as unknown[], arrayMethod, args, own);
       }
+      if (ITEM_MAPPERS.has(fn) && makesPairs(args[0])) args = [this.itemsOf(args[0]), ...args.slice(1)];
       if (ITEM_MAPPERS.has(fn) && typeof args[1] === 'function') {
         const items = (fn as (source: unknown) => unknown[])(args[0]);
         this.work(items.length);
@@ -2170,9 +2480,15 @@ export class Interpreter {
       // What the call wrote
       this.work(typeof result === 'string' ? result.length * WRITE_WORK : operandSize(result));
       this.chargeValue(result);
+      if (PAIR_METHODS.has(fn)) return handsOutPairs(result as object);
+      if (ITERATOR_NEXT_METHODS.has(fn)) {
+        // `{ value, done }`, and the pair in it
+        const isPair = makesPairs(thisArg) && !(result as IteratorResult<unknown>).done;
+        this.charge(2 * MEMBER_BYTES + (isPair ? PAIR_BYTES : 0));
+      }
       return result;
     } finally {
-      this.pendingCalls--;
+      this.leaveCall(CALL_BYTES);
     }
   }
 
@@ -2422,11 +2738,12 @@ export class Interpreter {
   }
 
   /**
-   * Count a call that starts `callerDepth` calls deep, until it returns.
+   * Count a call that starts `callerDepth` calls deep and holds up to `bytes` until it returns.
+   * What the unfinished calls hold together is charged as far as it is more than it ever was.
    *
    * @returns The depth the call itself runs at
    */
-  private enterCall(callerDepth: number): number {
+  private enterCall(callerDepth: number, bytes: number): number {
     const depth = callerDepth + 1;
     if (depth > this.options.maxCallDepth) {
       throw new RangeError('Maximum call stack size exceeded');
@@ -2435,7 +2752,18 @@ export class Interpreter {
       throw new InterpreterError(`Too many calls in progress at once (${this.maxPendingCalls})`);
     }
     this.pendingCalls++;
+    this.pendingBytes += bytes;
+    const more = this.pendingBytes - this.chargedPendingBytes;
+    if (more > 0) {
+      this.chargedPendingBytes = this.pendingBytes;
+      this.charge(more);
+    }
     return depth;
+  }
+
+  private leaveCall(bytes: number): void {
+    this.pendingCalls--;
+    this.pendingBytes -= bytes;
   }
 
   /**
@@ -2466,8 +2794,9 @@ export class Interpreter {
    * that what is checked for a call of `fn` is checked for a call of the bound function too.
    */
   private bindFunction(target: unknown, boundThis: unknown, boundArgs: unknown[]): (...rest: unknown[]) => unknown {
-    this.charge((boundArgs.length + 2) * 8);
+    this.charge(FUNCTION_BYTES + (boundArgs.length + 2) * SLOT_BYTES);
     const bound = (...rest: unknown[]): Promise<unknown> => {
+      this.charge((boundArgs.length + rest.length) * SLOT_BYTES);
       // The bound function is called as a built-in is: one call deep where it is called from,
       // and the function it stands for one deeper.
       const result = this.callFunction(target, boundThis, [...boundArgs, ...rest], this.callerDepth);
@@ -2858,8 +3187,11 @@ export class Interpreter {
     switch (method) {
       case 'map': {
         const out: unknown[] = [];
-        for (let i = 0; i < arr.length; i++) out.push(await each(i));
-        this.charge(out.length * 8);
+        for (let i = 0; i < arr.length; i++) {
+          const mapped = await each(i);
+          this.charge(SLOT_BYTES);
+          out.push(mapped);
+        }
         return out;
       }
       case 'flatMap': {
@@ -2867,15 +3199,20 @@ export class Interpreter {
         for (let i = 0; i < arr.length; i++) {
           const v = await each(i);
           if (Array.isArray(v)) this.spreadInto(out, v);
-          else out.push(v);
+          else {
+            this.charge(SLOT_BYTES);
+            out.push(v);
+          }
         }
-        this.charge(out.length * 8);
         return out;
       }
       case 'filter': {
         const out: unknown[] = [];
-        for (let i = 0; i < arr.length; i++) if (truthy(await each(i))) out.push(arr[i]);
-        this.charge(out.length * 8);
+        for (let i = 0; i < arr.length; i++) {
+          if (!truthy(await each(i))) continue;
+          this.charge(SLOT_BYTES);
+          out.push(arr[i]);
+        }
         return out;
       }
       case 'forEach':
@@ -2903,31 +3240,33 @@ export class Interpreter {
       case 'reduceRight': {
         const reducer = cb as unknown as (acc: unknown, v: unknown, i: number, a: unknown[]) => Promise<unknown>;
         const fromRight = method === 'reduceRight';
-        const order = arr.map((_, i) => (fromRight ? arr.length - 1 - i : i));
+        const length = arr.length;
+        const indexOf = (n: number): number => (fromRight ? length - 1 - n : n);
         let acc: unknown;
         let start = 0;
         if (args.length > 1) acc = args[1];
         else {
           if (arr.length === 0) throw new TypeError('Reduce of empty array with no initial value');
-          acc = arr[order[0]];
+          acc = arr[indexOf(0)];
           start = 1;
         }
         // What is still owed for `acc` while it is a text the callback appends to
         let owed = 0;
-        for (let n = start; n < order.length; n++) {
+        for (let n = start; n < length; n++) {
           this.tick();
+          const index = indexOf(n);
           let pending: Promise<unknown>;
           if (interpreted !== undefined && typeof acc === 'string') {
             // A function of the script is told what is owed for the text it is handed, and
             // answers with what is owed for the text it returns (see AccumulatedText)
             this.accumulatorOwed = owed;
             try {
-              pending = reducer(acc, arr[order[n]], order[n], arr);
+              pending = reducer(acc, arr[index], index, arr);
             } finally {
               this.accumulatorOwed = undefined;
             }
           } else {
-            pending = reducer(acc, arr[order[n]], order[n], arr);
+            pending = reducer(acc, arr[index], index, arr);
           }
           const next = await pending;
           if (next instanceof AccumulatedText) {
@@ -3046,20 +3385,13 @@ export class Interpreter {
         );
         return;
       case 'ArrayPattern': {
-        const items: unknown[] = [];
-        this.spreadInto(
-          items,
-          value,
-          notIterableText(value, mode === 'assign' && source !== 'loop' ? undefined : source),
-        );
+        const refusal = notIterableText(value, mode === 'assign' && source !== 'loop' ? undefined : source);
+        const items = this.itemsFor(pattern.elements, value, refusal);
         for (let i = 0; i < pattern.elements.length; i++) {
           const element = pattern.elements[i];
           if (!element) continue;
-          if (element.type === 'RestElement') {
-            await this.applyPattern(element.argument, items.slice(i), scope, mode, 'nested');
-            break;
-          }
-          await this.applyPattern(element, items[i], scope, mode, 'nested');
+          const taker = element.type === 'RestElement' ? element.argument : element;
+          await this.applyPattern(taker, items[i], scope, mode, 'nested');
         }
         return;
       }
@@ -3076,6 +3408,7 @@ export class Interpreter {
               this.tick();
               if (taken.has(key) || BLOCKED_KEYS.has(key)) continue;
               assertStorable(rest, key, members[key]);
+              this.charge(MEMBER_BYTES);
               rest[key] = members[key];
             }
             await this.applyPattern(prop.argument, rest, scope, mode, 'nested');
@@ -3100,77 +3433,96 @@ export class Interpreter {
     }
   }
 
-  /** Build an interpreter-backed function (declaration / arrow / expression). */
+  /** A new array of the items from `start` on: for a rest parameter, and for the arguments of `call` after the receiver. */
+  private restOf(items: unknown[], start: number): unknown[] {
+    this.charge((items.length - start) * SLOT_BYTES);
+    return items.slice(start);
+  }
+
+  /**
+   * Build an interpreter-backed function (declaration / arrow / expression).
+   *
+   * @param isKept - Whether the script can hold the function: it is charged then, with the
+   *   variables around it that no function held before
+   */
   private makeFunction(
     node: FunctionNode,
     closure: Scope,
     name = node.type === 'ArrowFunctionExpression' ? '' : (node.id?.name ?? ''),
+    isKept = true,
   ): (...args: unknown[]) => Promise<unknown> {
     if (node.generator) throw new InterpreterError('Generator functions are not supported');
     // A named function expression can call itself by its name, which only its own body sees.
     const selfName = node.type === 'FunctionExpression' && node.id ? node.id.name : undefined;
-    closure.capture();
     const outer = selfName === undefined ? closure : closure.child();
-    const call = async (
-      args: unknown[],
-      callerDepth: number,
-      accumulatorOwed: number | undefined,
-    ): Promise<unknown> => {
-      // Counted here, where the function starts, so that it holds whoever calls it: the
-      // interpreter for a call the script writes, or a built-in that was handed the function.
-      const fnScope = outer.activation(this.enterCall(callerDepth));
-      try {
-        for (let i = 0; i < node.params.length; i++) {
-          const param = node.params[i];
-          if (param.type === 'RestElement') {
-            await this.applyPattern(param.argument, args.slice(i), fnScope, 'let');
-            break;
-          }
-          await this.applyPattern(param, args[i], fnScope, 'let');
-        }
-        // Called by `reduce` with a text: the parameter that holds it is a variable that is
-        // appended to, with what `reduce` still owes for the text
-        const first = node.params[0];
-        if (accumulatorOwed !== undefined && first?.type === 'Identifier' && typeof args[0] === 'string') {
-          const accumulator = fnScope.slot(first.name);
-          if (accumulator !== undefined) {
-            accumulator.owed = accumulatorOwed;
-            fnScope.accumulator = first.name;
-          }
-        }
-        if (node.body.type === 'BlockStatement') {
-          await this.execBlock(node.body.body, fnScope);
-          return undefined;
-        }
-        return await this.evalReturned(node.body, fnScope); // arrow shorthand
-      } catch (e) {
-        if (e instanceof ReturnSignal) return e.value;
-        if (node.async) this.markRejection(e);
-        throw e;
-      } finally {
-        this.pendingCalls--;
-      }
-    };
-    // Read as the function is called, before anything of it is awaited
-    const depthOfCaller = (): number => this.callerDepth;
-    // Read and taken as the function is called: it is meant for this call and no other
-    const takeAccumulatorOwed = (): number | undefined => {
-      const owed = this.accumulatorOwed;
-      this.accumulatorOwed = undefined;
-      return owed;
-    };
-    const interpreted = function interpreted(...args: unknown[]): Promise<unknown> {
-      const result = call(args, depthOfCaller(), takeAccumulatorOwed());
-      // Whoever awaits this promise still sees a rejection. This handler only keeps a call that
-      // nobody awaits (a callback a host built-in invoked and dropped) from becoming an unhandled
-      // rejection, which by default ends the host process.
-      result.then(undefined, ignoreRejection);
-      return result;
-    };
-    Object.defineProperty(interpreted, 'name', { value: name });
+    if (isKept) {
+      this.charge(FUNCTION_BYTES);
+      outer.capture();
+    }
+    // One small function each, named as it is made (a name that is defined later takes more than
+    // the function itself): what a call does is shared
+    const interpreted = { [name]: (...args: unknown[]) => this.startCall(node, outer, args) }[name];
     this.interpretedFunctions.add(interpreted);
     if (selfName !== undefined) outer.declare(selfName, interpreted, false);
     return interpreted;
+  }
+
+  /** Start a call of a function of the script, from whatever {@link callerDepth} says. */
+  private startCall(node: FunctionNode, outer: Scope, args: unknown[]): Promise<unknown> {
+    // Read and taken as the function is called, before anything of it is awaited: it is meant for
+    // this call and no other
+    const accumulatorOwed = this.accumulatorOwed;
+    this.accumulatorOwed = undefined;
+    const result = this.runCall(node, outer, args, this.callerDepth, accumulatorOwed);
+    // Whoever awaits this promise still sees a rejection. This handler only keeps a call that
+    // nobody awaits (a callback a host built-in invoked and dropped) from becoming an unhandled
+    // rejection, which by default ends the host process.
+    result.then(undefined, ignoreRejection);
+    return result;
+  }
+
+  private async runCall(
+    node: FunctionNode,
+    outer: Scope,
+    args: unknown[],
+    callerDepth: number,
+    accumulatorOwed: number | undefined,
+  ): Promise<unknown> {
+    // Counted here, where the function starts, so that it holds whoever calls it: the
+    // interpreter for a call the script writes, or a built-in that was handed the function.
+    const held = heldByCall(node);
+    const fnScope = outer.activation(this.enterCall(callerDepth, held));
+    try {
+      for (let i = 0; i < node.params.length; i++) {
+        const param = node.params[i];
+        if (param.type === 'RestElement') {
+          await this.applyPattern(param.argument, this.restOf(args, i), fnScope, 'let');
+          break;
+        }
+        await this.applyPattern(param, args[i], fnScope, 'let');
+      }
+      // Called by `reduce` with a text: the parameter that holds it is a variable that is
+      // appended to, with what `reduce` still owes for the text
+      const first = node.params[0];
+      if (accumulatorOwed !== undefined && first?.type === 'Identifier' && typeof args[0] === 'string') {
+        const accumulator = fnScope.slot(first.name);
+        if (accumulator !== undefined) {
+          accumulator.owed = accumulatorOwed;
+          fnScope.accumulator = first.name;
+        }
+      }
+      if (node.body.type === 'BlockStatement') {
+        await this.execBlock(node.body.body, fnScope);
+        return undefined;
+      }
+      return await this.evalReturned(node.body, fnScope); // arrow shorthand
+    } catch (e) {
+      if (e instanceof ReturnSignal) return e.value;
+      if (node.async) this.markRejection(e);
+      throw e;
+    } finally {
+      this.leaveCall(held);
+    }
   }
 
   /** A computed property key as text. An array as a key is its items, joined. */
@@ -3179,7 +3531,9 @@ export class Interpreter {
     this.bigIntAsText(value);
     // The engine reads a key through to look it up
     this.work(operandSize(value));
-    return String(value);
+    const key = String(value);
+    this.charge(nameBytes(value, key));
+    return key;
   }
 
   private async propKey(prop: ESTree.Property, scope: Scope): Promise<string> {
@@ -3341,6 +3695,29 @@ export function checkArrayWrite(
   return { value, length };
 }
 
+/**
+ * What `name`, the text of `value`, is charged where it names a member: it is written for that,
+ * unless the value is a text already or the number of a slot.
+ */
+export function nameBytes(value: unknown, name: string): number {
+  if (value === null || typeof value === 'string' || Number.isInteger(value)) return 0;
+  return typeof value === 'object' || typeof value === 'bigint' || typeof value === 'number' ? name.length * 2 : 0;
+}
+
+/** Whether a key names a slot of an array: a canonical non-negative integer. Any other key is a plain property. */
+function isIndex(key: string): boolean {
+  const index = Number(key);
+  return Number.isInteger(index) && index >= 0 && String(index) === key;
+}
+
+/**
+ * Whether `object[key] = value` gives a value of the script a member it does not have. A slot of
+ * an array is none: it is charged with the length of the array.
+ */
+export function addsMember(object: object, key: string): boolean {
+  return !Object.prototype.hasOwnProperty.call(object, key) && !(Array.isArray(object) && isIndex(key));
+}
+
 /** The length an array of `currentLength` has after `array[key] = value`. */
 function arrayLengthAfterWrite(currentLength: number, key: string, value: unknown): number {
   if (key === 'length') {
@@ -3348,8 +3725,5 @@ function arrayLengthAfterWrite(currentLength: number, key: string, value: unknow
     if (!Number.isInteger(length) || length < 0) throw new RangeError('Invalid array length');
     return length;
   }
-  const index = Number(key);
-  // An index is a canonical non-negative integer; any other key is a plain property.
-  if (Number.isInteger(index) && index >= 0 && String(index) === key) return Math.max(currentLength, index + 1);
-  return currentLength;
+  return isIndex(key) ? Math.max(currentLength, Number(key) + 1) : currentLength;
 }

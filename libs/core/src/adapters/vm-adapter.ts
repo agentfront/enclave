@@ -27,6 +27,7 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  type RealmAccounting,
 } from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
@@ -39,7 +40,7 @@ import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { realmJsonSource } from '../realm-json';
-import { JsonTooLargeError, stringifyWithin, textWithin } from '../bounded-json';
+import { JsonTooLargeError, stringifyWithin, textWithin, utf8LengthWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
@@ -582,6 +583,7 @@ function createSafeConsole(
 
       // The line is measured as it is built: an object is written within the room the limit leaves
       let output = '';
+      let outputBytes = 0;
       for (let i = 0; i < args.length; i++) {
         const arg = args[i];
         const separator = i === 0 ? '' : ' ';
@@ -589,7 +591,7 @@ function createSafeConsole(
         if (arg === undefined) text = 'undefined';
         else if (arg === null) text = 'null';
         else if (typeof arg === 'object') {
-          const room = config.maxConsoleOutputBytes - stats.totalBytes - output.length - separator.length;
+          const room = config.maxConsoleOutputBytes - stats.totalBytes - outputBytes - separator.length;
           try {
             if (room <= 0) throw new JsonTooLargeError(0);
             text = formatObject(arg, room);
@@ -603,11 +605,12 @@ function createSafeConsole(
           }
         } else text = String(arg);
         output += separator + text;
-        if (stats.totalBytes + output.length > config.maxConsoleOutputBytes) break;
+        outputBytes += separator.length + utf8LengthWithin(text, config.maxConsoleOutputBytes);
+        if (stats.totalBytes + outputBytes > config.maxConsoleOutputBytes) break;
       }
 
       // Check output size limit
-      stats.totalBytes += output.length;
+      stats.totalBytes += outputBytes;
       if (stats.totalBytes > config.maxConsoleOutputBytes) {
         throw createSafeError(
           `Console output size limit exceeded (max: ${config.maxConsoleOutputBytes} bytes). ` +
@@ -1120,10 +1123,12 @@ export class VmAdapter implements SandboxAdapter {
       realmAccounting = compileSandboxScript(
         realmArrayAccountingSource(
           memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
+          executionContext.setsArrayConstructor === true,
         ),
         { filename: 'array-accounting.js' },
       ).runInContext(baseSandbox);
       connectRealmAccounting(memoryTracker, realmAccounting);
+      airlock.chargeTo(realmAccounting as RealmAccounting);
 
       compileSandboxScript(
         realmSafeGlobalsSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
@@ -1778,7 +1783,10 @@ export class VmAdapter implements SandboxAdapter {
         // Use memory limit as serialization limit (or a reasonable cap)
         // This prevents the serialization size from exceeding what we'd allow in memory
         const maxSerializedBytes = Math.min(config.memoryLimit, 50 * 1024 * 1024); // Cap at 50MB
-        const sizeCheck = checkSerializedSize(value, maxSerializedBytes, { mapsAsEntries: true });
+        const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
+          mapsAsEntries: true,
+          unwrap: unwrapHostValue,
+        });
 
         if (!sizeCheck.ok) {
           return {

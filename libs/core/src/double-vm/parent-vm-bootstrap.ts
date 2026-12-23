@@ -17,7 +17,7 @@ import type { SecurityLevel } from '../types';
 import { HOST_REGEXP_MESSAGE, SOURCE_COMPILER_MESSAGE } from '../global-function-gate';
 import { globalFunctionLimitMessage } from '../tool-bridge';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
-import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE } from '../console-handler';
+import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import { realmTickSource } from '../deadline-guard';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
@@ -99,6 +99,9 @@ export interface ParentVmBootstrapOptions {
 
   /** Memory limit in bytes (0 = unlimited) */
   memoryLimit?: number;
+
+  /** See `ExecutionContext.setsArrayConstructor` */
+  setsArrayConstructor?: boolean;
 
   /** Whether to throw errors instead of returning undefined for blocked properties */
   throwOnBlocked?: boolean;
@@ -702,9 +705,8 @@ function generatePatternDetectorsCode(patterns: SerializableSuspiciousPattern[])
       (p) => `{
     id: ${JSON.stringify(p.id)},
     description: ${JSON.stringify(p.description)},
-    detect: function(operationName, args, history) {
-      ${p.detectBody}
-    }
+    detect: (${p.detect}
+    )
   }`,
     )
     .join(',\n    ');
@@ -951,8 +953,7 @@ ${stackTraceHardeningCode}
     return result;
   }
 
-  function __ag_innerTemplate(quasis) {
-    var values = __ag_ArrayProto.slice.call(arguments, 1);
+  function __ag_innerTemplate(quasis, ...values) {
     var parts = [];
     var hasReferences = false;
 
@@ -1026,6 +1027,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     blockedProperties,
     allowComposites = false,
     memoryLimit = 0,
+    setsArrayConstructor = false,
     throwOnBlocked = true,
     maxGlobalFunctionCalls = 1000,
     toolNamespaces = [],
@@ -1045,6 +1047,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   numericLiteral('maxGlobalFunctionCalls', maxGlobalFunctionCalls);
   booleanLiteral('sanitizeStackTraces', sanitizeStackTraces);
   booleanLiteral('allowComposites', allowComposites);
+  booleanLiteral('setsArrayConstructor', setsArrayConstructor);
   booleanLiteral('throwOnBlocked', throwOnBlocked);
   if (toolBridgeMode !== 'string' && toolBridgeMode !== 'direct') {
     throw new TypeError(`Invalid toolBridgeMode: ${String(toolBridgeMode)}`);
@@ -1376,6 +1379,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ReflectHas = Reflect.has;
   const __ag_ReflectDeleteProperty = Reflect.deleteProperty;
   const __ag_ReflectGetPrototypeOf = Reflect.getPrototypeOf;
+  const __ag_Array = Array;
   const __ag_ArrayIsArray = Array.isArray;
   const __ag_hasOwnProperty = Object.prototype.hasOwnProperty;
   const __ag_FunctionToString = Function.prototype.toString;
@@ -1501,14 +1505,17 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return e && e[SAFE_ERROR_MARKER] === true;
   }
 
-  // Validation configuration
-  const validationConfig = ${JSON.stringify({
-    validateOperationNames: validationConfig.validateOperationNames,
-    maxOperationsPerSecond: validationConfig.maxOperationsPerSecond,
-    blockSuspiciousSequences: validationConfig.blockSuspiciousSequences,
-    rapidEnumerationThreshold: validationConfig.rapidEnumerationThreshold,
-    rapidEnumerationOverrides: validationConfig.rapidEnumerationOverrides,
-  })};
+  // Validation configuration. Parsed, not written as a literal: an override is a key of its own
+  // whatever the operation is called.
+  const validationConfig = JSON.parse(${JSON.stringify(
+    JSON.stringify({
+      validateOperationNames: validationConfig.validateOperationNames,
+      maxOperationsPerSecond: validationConfig.maxOperationsPerSecond,
+      blockSuspiciousSequences: validationConfig.blockSuspiciousSequences,
+      rapidEnumerationThreshold: validationConfig.rapidEnumerationThreshold,
+      rapidEnumerationOverrides: validationConfig.rapidEnumerationOverrides,
+    }),
+  )});
   ${patternReconstructCode}
 
   // Suspicious pattern detectors
@@ -1587,6 +1594,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Constructors of this realm that a script uses with new: proxied over a shell that has [[Construct]].
   const shelledConstructors = new WeakSet();
 
+  // The script's Array where 'constructor' of the script's arrays names it (setsArrayConstructor),
+  // else null. An array of this realm (Object.keys, a tool result) then names it as well, so there
+  // is one Array, whatever made the list.
+  var scriptArray = null;
+
   // Forwarder -> the method it calls, so 'length' and 'name' still describe the method.
   const forwardedMethods = new WeakMap();
 
@@ -1601,13 +1613,85 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * A function that calls 'method' on 'holder', as 'method.bind(holder)' would, but as a closure
    * of this realm rather than a bound function that keeps the realm of 'method'.
    * With 'guardCallbacks' (a parent-realm method) it guards its callbacks however it is called.
+   * With 'grows' (a method of a host list) what it makes counts toward the memory limit.
    */
-  function createMethodForwarder(method, holder, guardCallbacks) {
+  function createMethodForwarder(method, holder, guardCallbacks, grows) {
+    var before = guardCallbacks ? addingMethods.get(method) : undefined;
     var forwarder = guardCallbacks
-      ? (...args) => __ag_ReflectApply(method, holder, guardCallbacksForRealm(args))
-      : (...args) => __ag_ReflectApply(method, holder, args);
+      ? (...args) => {
+          if (before !== undefined && args.length > before) __ag_realmAccounting.charge(args.length - before);
+          return __ag_ReflectApply(method, holder, guardCallbacksForRealm(args));
+        }
+      : (...args) => {
+          var made = __ag_ReflectApply(method, holder, args);
+          if (grows) chargeHostResult(made, holder);
+          return made;
+        };
     forwardedMethods.set(forwarder, method);
     return forwarder;
+  }
+
+  // The methods of this realm's lists that count toward the memory limit when a script calls them.
+  // push, unshift and splice change the list: they run here, and what they add is charged (the
+  // number is how many arguments are not items). The others make a longer list or a text, and the
+  // script gets its own realm's on a copy of the list (see onCopy in ../realm-memory).
+  const addingMethods = new WeakMap([
+    [Array.prototype.push, 0], [Array.prototype.unshift, 0], [Array.prototype.splice, 2]
+  ]);
+  const growingMethods = new WeakMap([
+    [__ag_ReflectGetPrototypeOf(__ag_ReflectGetPrototypeOf([].values())), ['toArray']],
+    [Array.prototype, ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString']]
+  ].flatMap(([prototype, names]) =>
+    names.filter((name) => typeof prototype[name] === 'function').map((name) => [prototype[name], name])));
+
+  function growingListMethod(value, list) {
+    var name = growingMethods.get(value);
+    return name === 'toString' && growingMethods.get(list.join) !== 'join' ? undefined : name;
+  }
+
+  /**
+   * Puts the items of a list of this realm (or what an iterator of it yields) into 'copy', an array
+   * of the script's realm, each as the script may hold it. For flatMap, whose callback can change
+   * the list, it is the first item at or after 'from'.
+   */
+  function copyItems(name, list, copy, from) {
+    if (name === 'toArray') {
+      var next = list.next;
+      for (var count = 0; ; count++) {
+        var step = __ag_ReflectApply(next, list, []);
+        if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+          throw createSafeError('Iterator result ' + String(step) + ' is not an object', 'TypeError');
+        }
+        if (step.done) return;
+        __ag_realmAccounting.anotherItem(count + 1);
+        copy[count] = toScriptValue(step.value);
+      }
+    }
+    var length = from === 0 ? list.length : copy.length;
+    for (var i = from; i < length; i++) {
+      if (!(i in list)) continue;
+      copy[i] = toScriptValue(list[i]);
+      if (name === 'flatMap') break;
+    }
+    if (copy.length !== length) copy.length = length;
+  }
+
+  // The refusal of a charge below. 'call' and 'apply' of a list method pass through the host (see
+  // callHostFunction), which hands on the text of an error only.
+  var hostResultRefusal = null;
+
+  /** Charges what a method of a host list or iterator made: the slots beyond that list's, or the text. */
+  function chargeHostResult(made, holder) {
+    try {
+      if (typeof made === 'string') {
+        __ag_realmAccounting.chargeText(made.length);
+      } else if (__ag_ArrayIsArray(made)) {
+        __ag_realmAccounting.charge(made.length - (__ag_ArrayIsArray(holder) ? holder.length : 0));
+      }
+    } catch (refusal) {
+      hostResultRefusal = refusal;
+      throw refusal;
+    }
   }
 
   /** A function of this realm that answers with a fixed text (see hostFunctionText). */
@@ -2239,6 +2323,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
     // A function read off obj as the script gets it: a method of a host value is called on obj.
     function memberFunction(value, propName) {
+      if (scriptArray !== null && value === __ag_Array) {
+        return scriptArray;
+      }
       if (host && hostCompilesSource(value)) {
         return createSecureProxy(refuseCompiling, depth + 1, false);
       }
@@ -2272,7 +2359,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (refusedMethod) {
         return refusedMethod;
       }
-      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object');
+      var growing = foreign && typeof obj === 'object' ? growingListMethod(value, obj) : undefined;
+      if (growing !== undefined && __ag_realmAccounting.onCopy !== null) {
+        var fill = guarded(function(copy, from) { copyItems(growing, obj, copy, from); });
+        // The first call checks that stack is left, for the items that follow at the same depth too
+        return __ag_realmAccounting.onCopy(growing, value.length, proxy,
+          __ag_innerMembrane.wrap(fill, true), __ag_innerMembrane.wrap(fill, false));
+      }
+      var method = createMethodForwarder(value, obj, foreign && typeof obj === 'object', hostBuiltin === 'grows');
       if (hostBuiltin) {
         ungatedHostFunctions.add(method);
       }
@@ -2688,7 +2782,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   /**
    * Parse the host invoker's JSON envelope into a parent-realm value, or throw its error.
    */
-  function decodeGlobalFunctionResult(envelopeJson) {
+  function decodeGlobalFunctionResult(envelopeJson, refusal) {
     if (typeof envelopeJson !== 'string') {
       throw createSafeError('Global function bridge returned an invalid response');
     }
@@ -2704,6 +2798,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (envelope.ok === true) {
       return __ag_hasOwnProperty.call(envelope, 'value') ? envelope.value : undefined;
     }
+    if (refusal) throw refusal;
     var failure = envelope.error;
     var message = (failure && typeof failure.message === 'string') ? failure.message : 'Global function call failed';
     var name = (failure && typeof failure.name === 'string') ? failure.name : 'Error';
@@ -2735,9 +2830,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // The script's 'this' is never passed: a method read off a host object is a forwarder that
     // already calls it on that object, and a bare host function has no receiver to honor. The
     // host sanitizes the arguments into plain host data before the function sees them.
+    hostResultRefusal = null;
     var outcome = hostInvokeGlobal(target, undefined, args);
     if (typeof outcome === 'string') {
-      return createSecureProxy(decodeGlobalFunctionResult(outcome));
+      return createSecureProxy(decodeGlobalFunctionResult(outcome, hostResultRefusal));
     }
 
     // A host function that returned a thenable: settle to a sanitized parent-realm value. The
@@ -2779,17 +2875,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       }
     }
 
-    // Suspicious sequence detection
-    // NOTE: User-provided pattern functions can throw; those errors are intentionally ignored to avoid
-    // breaking the sandbox due to a buggy detector. If a detector returns true, we always fail closed.
+    // Suspicious sequence detection. A detector that throws refuses the call, and the refusal
+    // names it.
     if (validationConfig.blockSuspiciousSequences && !replayed) {
       for (var j = 0; j < suspiciousPatterns.length; j++) {
         var pattern = suspiciousPatterns[j];
-        var detected = false;
+        var detected;
         try {
           detected = !!pattern.detect(operationName, args, operationHistory);
         } catch (e) {
-          detected = false;
+          throw refuseToolCall('SUSPICIOUS_SEQUENCE', operationName, 'Suspicious pattern detector failed: ' + pattern.description + ' [' + pattern.id + ']', pattern.id);
         }
         if (detected) {
           throw refuseToolCall('SUSPICIOUS_SEQUENCE', operationName, 'Suspicious pattern detected: ' + pattern.description + ' [' + pattern.id + ']', pattern.id);
@@ -2912,6 +3007,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // More members to visit than the limit has bytes: a tool request is refused, a console object is written as text
   var TOO_MANY = {};
   var textWithin = ${TEXT_WITHIN_SOURCE}(__ag_ArrayIsArray, __ag_String, WeakSet, __ag_objectCreate, TOO_LARGE);
+  var utf8Length = ${UTF8_LENGTH_SOURCE}(__ag_StringCharCodeAt);
   function stringifyWithin(value, limit) {
     var bytes = 0;
     var visits = 0;
@@ -3379,13 +3475,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       }
       // The line is measured as it is built: an object is written within the room the limit leaves
       var output = '';
+      var outputBytes = 0;
       for (var i = 0; i < arguments.length; i++) {
         var a = arguments[i];
         var text;
         if (a === undefined) text = 'undefined';
         else if (a === null) text = 'null';
         else if (typeof a === 'object') {
-          var room = maxConsoleBytes - consoleStats.totalBytes - output.length - (i > 0 ? 1 : 0);
+          var room = maxConsoleBytes - consoleStats.totalBytes - outputBytes - (i > 0 ? 1 : 0);
           try {
             if (room <= 0) throw TOO_LARGE;
             try {
@@ -3406,9 +3503,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           }
         } else text = String(a);
         output += (i > 0 ? ' ' : '') + text;
-        if (consoleStats.totalBytes + output.length > maxConsoleBytes) break;
+        outputBytes += (i > 0 ? 1 : 0) + utf8Length(text, maxConsoleBytes);
+        if (consoleStats.totalBytes + outputBytes > maxConsoleBytes) break;
       }
-      consoleStats.totalBytes += output.length;
+      consoleStats.totalBytes += outputBytes;
       if (consoleStats.totalBytes > maxConsoleBytes) {
         throw createSafeError('Console output size limit exceeded (max: ' + maxConsoleBytes + ' bytes). This limit prevents I/O flood attacks.');
       }
@@ -3717,7 +3815,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
   // without a memory limit the helpers count nothing.
   // The accounting goes to the host, which charges what it still holds back once the script is over
-  var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit))}, {
+  var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
   if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting);
@@ -4015,9 +4113,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     'getOwnPropertyDescriptors'
   ];
 
+  // The objects that stand for a text, as the script holds them
+  const textObjects = new WeakSet();
+
   var SafeObject = function(value) {
     if (value === null || value === undefined) return {};
-    return Object(value);
+    // The object of a primitive is one of the inner realm, whose methods count what they make
+    var object = createSecureProxy(innerIntrinsics.Object(value), 0, false);
+    if (typeof value === 'string') textObjects.add(object);
+    return object;
   };
 
   // Copy safe static methods
@@ -4030,6 +4134,19 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var m = safeObjectMethods[i];
     if (m in Object) SafeObject[m] = Object[m];
   }
+
+  // The lists of a text have an item for each character, counted like the ones Array.from makes of it
+  ['keys', 'values', 'entries', 'getOwnPropertyNames'].forEach(function(name) {
+    var list = Object[name];
+    SafeObject[name] = { [name](value) {
+      if (typeof value === 'string' || textObjects.has(value) ||
+          (value !== null && typeof value === 'object' && hostIsBoxedPrimitive !== null && hostIsBoxedPrimitive(value))) {
+        // (The names of a text include its length)
+        __ag_realmAccounting.makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), 'Object.' + name);
+      }
+      return list(value);
+    } }[name];
+  });
 
   // Safe Object.create without property descriptors
   SafeObject.create = function(proto, props) {
@@ -4058,6 +4175,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var getIntrinsicsCode =
       '({ ' +
       '  Array: Array, ' +
+      '  Object: Object, ' +
       '  objectAssign: Object.assign, ' +
       '  String: String, ' +
       '  Number: Number, ' +
@@ -4132,6 +4250,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     encodeURIComponent: innerIntrinsics.encodeURIComponent,
     decodeURIComponent: innerIntrinsics.decodeURIComponent
   };
+  if (${setsArrayConstructor && memoryLimit > 0}) scriptArray = safeGlobals.Array;
 
   // SECURITY FIX (Vector 640): Use enumerable: false for defense-in-depth
   // While standard globals (Math, JSON, etc.) are less sensitive than internal functions,

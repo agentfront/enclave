@@ -510,6 +510,15 @@ export interface LocalLlmConfig {
    * ```
    */
   customAnalyzer?: CustomAnalyzer;
+
+  /**
+   * How long one call of `customAnalyzer.analyze` may take, in milliseconds (1 to 2147483647). An
+   * analyzer that has not answered by then has failed, like one that throws: the rule-based scorer
+   * answers for it, or with `fallbackToRules: false` `failOpen` of the gate decides about the script.
+   * `customAnalyzer.initialize` has no limit.
+   * @default 5000
+   */
+  timeoutMs?: number;
 }
 
 /**

@@ -86,10 +86,29 @@ function adaptRequest(req: ExpressRequest, res?: ExpressResponse): BrokerRequest
 }
 
 /**
+ * Whether a response is still being sent, for a response that reports its events: `finish` when
+ * all of it was handed to the connection, `close` when the connection has closed before. A
+ * response that waits behind another one on its connection has no `close` event in every version
+ * of Node.js, so the connection is asked as well.
+ */
+function openState(req: ExpressRequest, res: ExpressResponse): (() => boolean) | undefined {
+  if (!res.on) return undefined;
+  const { socket } = req;
+  let isOver = false;
+  const over = (): void => {
+    isOver = true;
+  };
+  res.on('finish', over);
+  res.on('close', over);
+  return () => !isOver && !socket?.destroyed;
+}
+
+/**
  * Adapt Express response to BrokerResponse
  */
-function adaptResponse(res: ExpressResponse): BrokerResponse {
+function adaptResponse(req: ExpressRequest, res: ExpressResponse): BrokerResponse {
   return {
+    isOpen: openState(req, res),
     status(code: number) {
       res.status(code);
       return this;
@@ -151,7 +170,7 @@ export function createExpressRouter(handler: SessionHandler): ExpressRouter {
       path: route.path,
       handler: (req: ExpressRequest, res: ExpressResponse) => {
         const brokerReq = adaptRequest(req, res);
-        const brokerRes = adaptResponse(res);
+        const brokerRes = adaptResponse(req, res);
         route.handler(brokerReq, brokerRes).catch((error) => {
           console.error('Route handler error:', error);
           if (!res.setHeader) return;
@@ -208,7 +227,7 @@ export function registerExpressRoutes(router: ExpressRouter, handler: SessionHan
     const method = route.method.toLowerCase() as 'get' | 'post' | 'delete' | 'options';
     const expressHandler = (req: ExpressRequest, res: ExpressResponse) => {
       const brokerReq = adaptRequest(req, res);
-      const brokerRes = adaptResponse(res);
+      const brokerRes = adaptResponse(req, res);
       route.handler(brokerReq, brokerRes).catch((error) => {
         console.error('Route handler error:', error);
         try {

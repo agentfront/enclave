@@ -82,13 +82,16 @@ function generateOuterIframeScript(options: OuterIframeBootstrapOptions, innerHt
   // ============================================================
   // Validation Configuration
   // ============================================================
-  var validationConfig = ${safeJsonStringify({
-    validateOperationNames: validationConfig.validateOperationNames,
-    maxOperationsPerSecond: validationConfig.maxOperationsPerSecond,
-    blockSuspiciousSequences: validationConfig.blockSuspiciousSequences,
-    rapidEnumerationThreshold: validationConfig.rapidEnumerationThreshold,
-    rapidEnumerationOverrides: validationConfig.rapidEnumerationOverrides,
-  })};
+  // Parsed, not written as a literal: an override is a key of its own whatever the tool is called
+  var validationConfig = JSON.parse(${safeJsonStringify(
+    JSON.stringify({
+      validateOperationNames: validationConfig.validateOperationNames,
+      maxOperationsPerSecond: validationConfig.maxOperationsPerSecond,
+      blockSuspiciousSequences: validationConfig.blockSuspiciousSequences,
+      rapidEnumerationThreshold: validationConfig.rapidEnumerationThreshold,
+      rapidEnumerationOverrides: validationConfig.rapidEnumerationOverrides,
+    }),
+  )});
 
   ${
     validationConfig.allowedOperationPatternSource
@@ -162,13 +165,15 @@ function generateOuterIframeScript(options: OuterIframeBootstrapOptions, innerHt
       }
     }
 
-    // Suspicious sequence detection
+    // Suspicious sequence detection. A detector that throws refuses the call.
     if (validationConfig.blockSuspiciousSequences) {
       for (var j = 0; j < suspiciousPatterns.length; j++) {
         var pattern = suspiciousPatterns[j];
-        var detected = false;
+        var detected;
         try { detected = !!pattern.detect(operationName, args, operationHistory); }
-        catch(e) { detected = false; }
+        catch(e) {
+          throw createSafeError('Suspicious pattern detector failed: ' + pattern.description + ' [' + pattern.id + ']');
+        }
         if (detected) {
           throw createSafeError('Suspicious pattern detected: ' + pattern.description + ' [' + pattern.id + ']');
         }
@@ -370,8 +375,6 @@ function generateOuterIframeScript(options: OuterIframeBootstrapOptions, innerHt
 
 /**
  * Dangerous patterns that should not appear in detectBody.
- * Duplicated from libs/core/src/double-vm/suspicious-patterns.ts
- * because the browser package does not depend on core.
  */
 const DANGEROUS_BODY_PATTERNS = [
   /\bfunction\s+[a-zA-Z_$][a-zA-Z0-9_$]*\s*\(/g, // Named function declarations

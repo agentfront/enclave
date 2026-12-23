@@ -14,6 +14,7 @@ import type { Scorer } from './scorer.interface';
 import { FeatureExtractor } from './feature-extractor';
 import { ScoringCache } from './cache';
 import { DisabledScorer, RuleBasedScorer, ExternalApiScorer, ProgressiveScorer, LocalLlmScorer } from './scorers';
+import { assertLocalLlmConfig } from './scorers/local-llm.scorer';
 import type { ScoringGateConfig, ScoringGateResult, ScorerType, NormalizedScoringConfig } from './types';
 import { normalizeScoringConfig } from './types';
 
@@ -31,6 +32,8 @@ export class ScoringGate {
   constructor(config: ScoringGateConfig) {
     // Normalize configuration (handles both legacy and new progressive mode)
     this.config = normalizeScoringConfig(config);
+    // Here and not when the scorer is made: that is at the first evaluation, where `failOpen` decides
+    if (this.config.localLlm) assertLocalLlmConfig(this.config.localLlm);
 
     this.extractor = new FeatureExtractor({ toolNamespaces: this.config.toolNamespaces });
 

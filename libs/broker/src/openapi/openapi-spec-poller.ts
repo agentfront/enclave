@@ -8,6 +8,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { credentialsOf, redactCredentials } from './credential-redaction';
 import { sha256Hex } from './hash-utils';
 import { fetchOriginBound, readBodyText } from './http-utils';
 import { DEFAULT_MAX_SPEC_BYTES } from './openapi-tool-loader';
@@ -263,6 +264,7 @@ export class OpenApiSpecPoller extends EventEmitter {
         // A redirect that comes back to the specification's origin gets its headers again
         restoreOnOrigin: true,
         signal: controller.signal,
+        credentials: () => credentialsOf(headers),
       });
 
       if (runSignal.aborted) return;
@@ -274,7 +276,7 @@ export class OpenApiSpecPoller extends EventEmitter {
       }
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        throw new Error(`HTTP ${response.status}: ${redactCredentials(response.statusText, credentialsOf(headers))}`);
       }
 
       // Read response headers (defer storing until body is fully processed)

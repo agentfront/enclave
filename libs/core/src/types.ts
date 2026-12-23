@@ -503,7 +503,8 @@ export interface EnclaveConfig {
    * a MemoryLimitError if the limit is exceeded. Tracking adds ~5-10% overhead.
    *
    * Note: This is enforced via allocation tracking, not V8 heap limits. The VM adapter counts
-   * operations that make text and arrays grow; copies, objects, Maps and Sets are not counted.
+   * operations that make text and arrays grow, and the new entries of a Set or Map (16 bytes each);
+   * copies and objects are not counted.
    * The portable interpreter additionally charges copied host-function results and tool responses
    * by serialized size.
    * For the engine's own limit, use the worker_threads adapter.
@@ -534,7 +535,7 @@ export interface EnclaveConfig {
    *   the engine enforces (`workerPoolConfig.memoryLimitPerWorker`) and a hard stop: a script
    *   that does not end is terminated with its worker. Custom globals reach a worker as JSON
    *   data, so functions in `globals` are not available there.
-   * - `'isolated-vm'`: reserved, not implemented.
+   * - `'isolated-vm'`: reserved, not implemented: the constructor refuses it.
    *
    * To run scripts with an adapter of your own, pass `sandboxAdapter`.
    * Default: 'vm'
@@ -566,7 +567,7 @@ export interface EnclaveConfig {
   toolBridge?: ToolBridgeConfig;
 
   /**
-   * Maximum total console output in bytes
+   * Maximum total console output in bytes, counted in UTF-8
    * Default: Determined by securityLevel (1MB for STANDARD)
    * Prevents I/O flood attacks via console.log spam
    */
@@ -758,6 +759,15 @@ export interface ExecutionContext {
   freezeBuiltinPrototypes?: boolean;
 
   /**
+   * Whether `constructor` of an array names the `Array` a script has. The enclave sets it. The VM
+   * adapters then replace that property in the script's realm, and from then on the engine takes a
+   * slower path for `slice`, `map`, `filter` and `splice` in the whole thread, whatever array they
+   * are called on, and a little more time for `concat`, `flat` and `flatMap`. Absent or false: the
+   * property is left alone.
+   */
+  setsArrayConstructor?: boolean;
+
+  /**
    * Statistics tracker
    */
   stats: ExecutionStats;
@@ -771,6 +781,12 @@ export interface ExecutionContext {
    * Whether execution has been aborted
    */
   aborted: boolean;
+
+  /**
+   * Whether the enclave was disposed after this run began. An adapter that lets a script wait
+   * (for a free worker) asks once more before it starts the script.
+   */
+  isDisposed?: () => boolean;
 
   /**
    * Tool handler
@@ -1047,6 +1063,12 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
 
   /**
    * Whether to validate AgentScript code before execution
+   *
+   * With `false` and a `memoryLimit` (1 MB by default), `slice`, `map`, `filter` and `splice` are
+   * slower for every array of the thread once a script has run, until the thread ends; `concat`,
+   * `flat` and `flatMap` take about 50 ns more per call. With the worker_threads adapter that is
+   * the worker's thread. The presets `standard` and `permissive` do the same with validation on.
+   *
    * Default: true
    */
   validate?: boolean;
@@ -1315,7 +1337,8 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    *
    * The enclave still validates and transforms every script first, but isolation is then the
    * adapter's job: it receives the transformed code and the `ExecutionContext` (limits, tool
-   * handler, stats, abort signal) and must enforce them. The caller owns the adapter:
+   * handler, stats, abort signal) and must enforce them. The members of `doubleVm.parentValidation`
+   * that are set are applied by the enclave, in front of the tool handler. The caller owns the adapter:
    * `Enclave.dispose()` does not dispose it, so one adapter can serve several enclaves.
    *
    * @example
@@ -1375,7 +1398,8 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    *   },
    * });
    *
-   * // SECURITY WARNING: Disable (not recommended for production)
+   * // SECURITY WARNING: Disable (not recommended for production). The members of
+   * // `parentValidation` that are set still apply, without the defaults of the double VM.
    * const enclave = new Enclave({
    *   doubleVm: { enabled: false },
    * });

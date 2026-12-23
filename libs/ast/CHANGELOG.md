@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The score is 60**: a warning, not a refusal, with the default thresholds (`WARN` 50, `BLOCK` 80). The STANDARD pre-scanner and `NoRegexLiteralRule` with `analysisLevel: 'polynomial'` warn on such a literal (`PRESCANNER_REDOS`, `REGEX_REDOS_SUSPICIOUS`) and let the script through; `NoRegexMethodsRule` refuses a string pattern from its `blockThreshold` (80) only, so it lets one through as before. A rule given a lower `blockThreshold` (60 or less) refuses it (`REGEX_REDOS_VULNERABLE`). A pattern that matches a stronger type keeps that type's name (`.*a.*` stays `multiple_greedy`). At the level `catastrophic` (STRICT, SECURE, and AgentScript, which refuses regex literals) nothing changes.
 - **`overlapping_classes` is no longer reported.** It matched the text `[..]+[..]+` without looking at the classes, so `[a-z]+[0-9]+` scored 50 (`vulnerable: true`); a pair of classes that share a character is now `overlapping_quantifiers`, and a pair of ASCII classes that does not is not reported. Above U+007F the sets are two buckets (white space, and the rest), so two classes of different characters there can still be reported (`[\u00a0]+[\u1680]+`). `REDOS_PATTERNS.OVERLAPPING_CLASSES` stays exported, deprecated.
 
+### Changed
+
+- **The step budget of a computed key.** With the STRICT, SECURE or STANDARD preset used alone, a key that takes many steps to follow reaches the budget earlier and is reported as `STATIC_KEY_UNRESOLVED`: a constant table of about 3,000 entries that is read more than about a thousand times, or a key that is joined in a loop from seven or more different constants. The AgentScript preset, which `Enclave` uses by default, accepts both.
+- **`+=` that is rewritten to a function** (`transformConcatenation`, `guardComputedMemberKeys`): the object and the key of its target are evaluated once, and the key is guarded once, for its read and its write.
+
 ### Security
 
 GHSA-jqf3-vx4j-7p22 and what is like it. The report named two spellings of a computed key the validator did not read, and 2.20.0 closed those two. The class behind them is closed here; the invariants are ATK-PCHAIN, ATK-REFL, ATK-TSTR and ATK-VBOUND in `SECURITY-TESTS.md`.
