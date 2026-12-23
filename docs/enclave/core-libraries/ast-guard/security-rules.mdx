@@ -110,6 +110,8 @@ const rule = new StaticCallTargetRule({
 **Allows:**
 - `callTool('users:list', {})` - Static string literal
 
+With `allowedToolNames`, only the names it lists are allowed. Left out, every name is allowed.
+
 With `requireDirectCall: true` (as in the AgentScript preset) nothing else may be done with the target function: no alias, no `.call` / `.apply` / `.bind`, no tagged template, no passing it as a value.
 
 ## NoRegexLiteralRule

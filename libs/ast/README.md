@@ -315,7 +315,7 @@ const rules = createAgentScriptPreset({
   },
   staticCallTarget: {
     enabled: true,
-    allowedToolNames: ['users:list', 'users:get'], // Optional allowlist
+    allowedToolNames: ['users:list', 'users:get'], // Optional allowlist: left out, every tool is allowed
   },
 });
 ```

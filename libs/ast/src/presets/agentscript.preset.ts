@@ -418,7 +418,8 @@ export interface AgentScriptOptions {
     enabled?: boolean;
     /**
      * Whitelist of allowed tool names (exact strings or RegExp patterns)
-     * If provided, only these tools can be called
+     * If provided, only these tools can be called.
+     * Left out, every tool can be called
      */
     allowedToolNames?: (string | RegExp)[];
   };
