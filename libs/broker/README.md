@@ -285,6 +285,7 @@ await source.start();
 - A failure while polling is reported with the `error` event when it has a listener, and in `source.getStats()` (`pollHealth`, `lastError`) either way. The tools of the last specification that was applied stay registered. Tools are replaced in one step, and a source never replaces a tool it does not manage.
 - A path parameter fills its own segment of the path: a value that would leave the segment empty or turn it into `.` or `..` fails the call.
 - The credential (`auth`) and `loaderOptions.headers` go to the origin of `baseUrl` only. They are not sent with the request for the specification when it is on another origin (use `headers` of the source for what the specification host needs), and a redirect to another origin is followed without them. A header parameter of the specification cannot replace them.
+- A call the upstream answers with an error throws `HTTP <status>`, the status text and the first 4,096 characters of the body. The credential and the values of `loaderOptions.headers` are replaced by `[REDACTED]` in it. A value is recognised as a whole or without its scheme (`Bearer`), and so are the user name and the password of `Basic`, the cookies of `Cookie` and the parameters of `Authorization`. The values of `Accept`, `Accept-Language`, `Content-Type` and `User-Agent`, `true`, `false` and texts of less than four characters stay readable. A successful answer with a JSON content type that is not JSON fails the call with `HTTP <status>: the answer is not valid JSON`.
 
 ## Security notes
 

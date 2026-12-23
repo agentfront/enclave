@@ -9,7 +9,8 @@
 
 import { z } from 'zod';
 import { sha256Hex } from './hash-utils';
-import { fetchOriginBound, readBodyText, sameOrigin } from './http-utils';
+import { credentialsOf, longestWriting, redactCredentials } from './credential-redaction';
+import { fetchOriginBound, parseJson, readBodyStart, readBodyText, sameOrigin } from './http-utils';
 import { timerDelay } from '../limits';
 import type { ToolDefinition, ToolContext } from '../tool-registry';
 
@@ -29,9 +30,19 @@ export const DEFAULT_MAX_SPEC_BYTES = 32 * 1024 * 1024;
 const DEFAULT_SPEC_TIMEOUT_MS = 30000;
 
 /**
- * How much of the body of an upstream error is put into the error of the tool call.
+ * How much of the body of an upstream error is put into the error of the tool call, in chars.
  */
-const MAX_ERROR_BODY_BYTES = 4096;
+const MAX_ERROR_BODY_LENGTH = 4096;
+
+/**
+ * How long the part of an error body that follows it is waited for, in ms.
+ */
+const ERROR_BODY_AHEAD_MS = 250;
+
+/**
+ * How much of the status text of an upstream error is put into the error of the tool call.
+ */
+const MAX_STATUS_TEXT_LENGTH = 128;
 
 /**
  * Options for the OpenAPI tool loader.
@@ -137,13 +148,18 @@ export class OpenApiToolLoader {
     );
     let parsed: unknown;
     try {
-      const response = await fetchOriginBound(url, { method: 'GET', headers, signal: controller.signal });
+      const response = await fetchOriginBound(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+        credentials: () => credentialsOf(headers),
+      });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(`Failed to fetch OpenAPI spec from ${url}: ${response.status}`);
       }
       const text = await readBodyText(response, positive(options?.maxSpecBytes) ?? DEFAULT_MAX_SPEC_BYTES);
-      parsed = JSON.parse(text);
+      parsed = parseJson(text, `The OpenAPI spec from ${url} is not valid JSON`);
     } catch (error) {
       if (controller.signal.aborted) {
         throw new Error(`Timed out fetching OpenAPI spec from ${url}`);
@@ -394,14 +410,6 @@ export class OpenApiToolLoader {
   }
 
   /**
-   * Check if a content-type string represents a JSON media type.
-   * Matches 'application/json' and structured syntax suffix '+json' (RFC 6838).
-   */
-  private static isJsonContentType(contentType: string): boolean {
-    return contentType.includes('application/json') || contentType.includes('+json');
-  }
-
-  /**
    * Map an OpenAPI schema type to the corresponding Zod type.
    */
   private mapOpenApiType(schema?: Record<string, unknown>): z.ZodType {
@@ -559,15 +567,17 @@ export class OpenApiToolLoader {
           }
         }
       }
-      for (const [name, value] of Object.entries(headers)) {
+      const authHeaders: Record<string, string> = {};
+      OpenApiToolLoader.applyAuth(authHeaders, auth);
+      for (const [name, value] of [...Object.entries(headers), ...Object.entries(authHeaders)]) {
         setHeader(requestHeaders, name, value);
       }
-      OpenApiToolLoader.applyAuth(requestHeaders, auth);
+      const credentials = (): string[] => credentialsOf(headers, authHeaders);
 
       // Build the request body
       let body: BodyInit | undefined;
       if (hasBody) {
-        if (OpenApiToolLoader.isJsonContentType(resolvedMediaType)) {
+        if (isJsonContentType(resolvedMediaType)) {
           body = JSON.stringify(params['body']);
         } else if (resolvedMediaType === 'application/x-www-form-urlencoded') {
           body = new URLSearchParams(params['body'] as Record<string, string>).toString();
@@ -592,34 +602,56 @@ export class OpenApiToolLoader {
         headers: requestHeaders,
         body,
         signal: context.signal,
+        credentials,
       });
 
-      if (!response.ok) {
-        const contentType = response.headers.get('content-type') ?? '';
-        let errorBody: string;
-        try {
-          errorBody = await readBodyText(response, MAX_ERROR_BODY_BYTES, true);
-          if (OpenApiToolLoader.isJsonContentType(contentType)) {
-            try {
-              errorBody = JSON.stringify(JSON.parse(errorBody));
-            } catch {
-              // Not complete JSON: keep the text
-            }
-          }
-        } catch {
-          errorBody = '';
-        }
-        throw new Error(`HTTP ${response.status} ${response.statusText.slice(0, 128)}: ${errorBody}`);
-      }
+      if (!response.ok) throw await upstreamError(response, credentials());
 
       const contentType = response.headers.get('content-type') ?? '';
       const text = await readBodyText(response, maxResponseBytes);
 
-      if (OpenApiToolLoader.isJsonContentType(contentType)) {
-        return JSON.parse(text);
+      if (isJsonContentType(contentType)) {
+        return parseJson(text, `HTTP ${response.status}: the answer is not valid JSON`);
       }
       return text;
     };
+  }
+}
+
+/**
+ * Whether a content type is a JSON media type: `application/json`, or one with the suffix `+json` (RFC 6838).
+ */
+function isJsonContentType(contentType: string): boolean {
+  return contentType.includes('application/json') || contentType.includes('+json');
+}
+
+/**
+ * The error of a tool call the upstream answered with an error: the status, and the start of the
+ * body, both without the configured header values.
+ */
+async function upstreamError(response: Response, credentials: string[]): Promise<Error> {
+  // A value at the end of the part that is shown is recognised by the text after it
+  const { text, complete } = await readBodyStart(
+    response,
+    MAX_ERROR_BODY_LENGTH,
+    longestWriting(credentials),
+    ERROR_BODY_AHEAD_MS,
+  );
+  const isJson = isJsonContentType(response.headers.get('content-type') ?? '');
+  const compact = complete && isJson ? compactJson(redactCredentials(text, credentials)) : undefined;
+  const body = redactCredentials(compact ?? text, credentials, { limit: MAX_ERROR_BODY_LENGTH, complete });
+  const statusText = redactCredentials(response.statusText, credentials, { limit: MAX_STATUS_TEXT_LENGTH });
+  return new Error(`HTTP ${response.status} ${statusText}: ${body}`);
+}
+
+/**
+ * A JSON text without its white space, or undefined when it is not JSON.
+ */
+function compactJson(text: string): string | undefined {
+  try {
+    return JSON.stringify(JSON.parse(text));
+  } catch {
+    return undefined;
   }
 }
 

@@ -7,6 +7,8 @@
  * @packageDocumentation
  */
 
+import { redactCredentials } from './credential-redaction';
+
 /**
  * Redirects followed for one request.
  */
@@ -48,16 +50,13 @@ async function discard(response: Response): Promise<void> {
 /**
  * Read a response body as text, up to `maxBytes`. Reading stops at the limit.
  *
- * @param truncate - return what was read up to the limit instead of throwing
- * @throws ResponseTooLargeError when the body is larger and `truncate` is not set
+ * @throws ResponseTooLargeError when the body is larger
  */
-export async function readBodyText(response: Response, maxBytes: number, truncate = false): Promise<string> {
-  if (!truncate) {
-    const declared = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await discard(response);
-      throw new ResponseTooLargeError(maxBytes);
-    }
+export async function readBodyText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await discard(response);
+    throw new ResponseTooLargeError(maxBytes);
   }
   if (!response.body) {
     return '';
@@ -73,15 +72,75 @@ export async function readBodyText(response: Response, maxBytes: number, truncat
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
-      if (!truncate) {
-        throw new ResponseTooLargeError(maxBytes);
-      }
-      text += decoder.decode(value.subarray(0, value.byteLength - (total - maxBytes)), { stream: true });
-      break;
+      throw new ResponseTooLargeError(maxBytes);
     }
     text += decoder.decode(value, { stream: true });
   }
   return text + decoder.decode();
+}
+
+/** `JSON.parse` that fails with the error text `failure`. */
+export function parseJson(text: string, failure: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(failure);
+  }
+}
+
+/** The start of a response body, and whether the body ends where `text` does. */
+export interface BodyStart {
+  text: string;
+  complete: boolean;
+}
+
+/**
+ * Read the start of a response body as text: `length` chars, and the `ahead` chars after them as
+ * far as they arrive within `aheadMs`. What was read is returned also when reading fails.
+ */
+export async function readBodyStart(
+  response: Response,
+  length: number,
+  ahead: number,
+  aheadMs: number,
+): Promise<BodyStart> {
+  if (!response.body) {
+    return { text: '', complete: true };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const wanted = length + ahead;
+  let text = '';
+  let complete = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let late: Promise<undefined> | undefined;
+  try {
+    while (text.length < wanted) {
+      if (text.length >= length) {
+        late ??= new Promise((resolve) => {
+          timer = setTimeout(() => resolve(undefined), aheadMs);
+        });
+      }
+      const chunk = await (late ? Promise.race([reader.read(), late]) : reader.read());
+      if (chunk === undefined) break;
+      if (chunk.done) {
+        text += decoder.decode();
+        complete = true;
+        break;
+      }
+      // A char takes up to three bytes
+      const bytes = chunk.value.subarray(0, wanted * 3);
+      text += decoder.decode(bytes, { stream: true });
+      if (bytes.length < chunk.value.length) break;
+    }
+  } catch {
+    // The text ends where reading did
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!complete) reader.cancel().catch(() => undefined);
+  return { text, complete };
 }
 
 /**
@@ -103,6 +162,8 @@ export interface OriginBoundRequest {
   restoreOnOrigin?: boolean;
   body?: BodyInit;
   signal?: AbortSignal;
+  /** The credentials of the request (see `credentialsOf`): replaced in the error of a request that cannot be sent */
+  credentials?: () => string[];
 }
 
 /**
@@ -113,7 +174,10 @@ export interface OriginBoundRequest {
  * content type for a body that is sent again is kept), and they are not restored afterwards.
  */
 export async function fetchOriginBound(url: string, request: OriginBoundRequest): Promise<Response> {
-  const origin = new URL(url).origin;
+  const { origin, username, password } = new URL(url);
+  if (username || password) {
+    throw new Error('A URL with a user name or a password cannot be requested');
+  }
   let current = url;
   let method = request.method;
   let body = request.body;
@@ -123,7 +187,11 @@ export async function fetchOriginBound(url: string, request: OriginBoundRequest)
   let headers = own;
 
   for (let hop = 0; ; hop++) {
-    const response = await fetch(current, { method, headers, body, signal: request.signal, redirect: 'manual' });
+    const response = await send(
+      current,
+      { method, headers, body, signal: request.signal, redirect: 'manual' },
+      request.credentials,
+    );
     const location = REDIRECT_STATUS.includes(response.status) ? response.headers.get('location') : null;
     if (!location) {
       return response;
@@ -140,7 +208,7 @@ export async function fetchOriginBound(url: string, request: OriginBoundRequest)
     } catch {
       throw new Error('Redirect to an invalid URL');
     }
-    if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+    if ((next.protocol !== 'http:' && next.protocol !== 'https:') || next.username || next.password) {
       throw new Error('Redirect to an unsupported URL');
     }
 
@@ -162,6 +230,17 @@ export async function fetchOriginBound(url: string, request: OriginBoundRequest)
     }
 
     current = next.href;
+  }
+}
+
+async function send(url: string, init: RequestInit, credentials?: () => string[]): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (!credentials) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    const redacted = redactCredentials(message, credentials());
+    throw redacted === message ? error : new Error(redacted);
   }
 }
 

@@ -10,7 +10,7 @@ import { z } from 'zod';
 import type { ToolConfig } from '@enclave-vm/types';
 
 /** What stands in an error message for the value of a secret. */
-const REDACTED_SECRET = '[REDACTED]';
+export const REDACTED_SECRET = '[REDACTED]';
 
 /**
  * A text of a handler's error with every value in `secretValues` replaced by `REDACTED_SECRET`.
