@@ -41,6 +41,13 @@ export interface SessionConfig extends CreateEnclaveOptions {
   /**
    * Session resource limits
    * Overrides individual config values when provided
+   *
+   * The session applies the ones that are given and has no default for them: `sessionTtlMs` (a
+   * finite number) ends it, a tool call over `maxToolCalls` is refused, output over
+   * `maxStdoutBytes` is dropped, a tool result over `maxToolResultBytes` fails its call, and
+   * `heartbeatIntervalMs` sets the interval of the heartbeats. The others (`toolTimeoutMs`,
+   * `deadlineMs`, `perToolDeadlineMs`, `cancelOnFirstError`) are for what runs the script: nothing
+   * in the session reads them.
    */
   limits?: Partial<SessionLimits>;
 

@@ -693,4 +693,110 @@ describe('Session Module', () => {
       jest.useRealTimers();
     });
   });
+
+  describe('Session limits', () => {
+    beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] }));
+    afterEach(() => jest.useRealTimers());
+
+    function started(options: Parameters<typeof createSession>[0]): Session {
+      const session: Session = createSession({
+        ...options,
+        toolHandler: async (callId) => {
+          await session.submitToolResult({ callId, success: true, value: 'ok' });
+        },
+      });
+      session.start();
+      return session;
+    }
+
+    it('should serve in full what is within the limits', async () => {
+      const limits = { maxToolCalls: 2, maxToolResultBytes: 4, maxStdoutBytes: 5, sessionTtlMs: 1000 };
+      const session = started({ config: { limits } });
+      let output = '';
+      session.events.on((e) => {
+        if (e.type === EventType.Stdout) output += e.payload.chunk;
+      });
+
+      expect(await session.requestToolCall('test', {})).toBe('ok');
+      expect(await session.requestToolCall('test', {})).toBe('ok');
+      session.emitStdout('abc');
+      session.emitStdout('de');
+      jest.advanceTimersByTime(999);
+      session.complete('done');
+
+      expect(output).toBe('abcde');
+      expect(await session.wait()).toMatchObject({ success: true, value: 'done' });
+    });
+
+    it('should not end before a lifetime that is longer than a timer holds', () => {
+      const month = 30 * 24 * 60 * 60 * 1000;
+      const session = started({ ttlMs: month, config: { heartbeatIntervalMs: 0 } });
+      jest.advanceTimersByTime(1);
+      expect(session.state).toBe('running');
+      jest.advanceTimersByTime(month - 2);
+      expect(session.state).toBe('running');
+      session.complete('done');
+    });
+
+    it.each([Infinity, -Infinity, 8.64e15])('should refuse %p as a lifetime by name', (lifetime) => {
+      const message = 'must be a finite number of milliseconds after which there is a valid date';
+
+      expect(() => createSession({ ttlMs: lifetime })).toThrow(`Session ttlMs ${message}`);
+      expect(() => createSession({ config: { limits: { sessionTtlMs: lifetime } } })).toThrow(
+        `Session limits.sessionTtlMs ${message}`,
+      );
+    });
+
+    it('should send a heartbeat with an interval longer than a timer holds when the timer has passed', () => {
+      const session = started({ config: { heartbeatIntervalMs: 2 ** 31 } });
+      let heartbeats = 0;
+      session.events.on((e) => {
+        if (e.type === EventType.Heartbeat) heartbeats++;
+      });
+      jest.advanceTimersByTime(60_000);
+      expect(heartbeats).toBe(0);
+      jest.advanceTimersByTime(2 ** 31 - 1 - 60_000);
+      expect(heartbeats).toBe(1);
+      session.complete('done');
+    });
+
+    it.each<[string, (session: Session) => unknown]>([
+      ['complete()', (session) => session.complete('done')],
+      ['fail()', (session) => session.fail(new Error('failed'))],
+      ['cancel()', (session) => session.cancel('stop')],
+    ])('should leave no timer after %s', async (_name, end) => {
+      const session = started({ ttlMs: 60_000, config: { heartbeatIntervalMs: 1000 } });
+      expect(jest.getTimerCount()).toBeGreaterThan(0);
+      await end(session);
+
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should not keep the process alive until its lifetime has passed', () => {
+      const setTimer = jest.spyOn(globalThis, 'setTimeout');
+      try {
+        const session = started({ ttlMs: 60_000, config: { heartbeatIntervalMs: 0 } });
+        const timers = setTimer.mock.results.map(({ value }) => value as NodeJS.Timeout);
+
+        expect(timers.filter((timer) => timer.hasRef())).toEqual([]);
+        session.complete('done');
+      } finally {
+        setTimer.mockRestore();
+      }
+    });
+
+    it('should not end by itself without a lifetime of its own', () => {
+      const session = started({});
+      jest.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+      expect(session.state).toBe('running');
+      session.complete('done');
+    });
+
+    it('should refuse a limit that is not a number', () => {
+      expect(() => createSession({ config: { limits: { maxToolCalls: '5' as unknown as number } } })).toThrow(
+        /maxToolCalls must be a number/,
+      );
+    });
+  });
 });
