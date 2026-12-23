@@ -566,7 +566,7 @@ export interface EnclaveConfig {
   toolBridge?: ToolBridgeConfig;
 
   /**
-   * Maximum total console output in bytes
+   * Maximum total console output in bytes, counted in UTF-8
    * Default: Determined by securityLevel (1MB for STANDARD)
    * Prevents I/O flood attacks via console.log spam
    */

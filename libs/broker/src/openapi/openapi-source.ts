@@ -8,6 +8,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { parseJson } from './http-utils';
 import { OpenApiSpecPoller } from './openapi-spec-poller';
 import type { OpenApiPollerConfig } from './openapi-spec-poller';
 import { OpenApiToolLoader } from './openapi-tool-loader';
@@ -103,7 +104,7 @@ export class OpenApiSource extends EventEmitter {
       this._syncLock = this._syncLock
         .then(async () => {
           if (this.disposed) return;
-          const parsed: unknown = JSON.parse(spec);
+          const parsed = parseJson(spec, 'The OpenAPI spec is not valid JSON');
           if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
             throw new Error('The OpenAPI spec is not a JSON object');
           }

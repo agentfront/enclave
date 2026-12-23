@@ -25,6 +25,22 @@ function inheritsFrom(prototype: object) {
     value !== null && typeof value === 'object' && ReflectApply(isPrototypeOf, prototype, [value]);
 }
 
+const objectToString = Object.prototype.toString;
+const isError = (Error as { isError?: (value: unknown) => boolean }).isError;
+
+// An error of any realm. Without Error.isError the tag tells, or the text of `stack` where the value has a
+// tag of its own. Both are asked of the value, which may throw.
+function isNativeError(value: unknown): boolean {
+  if (isError) return isError(value);
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    if (ReflectApply(objectToString, value, []) === '[object Error]') return true;
+    return Symbol.toStringTag in value && typeof (value as { stack?: unknown }).stack === 'string';
+  } catch {
+    return false;
+  }
+}
+
 const TypedArrayPrototype: object = ObjectGetPrototypeOf(Uint8Array.prototype);
 const typedArrayTag = getterOf(TypedArrayPrototype, Symbol.toStringTag);
 const isArrayBuffer = brandCheck(getterOf(ArrayBuffer.prototype, 'byteLength'));
@@ -51,6 +67,7 @@ export const types: ValueBrands = {
   isGeneratorObject: (value: unknown) =>
     inheritsFrom(GeneratorPrototype)(value) || inheritsFrom(AsyncGeneratorPrototype)(value),
   isMap: brandCheck(getterOf(Map.prototype, 'size')),
+  isNativeError,
   isMapIterator: inheritsFrom(ObjectGetPrototypeOf(new Map().entries())),
   isPromise: inheritsFrom(Promise.prototype),
   isProxy: () => false,

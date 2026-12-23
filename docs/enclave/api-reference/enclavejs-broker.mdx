@@ -243,14 +243,14 @@ interface SessionHandlerConfig {
 | `allowedOrigins` | Origins that get CORS headers. The default allows every origin |
 | `allowedHeaders` | Request headers a cross-origin page may send besides `Content-Type`, `Accept`, `Last-Event-ID` and `Authorization`, which are always allowed. Name the headers your clients add (an API-key header, say); an entry that is not a header name throws at construction |
 | `sessionList` | Whether `GET /sessions` is served |
-| `maxStreamsPerSession` | Streams one session has open at a time; a further one is answered with `429` |
+| `maxStreamsPerSession` | Streams one session has open at a time; a further one is answered with `429`. A stream is open until its reply was sent or its connection has closed |
 | `maxBufferedBytes` | How far a reader may fall behind before it is disconnected |
 
 <Warning>
 Without `identify`, whoever can reach the routes can list, read, replay and end every session. See [Who may see a session](/enclavejs/broker#who-may-see-a-session).
 </Warning>
 
-`handler.getRoutes()` returns `{ method, path, handler }` entries for other frameworks. `BrokerRequest` carries `method`, `path`, `params`, `query`, `body`, `headers`, `signal` (aborted when the caller goes away) and `raw` (the framework's request object). `BrokerResponse` needs `status()`, `json()`, `setHeader()`, `write()`, `end()` and may offer `flush()`, `bufferedBytes()` and `destroy()`.
+`handler.getRoutes()` returns `{ method, path, handler }` entries for other frameworks. `BrokerRequest` carries `method`, `path`, `params`, `query`, `body`, `headers`, `signal` (aborted when the caller goes away) and `raw` (the framework's request object). `BrokerResponse` needs `status()`, `json()`, `setHeader()`, `write()`, `end()` and may offer `flush()`, `bufferedBytes()`, `destroy()` and `isOpen()`.
 
 `createExpressRouter` is deprecated: it registers no route.
 

@@ -105,6 +105,34 @@ const CORPUS: Array<[string, string]> = [
     `const out = await parallel([1, 2, 3], async (n) => { const r = await callTool('math:add', { a: n, b: 10 }); return r; }); return out;`,
   ],
   [
+    'the pairs of a Map and of entries()',
+    `const m = new Map([['a', 1], ['b', 2]]); const list = ['x', 'y']; const kept = []; for (const pair of m) { kept.push(pair); } for (const pair of list.entries()) { kept.push(pair); } return [[...m], Array.from(m), Array.from(m, ([k, v]) => k + v), [...list.entries()], [...new Set(list).entries()], new Set(m).size, new Map(m).get('b'), Object.fromEntries(m), Math.max(...m.values()), JSON.stringify(m), kept];`,
+  ],
+  [
+    'an iterator read one item at a time',
+    `const turns = ['x', 'y', 'z'].entries(); const first = turns.next(); const rest = [...turns]; return [first.value, first.done, rest, turns.next().done];`,
+  ],
+  [
+    'patterns that take a part of an iterable',
+    `const items = [1, 2, 3, 4].values(); const [a, b] = items; const [, ...others] = [5, 6, 7]; const [c] = items; const [first, , third = 'none'] = new Map([['k', 1]]); const [] = 'text'; let x = 1; let y = 2; [x, y] = [y, x]; return [a, b, c, others, first, third, x, y];`,
+  ],
+  [
+    'spread in arguments, literals and nested calls',
+    `const list = [1, 2, 3]; const all = (...args) => args; const down = (n) => n > 0 ? [...list, ...down(n - 1)] : []; const o = { ...{ a: 1 }, a: 2, b: 3 }; const out = []; out.push(...list, 4); return [all(0, ...list, ...'ab'), down(2), o, out, [, 1].length];`,
+  ],
+  [
+    'reduce and reduceRight with and without a start',
+    `const l = [1, 2, 3]; const at = []; const r = l.reduceRight((acc, v, i) => { at.push(i); return acc + v; }); return [r, at, l.reduce((a, v, i, all) => a + v * i + all.length, 0), l.reduceRight((acc, v) => acc + v, 'x'), l.reduce((acc, v) => acc + v)];`,
+  ],
+  [
+    'a function called where it is written',
+    `const kept = []; const sum = ((a, b = 1) => a + b)(1); const add = ((a) => (b) => a + b)(1); const both = ((a) => { const c = a * 2; return (b) => { kept.push(() => b + c); return b + c; }; })(3)(4); let thrown = ''; try { ((a) => { throw new Error('no ' + a); })('way'); } catch (e) { thrown = e.message; } const waited = await (async (a) => { const r = await callTool('math:add', { a, b: 1 }); return r; })(2); for (let i = 0; i < 3; i++) { ((n) => { kept.push(() => n + i); })(i * 10); } return [sum, add(2), both, thrown, waited, kept.map((read) => read())];`,
+  ],
+  [
+    'an array as the name of a member',
+    `const o = { [['a', 'b']]: 1 }; o[['c', 'd']] = 2; return [o, o[['a', 'b']], Object.fromEntries([[['e', 1], 3]])];`,
+  ],
+  [
     'destructuring with defaults and rest',
     `const { a, b: { c }, d = 4, ...rest } = { a: 1, b: { c: 2 }, e: 5, f: 6 }; const [x, , y = 9, ...tail] = [1, 2, undefined, 4, 5]; return [a, c, d, rest, x, y, tail];`,
   ],
