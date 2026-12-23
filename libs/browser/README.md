@@ -130,6 +130,8 @@ Every numeric limit must be a finite number (except `toolCallGraceMs`, which may
 
 `allowedOperationPattern` and `blockedOperationPatterns` (regular expressions) restrict tool names, as in `@enclave-vm/core`.
 
+A member of `parentValidation` or of `secureProxyConfig` that is `undefined` or `null` was not set and keeps its default. The constructor throws a `TypeError` for a value it cannot apply: an `allowedOperationPattern` that is not a `RegExp`, `blockedOperationPatterns` that are not a list of `RegExp`, a `maxOperationsPerSecond` that is not a finite number, a `rapidEnumerationThreshold` or override that is not an integer of at least 1, and a `customSerializablePatterns` entry without a `detectBody`. A detector that throws refuses the call.
+
 ## Results and Errors
 
 `run()` resolves to an `ExecutionResult`; a script that is refused or fails is reported in `error`:

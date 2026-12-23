@@ -44,6 +44,7 @@ import { SECURITY_LEVEL_CONFIGS, DEFAULT_DOUBLE_IFRAME_CONFIG } from './types';
 import { sanitizeStackTrace } from './utils/sanitize-stack';
 import { isRuntimeName } from './utils/global-names';
 import { MAX_TIMER_DELAY_MS, requireFiniteNumber } from './utils/numeric-option';
+import { assertSerializablePatterns, readToolPolicy, withoutUnset } from './utils/policy-options';
 
 /**
  * Default security level
@@ -92,13 +93,10 @@ const DEFAULT_SERIALIZED_PATTERNS: SerializableSuspiciousPattern[] = [
       var recentSame = history.filter(function(h) {
         return h.operationName === operationName && now - h.timestamp < 5000;
       });
-      var threshold = 30;
-      try {
-        if (typeof validationConfig !== 'undefined') {
-          threshold = (validationConfig.rapidEnumerationOverrides && validationConfig.rapidEnumerationOverrides[operationName])
-            || validationConfig.rapidEnumerationThreshold || 30;
-        }
-      } catch(e) { threshold = 30; }
+      var overrides = validationConfig.rapidEnumerationOverrides;
+      var threshold = Object.prototype.hasOwnProperty.call(overrides, operationName)
+        ? overrides[operationName]
+        : validationConfig.rapidEnumerationThreshold;
       return recentSame.length > threshold;
     `,
   },
@@ -312,7 +310,7 @@ export class BrowserEnclave {
     // Merge secure proxy config
     const secureProxyConfig: SecureProxyLevelConfig = {
       ...levelConfig.secureProxy,
-      ...(options.secureProxyConfig ?? {}),
+      ...withoutUnset(options.secureProxyConfig),
     };
 
     // Every limit is a finite number. They are compared in three places and written into the
@@ -414,6 +412,7 @@ export class BrowserEnclave {
 
     // Store custom serializable patterns
     this.customSerializablePatterns = options.customSerializablePatterns ?? [];
+    assertSerializablePatterns(this.customSerializablePatterns);
 
     // Build double iframe config
     this.doubleIframeConfig = this.buildDoubleIframeConfig(options.doubleIframe);
@@ -693,6 +692,8 @@ export class BrowserEnclave {
   }
 
   private mergeDoubleIframeConfig(options?: Partial<DoubleIframeConfig>): DoubleIframeConfig {
+    // Without the members that are not set, before the defaults: a spread would put them in their place
+    const policy = readToolPolicy(options?.parentValidation);
     if (!options) {
       return {
         ...DEFAULT_DOUBLE_IFRAME_CONFIG,
@@ -709,10 +710,10 @@ export class BrowserEnclave {
       parentTimeoutBuffer: options.parentTimeoutBuffer ?? DEFAULT_DOUBLE_IFRAME_CONFIG.parentTimeoutBuffer,
       parentValidation: {
         ...DEFAULT_DOUBLE_IFRAME_CONFIG.parentValidation,
-        ...options.parentValidation,
+        ...policy,
         suspiciousPatterns: [
           ...DEFAULT_DOUBLE_IFRAME_CONFIG.parentValidation.suspiciousPatterns,
-          ...(options.parentValidation?.suspiciousPatterns ?? []),
+          ...(policy.suspiciousPatterns ?? []),
         ],
       },
     };

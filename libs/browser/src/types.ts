@@ -429,12 +429,14 @@ export interface BrowserEnclaveOptions {
   maxSanitizeProperties?: number;
 
   /**
-   * Secure proxy configuration override
+   * Secure proxy configuration override. A member that is undefined keeps the value of the level.
    */
   secureProxyConfig?: Partial<SecureProxyLevelConfig>;
 
   /**
-   * Double iframe configuration
+   * Double iframe configuration. A member that is undefined keeps its default; a member of
+   * `parentValidation` that cannot be applied (a pattern given as text, a threshold below 1) is refused
+   * by the constructor.
    */
   doubleIframe?: Partial<DoubleIframeConfig>;
 
@@ -443,7 +445,7 @@ export interface BrowserEnclaveOptions {
    * These are string-based (SerializableSuspiciousPattern[]) and are injected directly
    * into the outer iframe script, where they run next to the built-in ones. For function-based
    * patterns (SuspiciousPattern[]), use doubleIframe.parentValidation.suspiciousPatterns: the
-   * host page evaluates those.
+   * host page evaluates those. The constructor refuses an entry without a `detectBody`.
    */
   customSerializablePatterns?: SerializableSuspiciousPattern[];
 
