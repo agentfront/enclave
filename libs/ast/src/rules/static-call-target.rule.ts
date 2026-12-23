@@ -15,7 +15,8 @@ export interface StaticCallTargetOptions {
   /**
    * Optional whitelist of allowed tool names
    * Supports exact strings or RegExp patterns
-   * If provided, only these tool names are allowed
+   * If provided, only these tool names are allowed.
+   * Left out, every tool name is allowed
    */
   allowedToolNames?: (string | RegExp)[];
 
@@ -149,7 +150,7 @@ export class StaticCallTargetRule implements ValidationRule {
         }
 
         // If allowedToolNames is specified, validate against it
-        if (this.allowedToolNames && this.allowedToolNames.length > 0) {
+        if (this.allowedToolNames) {
           const isAllowed = this.allowedToolNames.some((pattern) => {
             if (typeof pattern === 'string') {
               return pattern === staticStringValue;

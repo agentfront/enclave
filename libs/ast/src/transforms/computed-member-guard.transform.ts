@@ -24,6 +24,9 @@
  *   catches the thrown error, matching the existing code-generation defense.
  * - Only NON-literal keys are wrapped; literals (`obj['x']`, `arr[0]`) are already covered by the
  *   static rules and the runtime membrane, so wrapping them would only add overhead.
+ * - A `+=` that `transformConcatenation` rewrote to a function reads and writes one member under one
+ *   key, its parameter `__ag_key`. That key is guarded once, where it is given to the function:
+ *   the read and the write both use what the guard returned (see `keyArguments`).
  *
  * This is defense-in-depth: the runtime membrane already refuses these keys on host-facing
  * objects. The guard additionally protects plain in-realm objects and fails fast with a clear
@@ -34,6 +37,8 @@
 
 import * as walk from 'acorn-walk';
 import type * as acorn from 'acorn';
+
+import { isAppendKeyName } from './concat.transform';
 
 /** Name of the injected runtime guard helper. Reserved prefix so user code cannot shadow it. */
 export const GUARD_KEY_FN = '__ag_guardKey';
@@ -70,7 +75,7 @@ export const DEFAULT_GUARD_BLOCKED_KEYS = [
  * Result of the computed-member guard transform.
  */
 export interface ComputedMemberGuardResult {
-  /** Number of computed member accesses wrapped with the runtime guard. */
+  /** Number of keys wrapped with the runtime guard. */
   guardedCount: number;
 }
 
@@ -101,6 +106,100 @@ const ${GUARD_KEY_FN} = (__k) => {
 `;
 }
 
+/** The keys that are guarded where a function called in place is given them. */
+interface KeyArguments {
+  /** The calls, and which of their arguments is the key */
+  calls: Array<{ call: any; index: number }>;
+  /** The members that read or write under such a parameter */
+  members: Set<any>;
+}
+
+/**
+ * Find the functions a rewritten `+=` calls in place, `((object, key) => ...)(OBJECT, KEY)`, whose
+ * key can be guarded as an argument instead of at each use.
+ *
+ * That is the same check only if the parameter holds what it was given wherever it is used. So a
+ * name is taken only if, in the whole program, it is nothing but a plain parameter of such a
+ * function and the key of members inside one: never read as a value, assigned or declared again.
+ * With an `eval` or a `with` in the program, which can give a name another value unseen, none is
+ * taken. A key that is not taken is guarded at each use, like any other.
+ */
+function keyArguments(ast: acorn.Node): KeyArguments {
+  const calls = new Map<string, KeyArguments['calls']>();
+  const members = new Map<string, any[]>();
+  const refused = new Set<string>();
+  /** How many functions with this parameter the walk is inside of */
+  const inside = new Map<string, number>();
+  let opaque = false;
+
+  const enter = (name: string, change: number): void => {
+    inside.set(name, (inside.get(name) ?? 0) + change);
+  };
+  const add = <T>(to: Map<string, T[]>, name: string, item: T): void => {
+    const list = to.get(name);
+    if (list) list.push(item);
+    else to.set(name, [item]);
+  };
+  const otherUse = (node: any): void => {
+    refused.add(node.name);
+    if (node.name === 'eval') opaque = true;
+  };
+
+  walk.recursive(ast, undefined, {
+    Identifier: otherUse,
+    VariablePattern: otherUse,
+    WithStatement: () => {
+      opaque = true;
+    },
+    MemberExpression: (node: any, state: unknown, visit: any) => {
+      visit(node.object, state, 'Expression');
+      if (!node.computed) return;
+      const key = node.property;
+      if (key.type === 'Identifier' && inside.get(key.name)) add(members, key.name, node);
+      else visit(key, state, 'Expression');
+    },
+    CallExpression: (node: any, state: unknown, visit: any) => {
+      const { callee, arguments: args } = node;
+      for (const argument of args) visit(argument, state, 'Expression');
+
+      const params: any[] = callee.type === 'ArrowFunctionExpression' ? callee.params : [];
+      const index = params.findIndex((param) => param.type === 'Identifier' && isAppendKeyName(param.name));
+      const given: any[] = args.slice(0, index + 1);
+      if (index < 0 || given.length <= index || given.some((argument) => argument.type === 'SpreadElement')) {
+        visit(callee, state, 'Expression');
+        return;
+      }
+      const { name } = params[index];
+      add(calls, name, { call: node, index });
+      params.forEach((param, at) => {
+        if (at !== index) visit(param, state, 'Pattern');
+      });
+      enter(name, 1);
+      visit(callee.body, state, callee.expression ? 'Expression' : 'Statement');
+      enter(name, -1);
+    },
+  } as walk.RecursiveVisitors<unknown>);
+
+  const found: KeyArguments = { calls: [], members: new Set() };
+  if (opaque) return found;
+  for (const [name, all] of calls) {
+    if (refused.has(name)) continue;
+    for (const call of all) found.calls.push(call);
+    for (const member of members.get(name) ?? []) found.members.add(member);
+  }
+  return found;
+}
+
+/** `key` as the guard returns it. */
+function guarded(key: any): any {
+  return {
+    type: 'CallExpression',
+    callee: { type: 'Identifier', name: GUARD_KEY_FN },
+    arguments: [key],
+    optional: false,
+  };
+}
+
 /**
  * Wrap every dynamic computed member key with a runtime guard call and inject the guard helper.
  *
@@ -109,7 +208,7 @@ const ${GUARD_KEY_FN} = (__k) => {
  * @param ast Program AST to transform
  * @param parse Acorn parse function, used to build the injected helper statements
  * @param options Blocked-key set and behaviour (mirrors the membrane for the security level)
- * @returns Number of guarded accesses
+ * @returns Number of guarded keys
  */
 export function guardComputedMemberKeys(
   ast: acorn.Node,
@@ -130,8 +229,8 @@ export function guardComputedMemberKeys(
     throw new Error('guardComputedMemberKeys requires a Program AST node to inject its runtime helper');
   }
 
-  let guardedCount = 0;
-
+  const members: any[] = [];
+  let appends = false;
   walk.simple(ast as unknown as acorn.Node, {
     MemberExpression: (node: any) => {
       if (!node.computed || !node.property || node.__agGuarded) {
@@ -141,18 +240,23 @@ export function guardComputedMemberKeys(
       if (node.property.type === 'Literal') {
         return;
       }
-
-      const originalKey = node.property;
-      node.property = {
-        type: 'CallExpression',
-        callee: { type: 'Identifier', name: GUARD_KEY_FN },
-        arguments: [originalKey],
-        optional: false,
-      };
-      node.__agGuarded = true;
-      guardedCount++;
+      members.push(node);
+      if (node.property.type === 'Identifier' && isAppendKeyName(node.property.name)) appends = true;
     },
   });
+
+  let guardedCount = 0;
+  const once = appends ? keyArguments(ast) : undefined;
+  for (const { call, index } of once?.calls ?? []) {
+    call.arguments[index] = guarded(call.arguments[index]);
+    guardedCount++;
+  }
+  for (const node of members) {
+    node.__agGuarded = true;
+    if (once?.members.has(node)) continue;
+    node.property = guarded(node.property);
+    guardedCount++;
+  }
 
   if (guardedCount > 0) {
     injectGuardHelper(ast, parse, blockedKeys, options.throwOnBlocked);
