@@ -1606,6 +1606,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // proxy": they are keyed by the wrapped originals as well.)
   const membraneProxies = new WeakSet();
 
+  // The objects that Object(5), Object('text') and Object.create(own) make: they are the script's, made in
+  // its realm, and it holds them without the membrane, like the ones new String('text') and a class make.
+  const scriptValues = new WeakSet();
+
   // The inner half of the membrane, set as soon as the inner realm exists.
   var __ag_innerMembrane = null;
 
@@ -2281,8 +2285,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return obj;
     }
 
-    // Idempotent in both modes: a membrane proxy is never wrapped again.
-    if (membraneProxies.has(obj)) {
+    // Idempotent in both modes: a membrane proxy is never wrapped again. See scriptValues for the others.
+    if (membraneProxies.has(obj) || scriptValues.has(obj)) {
       return obj;
     }
 
@@ -4119,9 +4123,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var SafeObject = function(value) {
     if (value === null || value === undefined) return {};
     // The object of a primitive is one of the inner realm, whose methods count what they make
-    var object = createSecureProxy(innerIntrinsics.Object(value), 0, false);
+    var object = innerIntrinsics.Object(value);
+    if (typeof value !== 'object' && typeof value !== 'function') scriptValues.add(object);
     if (typeof value === 'string') textObjects.add(object);
-    return object;
+    return createSecureProxy(object, 0, false);
   };
 
   // Copy safe static methods
@@ -4153,7 +4158,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (props !== undefined) {
       throw createSafeError('Object.create with property descriptors is not allowed (security restriction)');
     }
-    return Object.create(proto);
+    // See scriptValues: what the script holds without the membrane is its own. (A proto that is no
+    // object is refused here.)
+    if (proto === null || (typeof proto !== 'object' && typeof proto !== 'function') || membraneProxies.has(proto)) {
+      return Object.create(proto);
+    }
+    var created = innerIntrinsics.objectCreate(proto);
+    scriptValues.add(created);
+    return created;
   };
 
   SafeObject.prototype = Object.prototype;
@@ -4177,6 +4189,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       '  Array: Array, ' +
       '  Object: Object, ' +
       '  objectAssign: Object.assign, ' +
+      '  objectCreate: Object.create, ' +
       '  String: String, ' +
       '  Number: Number, ' +
       '  Boolean: Boolean, ' +
