@@ -228,7 +228,7 @@ The constructor checks its options and throws a `TypeError` for a value outside 
 - **Sets and Maps**: every new entry of a script's `Set` or `Map` is charged (16 bytes) before it is added, in both VMs and in the interpreter. The VMs charge them while the transform runs (`transform: true`, the default).
 - **Not counted by the VM adapter**: a copy is free, so a script can hold many arrays that are each within the limit; object literals are not counted.
 
-The portable interpreter additionally charges copied host-function results and tool responses by their serialized size to the cumulative allocation budget.
+The portable interpreter additionally charges copied host-function results and tool responses by their serialized size to the cumulative allocation budget. It also charges a function when it is made, the variables a function holds, and what calls that have not returned hold together. An arrow function written as the callback of an array method, or called where it is written, is free.
 
 A script that goes over the limit fails with `MEMORY_LIMIT_EXCEEDED`, and a script cannot switch the accounting off or reset it. With a limit set, a returned value whose serialized size is estimated above the limit (above 50 MB where the limit is larger) fails with `SERIALIZATION_LIMIT_EXCEEDED`. The limit is an estimate: where the host must survive whatever a script allocates, use the [worker pool](#worker-pool-adapter), whose workers have a heap limit of the engine, or a child process or container with a memory limit of the operating system.
 

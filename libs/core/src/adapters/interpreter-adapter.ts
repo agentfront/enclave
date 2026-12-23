@@ -30,9 +30,11 @@ import {
   Interpreter,
   MAX_JOIN_LENGTH,
   StepLimitError,
+  handsOutPairs,
   isBlockedKey,
   isEngineCalledKey,
   isScriptError,
+  makesPairs,
   takesArraysAsData,
 } from '../interpreter/interpreter';
 import { createSafeGlobals } from '../interpreter/safe-globals';
@@ -118,7 +120,7 @@ export interface InterpreterAdapterOptions {
   maxCallDepth?: number;
   /**
    * How many calls of an execution may be unfinished at once, running or waiting, over all its
-   * chains (default 4096). It bounds what the waiting calls of nested `parallel` batches hold.
+   * chains (default 4096). What they hold also counts toward the allocation budget.
    */
   maxPendingCalls?: number;
   /**
@@ -465,7 +467,7 @@ export class InterpreterAdapter implements SandboxAdapter {
 
     const maxIterations = typeof config.maxIterations === 'number' ? config.maxIterations : Number.POSITIVE_INFINITY;
     const signal = context.abortController.signal;
-    function* forOf(iterable: unknown): Generator<unknown> {
+    function* boundedItems(iterable: unknown): Generator<unknown> {
       let iterations = 0;
       for (const item of iterable as Iterable<unknown>) {
         if (signal.aborted) throw sandboxError('Execution aborted');
@@ -477,6 +479,10 @@ export class InterpreterAdapter implements SandboxAdapter {
         yield item;
       }
     }
+    const forOf = (iterable: unknown): Generator<unknown> => {
+      const items = boundedItems(iterable);
+      return makesPairs(iterable) ? handsOutPairs(items) : items;
+    };
 
     // parallel(items, fn), and parallel([fn, fn, ...]) for the scripts that already use it
     const parallel = observed(async (first: unknown, second?: unknown): Promise<unknown[]> => {
@@ -732,9 +738,9 @@ export class InterpreterAdapter implements SandboxAdapter {
       }
 
       const reply = response as { ok?: unknown; value?: unknown; error?: Record<string, unknown> };
-      if (reply.ok === true) {
-        // The bridge returns a fresh script-visible value on every call. Account for its
-        // serialized size before the script can retain repeated results.
+      // The bridge returns a fresh script-visible value on every call. Account for its
+      // serialized size before the script can retain repeated results.
+      const chargeReply = (): void => {
         try {
           charge(Math.max(responseJson.length * 2, utf8Length(responseJson)));
         } catch (error) {
@@ -745,6 +751,9 @@ export class InterpreterAdapter implements SandboxAdapter {
           }
           throw error;
         }
+      };
+      if (reply.ok === true) {
+        chargeReply();
         return throwOnError ? reply.value : { success: true, data: reply.value };
       }
       if (reply.ok === false && reply.error && typeof reply.error === 'object') {
@@ -753,6 +762,7 @@ export class InterpreterAdapter implements SandboxAdapter {
         const code = typeof reply.error['code'] === 'string' ? reply.error['code'] : undefined;
         const isToolError = reply.error['toolError'] === true;
         if (!throwOnError && isToolError) {
+          chargeReply();
           return { success: false, error: { name, message, toolName, ...(code !== undefined ? { code } : {}) } };
         }
         const isPlainRefusal = !isToolError && PLAIN_REFUSAL_CODES.has(code);
