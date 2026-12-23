@@ -276,7 +276,7 @@ CORS is on by default for every origin: a page of any origin can call a broker i
 
 The routes answer the preflight (`OPTIONS`) themselves, and a browser sends it without the credential: authentication in front of the routes has to let `OPTIONS` requests through to them.
 
-- `maxStreamsPerSession` bounds the streams one session has open (the request that created it and the replay streams). A further one is answered with `429`.
+- `maxStreamsPerSession` bounds the streams one session has open (the request that created it and the replay streams). A further one is answered with `429`. A stream is open until its reply was sent or its connection has closed; behind an adapter of your own whose `BrokerResponse` has no `isOpen()`, until it is ended.
 - `maxBufferedBytes`: a reader that falls behind by more is disconnected. When it is the creator of the session, the session is cancelled.
 
 ### The Request Body of POST /sessions

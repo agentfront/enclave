@@ -101,6 +101,14 @@ export interface BrokerResponse {
    * reader; without it the response is ended.
    */
   destroy?(): void;
+
+  /**
+   * Whether this response is still being sent: true until everything written to it was handed to
+   * the connection after `end()`, or the connection has closed. A stream counts toward
+   * `maxStreamsPerSession` as long; an adapter that cannot tell leaves it out, and its streams
+   * count until they are ended.
+   */
+  isOpen?(): boolean;
 }
 
 /**

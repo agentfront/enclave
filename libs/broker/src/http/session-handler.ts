@@ -108,8 +108,9 @@ export interface SessionHandlerConfig {
 
   /**
    * Maximum number of streams one session has open at a time: the stream of the request that
-   * created it and the streams of `GET /sessions/:sessionId/stream`. A further stream is
-   * answered with 429.
+   * created it and the streams of `GET /sessions/:sessionId/stream`. A stream is open until its
+   * reply was sent or its connection has closed, also when the session has finished. A further
+   * stream is answered with 429.
    * @default 8
    */
   maxStreamsPerSession?: number;
@@ -154,7 +155,8 @@ export class SessionHandler {
   private readonly sessionList: boolean;
   private readonly maxStreamsPerSession: number;
   private readonly maxBufferedBytes: number;
-  private readonly streams = new WeakMap<BrokerSession, number>();
+  /** The streams of each session, each as the question whether it is still open */
+  private readonly streams = new WeakMap<BrokerSession, Set<() => boolean>>();
 
   constructor(config: SessionHandlerConfig) {
     this.broker = config.broker;
@@ -381,7 +383,7 @@ export class SessionHandler {
     }
 
     // The creator's stream is the first stream of the session
-    const release = this.acquireStream(session);
+    const release = this.acquireStream(session, res);
 
     // Handle client disconnect - use flag to prevent double cleanup
     let unsubscribe: () => void = () => undefined;
@@ -523,7 +525,7 @@ export class SessionHandler {
     }
 
     // The streams of one session are bounded in number
-    const release = this.acquireStream(session);
+    const release = this.acquireStream(session, res);
     if (!release) {
       this.sendError(res, 429, 'TOO_MANY_STREAMS', 'This session has too many open streams');
       return;
@@ -698,20 +700,25 @@ export class SessionHandler {
   }
 
   /**
-   * Count one more stream of a session. Returns the function that gives the place back, or
-   * undefined when the session has as many streams as `maxStreamsPerSession` allows.
+   * Count one more stream of a session. Returns the function to call when the stream is ended,
+   * or undefined when the session has as many streams as `maxStreamsPerSession` allows.
+   *
+   * A stream is open until its reply was sent or its connection has closed. A response that
+   * cannot tell counts until its stream has ended.
    */
-  private acquireStream(session: BrokerSession): (() => void) | undefined {
-    const open = this.streams.get(session) ?? 0;
-    if (open >= this.maxStreamsPerSession) {
+  private acquireStream(session: BrokerSession, res: BrokerResponse): (() => void) | undefined {
+    const streams = this.streams.get(session) ?? new Set<() => boolean>();
+    this.streams.set(session, streams);
+    for (const isOpen of streams) {
+      if (!isOpen()) streams.delete(isOpen);
+    }
+    if (streams.size >= this.maxStreamsPerSession) {
       return undefined;
     }
-    this.streams.set(session, open + 1);
-    let released = false;
+    let ended = false;
+    streams.add(() => (res.isOpen ? res.isOpen() : !ended));
     return () => {
-      if (released) return;
-      released = true;
-      this.streams.set(session, Math.max(0, (this.streams.get(session) ?? 1) - 1));
+      ended = true;
     };
   }
 
