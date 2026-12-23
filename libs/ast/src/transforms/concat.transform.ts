@@ -30,9 +30,10 @@ export interface ConcatTransformConfig {
 
   /**
    * Also rewrite `target += value` into `target = __safe_concat(target, value)`, so that what
-   * `+=` builds is accounted for like what `+` builds. The target is rewritten when reading it
-   * twice has no effect of its own (a name, or a member chain of names and literal keys); any
-   * other target is left as it is.
+   * `+=` builds is accounted for like what `+` builds. The object and the key of the target are
+   * evaluated once, and in the order the language defines: where writing the target twice would not
+   * do that, it is given to a function in place, `((__ag_object) => ...)(...)`, whose parameters
+   * have names the program does not use.
    * Default: true
    */
   compoundAssignment?: boolean;
@@ -58,18 +59,163 @@ export interface ConcatTransformResult {
   transformedCount: number;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Node = any;
+
 /**
- * Whether an assignment target can be read a second time without an effect of its own: a name,
- * or a member of such a target under a fixed name, a literal key or a name. Anything that calls
- * or computes (`f().x`, `a[g()]`, `a[i + 1]`) is not.
+ * The names a `+=` that is rewritten to a function gives to what it works with: the object and the
+ * key of its target, what the target held, and what is appended to it. Where the program has a name
+ * of its own like one of them, a number is added (see `surroundingsOf`).
  */
-function isRepeatableTarget(node: any): boolean {
-  if (!node || typeof node !== 'object') return false;
-  if (node.type === 'Identifier') return true;
-  if (node.type !== 'MemberExpression' || node.optional) return false;
-  if (!isRepeatableTarget(node.object)) return false;
-  if (!node.computed) return node.property?.type === 'Identifier';
-  return node.property?.type === 'Literal' || node.property?.type === 'Identifier';
+interface AppendNames {
+  object: string;
+  key: string;
+  held: string;
+  appended: string;
+}
+const APPEND_NAMES: AppendNames = {
+  object: '__ag_object',
+  key: '__ag_key',
+  held: '__ag_held',
+  appended: '__ag_appended',
+};
+
+/** Whether a name can be the one a rewritten `+=` gives to the key of its target. */
+export function isAppendKeyName(name: string): boolean {
+  return name.startsWith(APPEND_NAMES.key) && /^\d*$/.test(name.slice(APPEND_NAMES.key.length));
+}
+
+/**
+ * Whether evaluating an assignment target a second time does nothing: a name, or a member of a
+ * name, `this` or `super` under a fixed name, a literal key or a name. Anything longer reads a
+ * property on its way (`a.b.c`), and that can be a getter; anything else calls or computes.
+ */
+function isRepeatableTarget(target: Node): boolean {
+  if (target.type === 'Identifier') return true;
+  const { object, property } = target;
+  if (object.type !== 'Identifier' && object.type !== 'ThisExpression' && object.type !== 'Super') return false;
+  return !target.computed || property.type === 'Literal' || property.type === 'Identifier';
+}
+
+function identifier(name: string): Node {
+  return { type: 'Identifier', name };
+}
+
+function callOf(callee: Node, args: Node[]): Node {
+  return { type: 'CallExpression', callee, arguments: args, optional: false };
+}
+
+function arrow(params: string[], body: Node): Node {
+  return {
+    type: 'ArrowFunctionExpression',
+    id: null,
+    params: params.map(identifier),
+    body,
+    expression: body.type !== 'BlockStatement',
+    generator: false,
+    async: false,
+  };
+}
+
+/** What the rewriting of a `+=` has to know about the program around it. */
+interface Surroundings {
+  /** The nodes that call a function, wait or yield while they are evaluated */
+  calling: Set<Node>;
+  names: AppendNames;
+}
+
+/** Read a program once for what `appendOnce` has to know. */
+function surroundingsOf(ast: Node): Surroundings {
+  const calling = new Set<Node>();
+  const taken = new Set<string>();
+  const mark = (_node: Node, _state: unknown, ancestors: Node[]): void => {
+    for (let index = ancestors.length - 1; index >= 0; index--) {
+      const node = ancestors[index];
+      // (What is around a marked node is marked, so each node is visited once. What a function does
+      // is not done where the function is written)
+      if (calling.has(node) || /Function/.test(node.type)) return;
+      calling.add(node);
+    }
+  };
+  const take = (node: Node): void => {
+    if (node.name.startsWith('__ag_')) taken.add(node.name);
+  };
+  walk.ancestor(ast, {
+    CallExpression: mark,
+    NewExpression: mark,
+    TaggedTemplateExpression: mark,
+    ImportExpression: mark,
+    AwaitExpression: mark,
+    YieldExpression: mark,
+    // (A `+=` is a call once it is rewritten)
+    AssignmentExpression: (node: Node, state: unknown, ancestors: Node[]) => {
+      if (node.operator === '+=') mark(node, state, ancestors);
+    },
+    Identifier: take,
+    VariablePattern: take,
+  } as walk.AncestorVisitors<unknown>);
+
+  const free = (name: string): string => {
+    let chosen = name;
+    for (let count = 2; taken.has(chosen); count++) chosen = `${name}${count}`;
+    return chosen;
+  };
+  const { object, key, held, appended } = APPEND_NAMES;
+  return { calling, names: { object: free(object), key: free(key), held: free(held), appended: free(appended) } };
+}
+
+/**
+ * `target += value` for a member whose object or key must not be evaluated twice: a function that
+ * is given both, called in place.
+ *
+ * - `((object, key) => object[key] = concat(object[key], value))(OBJECT, KEY)`. An arrow function
+ *   has the `this`, the `super`, the `arguments` and the private names of the code around it, so
+ *   `value` means the same inside it, and is evaluated after the target was read.
+ * - Where `value` calls a function, waits or yields, it stays outside: what the target held is kept
+ *   by a second function, which is given `value` once it is there. So a function that calls itself
+ *   in `value` is as deep as without the rewriting, and an `await` or a `yield` belongs to the
+ *   function it is written in:
+ *   `((object, key) => { const held = object[key]; return (v) => object[key] = concat(held, v); })(OBJECT, KEY)(value)`.
+ *
+ * In both the key is a parameter that is only used as a key: `guardComputedMemberKeys` relies on
+ * that, and checks it.
+ */
+function appendOnce(
+  target: Node,
+  value: Node,
+  { calling, names }: Surroundings,
+  concat: (held: Node, value: Node) => Node,
+): Node {
+  // (`super[KEY]`: what comes before the key is `this`, which a constructor may not have yet)
+  const isSuper = target.object.type === 'Super';
+  const params = [names.object];
+  const args = [isSuper ? { type: 'ThisExpression' } : target.object];
+  // (A key that is written out stays where it is used)
+  const keyed = target.computed && target.property.type !== 'Literal';
+  if (keyed) {
+    params.push(names.key);
+    args.push(target.property);
+  }
+  const member = (): Node => ({
+    type: 'MemberExpression',
+    object: isSuper ? { type: 'Super' } : identifier(names.object),
+    property: keyed ? identifier(names.key) : cloneNode(target.property),
+    computed: target.computed,
+    optional: false,
+  });
+  const store = (right: Node): Node => ({ type: 'AssignmentExpression', operator: '=', left: member(), right });
+
+  if (!calling.has(value)) {
+    return callOf(arrow(params, store(concat(member(), value))), args);
+  }
+  const held = {
+    type: 'VariableDeclaration',
+    kind: 'const',
+    declarations: [{ type: 'VariableDeclarator', id: identifier(names.held), init: member() }],
+  };
+  const write = arrow([names.appended], store(concat(identifier(names.held), identifier(names.appended))));
+  const body = { type: 'BlockStatement', body: [held, { type: 'ReturnStatement', argument: write }] };
+  return callOf(callOf(arrow(params, body), args), [value]);
 }
 
 /** A copy of a node made of plain data (identifiers, members, literals). */
@@ -115,19 +261,27 @@ export function transformConcatenation(ast: acorn.Node, config: ConcatTransformC
 
   // `target += value`, before the `+` pass below: the call it becomes is not a BinaryExpression,
   // and the value keeps being visited where it now sits.
+  // (The walk is from the inside out: a `+=` inside a target or a value is a call by then)
   if (config.compoundAssignment !== false) {
+    const concat = (held: Node, value: Node): Node => callOf(identifier(safeConcatName), [held, value]);
+    let surroundings: Surroundings | undefined;
     walk.simple(ast as any, {
-      AssignmentExpression: (node: any) => {
-        if (node.operator !== '+=' || !isRepeatableTarget(node.left)) {
+      AssignmentExpression: (node: Node) => {
+        if (node.operator !== '+=') {
           return;
         }
-        node.operator = '=';
-        node.right = {
-          type: 'CallExpression',
-          callee: { type: 'Identifier', name: safeConcatName },
-          arguments: [cloneNode(node.left), node.right],
-          optional: false,
-        };
+        let target = node.left;
+        while (target.type === 'ParenthesizedExpression') target = target.expression;
+        if (isRepeatableTarget(target)) {
+          node.operator = '=';
+          node.right = concat(cloneNode(target), node.right);
+        } else {
+          surroundings ??= surroundingsOf(ast);
+          Object.assign(node, appendOnce(target, node.right, surroundings, concat));
+          delete node.operator;
+          delete node.left;
+          delete node.right;
+        }
         transformedCount++;
       },
     });
