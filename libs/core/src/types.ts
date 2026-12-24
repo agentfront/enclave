@@ -769,6 +769,15 @@ export interface ExecutionContext {
   setsArrayConstructor?: boolean;
 
   /**
+   * Set where code of the application (a console handler, a function from `globals`, a clock) can run
+   * inside the call of `vm` that starts the script, and the script has deadline checks of its own
+   * (see ./deadline-guard). The VM adapters then start it without the `timeout` of `vm`, which ends
+   * all JavaScript in that call, a callback of the application included, without running its
+   * `finally` blocks. Absent or false: `vm` ends the script's start at the deadline.
+   */
+  withoutVmTimeout?: boolean;
+
+  /**
    * Statistics tracker
    */
   stats: ExecutionStats;

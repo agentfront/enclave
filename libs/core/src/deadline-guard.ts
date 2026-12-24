@@ -7,6 +7,12 @@
  * timer only fires between jobs, and a script that never yields never lets one fire. So
  * `await 0; <busy work>` used to run for as long as it liked, on the host's only thread.
  *
+ * Nor is that watchdog set for every script. It ends all JavaScript it finds in the call, without
+ * running a `finally` block, a console handler or a function of the application included. A script
+ * that can call the application before its first `await` is therefore started without it
+ * (`ExecutionContext.withoutVmTimeout`): the callback runs to its end, and the checks below end the
+ * script.
+ *
  * This transform makes the script check the clock itself. It inserts a call to `__ag_tick()`:
  * - at the start of every function body (arrow functions with an expression body get a block body),
  *   which bounds recursion and every callback a built-in drives (`map`, `sort`, a Proxy trap, a
@@ -25,8 +31,9 @@
  * written and never the injected helper. `__ag_tick` is a constant of the program, and a script that
  * declares the name itself does not run (see ./runtime-names).
  *
- * What this does not bound: a single built-in call that does all its work natively (the memory
- * limits bound those), and a script run with `transform: false`.
+ * What this does not bound: built-in calls that do all their work natively, one or several with no
+ * function entry or loop iteration between them (the memory limits bound those), and a script run
+ * with `transform: false`.
  *
  * @packageDocumentation
  */
@@ -48,6 +55,15 @@ export const REALM_TICK_FN = '__safe_tick';
 export const TICKS_PER_CLOCK_CHECK = 256;
 
 /**
+ * The same until the first `await` of a script that is started without the `timeout` of `vm` (see
+ * `ExecutionContext.withoutVmTimeout`): the most ticks between two readings. The distance starts at
+ * one, doubles while the ticks follow each other quickly, and is one again after a reading that
+ * found more than a millisecond gone, so steps that take long (a sort of a large list in each pass
+ * of a loop) are looked at one by one.
+ */
+export const MAX_TICKS_PER_CLOCK_CHECK_AT_START = 4;
+
+/**
  * How many more checks pass once an execution has ended, before every further check throws.
  * Enough for what a script left behind to settle; a chain that re-arms itself is over within
  * microseconds.
@@ -56,6 +72,37 @@ export const TICKS_AFTER_END = 1024;
 
 /** What a deadline check throws once the execution it belongs to has ended. */
 export const EXECUTION_ENDED_MESSAGE = 'Script execution has ended';
+
+/** What the adapter holds of the checks of one execution */
+export interface RealmDeadlineChecks {
+  /**
+   * The execution has ended (its script has settled, either way): lets `TICKS_AFTER_END` more
+   * checks pass and makes every check after those throw, so that what the script left behind
+   * settles if it is about to and is stopped if it keeps going, instead of running until the
+   * deadline.
+   */
+  end(): void;
+  /**
+   * Called right before a script that is started without the `timeout` of `vm`. Until its first
+   * `await` these checks stand in for it: the time counts from here, as it does for `vm`, and the
+   * clock is read at least every `MAX_TICKS_PER_CLOCK_CHECK_AT_START` checks.
+   */
+  scriptStarts(): void;
+  /**
+   * Called when that start has returned, at the script's first `await` or its end: from here on the
+   * clock is read every `TICKS_PER_CLOCK_CHECK` checks, as in every other script.
+   */
+  startIsOver(): void;
+  /**
+   * Called around each line that the console handler or the console of the application writes. The
+   * application has the thread there, for a time that has nothing to do with the number of checks, so
+   * the next check reads the clock. That holds from the first line that starts before the deadline
+   * until the script gives up the thread in time: one that goes on after the deadline with a tool
+   * result that was delivered late may go on for a few steps.
+   */
+  consoleCallStarts(): void;
+  consoleCallReturned(): void;
+}
 
 /** Result of the deadline-guard transform. */
 export interface DeadlineGuardResult {
@@ -215,11 +262,7 @@ export function injectDeadlineChecks(ast: acorn.Node, parse: (source: string) =>
  * and installs `__safe_tick` as a read-only global. What it throws is a string: an inert value in a
  * script's `catch`, and the adapters already report a thrown string as the error message.
  *
- * The expression's value is a function of that realm, for the adapter alone: called when the
- * execution has ended (its script has settled, either way), it lets `TICKS_AFTER_END` more
- * checks pass and makes every check after those throw, so that what the script left behind
- * settles if it is about to and is stopped if it keeps going, instead of running until the
- * deadline.
+ * The expression's value is an object of that realm, for the adapter alone (see {@link RealmDeadlineChecks}).
  */
 export function realmTickSource(timeoutMs: number): string {
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : 0;
@@ -230,7 +273,23 @@ export function realmTickSource(timeoutMs: number): string {
   // No positive timeout means no deadline.
   var deadline = timeoutMs > 0 ? now() + timeoutMs : Infinity;
   var expired = false;
+  // The checks since the clock was read, and how many of them make the next reading
   var count = 0;
+  var distance = ${TICKS_PER_CLOCK_CHECK};
+  // Between scriptStarts and startIsOver the distance follows the time the steps of the script take
+  var starting = false;
+  var lastReading = 0;
+  // The script has the thread since before the deadline, and has made a console call
+  var inTime = false;
+  // The next check reads the clock, whatever the count is
+  var readNext = false;
+  // A promise job: it runs when the script gives up the thread, before all that a later result starts
+  async function forgetConsoleCalls() {
+    await undefined;
+    inTime = false;
+    // (Kept when the script had the thread until after the deadline: its next check ends it)
+    if (now() < deadline) readNext = false;
+  }
   // Set when the execution has ended; what the script left behind then gets graceLeft more
   // checks to settle in.
   var ended = false;
@@ -242,8 +301,18 @@ export function realmTickSource(timeoutMs: number): string {
         if (ended) {
           if (graceLeft-- > 0) return;
         } else {
-          count++;
-          if (count % ${TICKS_PER_CLOCK_CHECK} !== 0 || now() < deadline) return;
+          if (++count < distance && !readNext) return;
+          count = 0;
+          readNext = false;
+          var reading = now();
+          if (reading < deadline) {
+            if (starting) {
+              if (reading - lastReading > 1) distance = 1;
+              else if (distance < ${MAX_TICKS_PER_CLOCK_CHECK_AT_START}) distance *= 2;
+              lastReading = reading;
+            }
+            return;
+          }
         }
         expired = true;
       }
@@ -253,12 +322,33 @@ export function realmTickSource(timeoutMs: number): string {
     configurable: false,
     enumerable: false
   });
-  return function () {
-    if (!expired && !ended) {
-      ended = true;
-      message = ${JSON.stringify(EXECUTION_ENDED_MESSAGE)};
+  return Object.freeze({
+    __proto__: null,
+    end: function () {
+      if (!expired && !ended) {
+        ended = true;
+        message = ${JSON.stringify(EXECUTION_ENDED_MESSAGE)};
+      }
+    },
+    scriptStarts: function () {
+      starting = true;
+      distance = 1;
+      lastReading = now();
+      if (timeoutMs > 0) deadline = lastReading + timeoutMs;
+    },
+    startIsOver: function () {
+      starting = false;
+      distance = ${TICKS_PER_CLOCK_CHECK};
+    },
+    consoleCallStarts: function () {
+      if (inTime || now() >= deadline) return;
+      forgetConsoleCalls();
+      inTime = true;
+    },
+    consoleCallReturned: function () {
+      readNext = inTime;
     }
-  };
+  });
 })(${timeout})
 `.trim();
 }

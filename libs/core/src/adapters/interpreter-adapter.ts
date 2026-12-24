@@ -156,10 +156,10 @@ function statementReporter(
   };
 }
 
-function hostReading(read: () => number | undefined, failure: string): () => number {
+function hostReading(read: () => number | undefined, failure: string, isOver: () => boolean): () => number {
   return () => {
     const value = read();
-    if (value === undefined) throw sandboxError(failure);
+    if (value === undefined) throw sandboxError(isOver() ? 'Execution aborted' : failure);
     return value;
   };
 }
@@ -282,6 +282,7 @@ export class InterpreterAdapter implements SandboxAdapter {
       throw sandboxError('The interpreter is not running');
     };
     const callbacks: CallbackInvoker = { runBatch: notRunning, waitForHost: notRunning };
+    const isOver = (): boolean => context.aborted === true;
     try {
       const safe = createSafeGlobals(
         {
@@ -289,8 +290,8 @@ export class InterpreterAdapter implements SandboxAdapter {
           call: (fn, args) => callForCollection(fn, args),
         },
         {
-          clock: context.clock && hostReading(context.clock, CLOCK_FAILED),
-          random: context.random && hostReading(context.random, RANDOM_FAILED),
+          clock: context.clock && hostReading(context.clock, CLOCK_FAILED, isOver),
+          random: context.random && hostReading(context.random, RANDOM_FAILED, isOver),
         },
       );
       // The helpers, namespaces and custom globals of this execution; none of them replaces a

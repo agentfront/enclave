@@ -166,6 +166,8 @@ export const CONSOLE_FACTORY_SOURCE = `
   var stringValueOf = ''.constructor.prototype.valueOf;
   var numberValueOf = (0).constructor.prototype.valueOf;
   var charCodeAt = ''.constructor.prototype.charCodeAt;
+  // The deadline check of the realm (see ./deadline-guard), where there is one
+  var tick = typeof __safe_tick === 'function' ? __safe_tick : null;
 
   // Whether a value has the internal slot that a built-in's valueOf reads.
   function hasSlot(valueOf, value) {
@@ -275,6 +277,8 @@ export const CONSOLE_FACTORY_SOURCE = `
 
     function method(level) {
       return (...args) => {
+        // One console call can follow another with no check in between: rows.forEach(console.log)
+        if (tick) tick();
         callCount++;
         if (callCount > maxCalls) {
           throw new RealmError('Console call limit exceeded (max: ' + maxCalls + '). This limit prevents I/O flood attacks.');
