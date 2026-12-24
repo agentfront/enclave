@@ -1215,6 +1215,7 @@ What it does not prevent: **Node.js writes to the process's stderr** when a prom
 Node.js ends the process when a promise is rejected and nothing handles it, and the rule covers the promises of a sandbox: an async function that throws and is not awaited, a failing tool call nobody awaits. The enclave therefore answers the two process events `unhandledRejection` and `rejectionHandled` itself for every promise that is not one of the host realm (it wraps `process.emit` the first time a sandbox is used). The process goes on, none of your listeners is called with a script's promise or reason, and your own rejections reach your listeners, or end the process, exactly as before.
 
 - Under `--unhandled-rejections=strict` Node.js raises the exception before it emits anything, and under `=warn` it prints its warning first: use the default mode (`throw`) or `none`.
+- What a script chains on a promise from `globals` is never reported; handle your own promise if you want to hear of its rejection.
 - Promises of `vm` contexts your application created itself are covered as well.
 - `disableSandboxRejectionGuard()` turns this off. Your `unhandledRejection` listener then has to ignore every promise for which `isHostPromise(promise)` is false, without touching the reason. `disableSandboxRejectionGuard(false)` turns it back on from the next execution of an enclave.
 - Test runners that give tests a stand-in `process` object (Jest does) are not covered: there the runner reports a script's rejection as a failure of the test.

@@ -1781,7 +1781,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
 
         // Proxy the return value if it's an object or function
         if (isProxyable(result)) {
-          chainedByScript(gatedFunction, result);
+          // (Without the hooks the caller may be code of the application, whose rejections are its own)
+          if (classifiesValues) chainedByScript(gatedFunction, result);
           const holder = boundMember ? boundMember.holder : builtinMethod ? wrappedReceiver : undefined;
           if (holder) {
             noteRead(holder, result);

@@ -427,6 +427,39 @@ describe('a built-in method called through createSecureProxy on a host value', (
   });
 });
 
+describe('a promise behind createSecureProxy', () => {
+  it('leaves what the application chains on it to the application, handled or not', async () => {
+    // (The listeners of Node.js itself: Jest gives a test a stand-in `process`)
+    const nodeProcess = vm.runInThisContext('process') as NodeJS.Process;
+    const listeners = nodeProcess.listeners('unhandledRejection');
+    const reported: unknown[] = [];
+    const listener = (reason: unknown): void => void reported.push((reason as Error).message);
+    const api = createSecureProxy({ load: async () => ({ id: 7 }), ready: Promise.resolve(true) });
+    const fail = (message: string) => () => {
+      throw new Error(message);
+    };
+
+    nodeProcess.removeAllListeners('unhandledRejection');
+    nodeProcess.on('unhandledRejection', listener);
+    try {
+      void api.load().then(fail('after load'));
+      void api.ready.finally(fail('after ready'));
+      expect(
+        await api
+          .load()
+          .then(fail('handled'))
+          .catch((error: Error) => error.message),
+      ).toBe('handled');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      nodeProcess.off('unhandledRejection', listener);
+      for (const other of listeners) nodeProcess.on('unhandledRejection', other);
+    }
+
+    expect(reported.sort()).toEqual(['after load', 'after ready']);
+  });
+});
+
 describe('a write through createSafeReflect', () => {
   it('leaves the methods of the host Reflect as they were', () => {
     const safeReflect = createSafeReflect('PERMISSIVE') as typeof Reflect;
