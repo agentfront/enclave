@@ -35,6 +35,7 @@ import {
   SOURCE_COMPILER_MESSAGE,
 } from './global-function-gate';
 import { createCallableShell } from './callable-shell';
+import { createAnsweringHandler, createObjectShell } from './object-shell';
 
 // SECURITY (GHSA-3279 defense-in-depth): pin pristine reflection intrinsics at module load so the
 // membrane traps below never re-read a global that could be overwritten to capture a raw target.
@@ -1006,7 +1007,8 @@ function hasBuiltinFlagProperties(regExp: object): boolean {
 /**
  * Create a secure proxy that blocks dangerous property access
  *
- * Without the `ownedBySandbox` and `heldBySandbox` hooks it is read-only and stands functions on shells (see ./callable-shell).
+ * Without the `ownedBySandbox` and `heldBySandbox` hooks it is read-only and stands functions and objects on shells (see
+ * ./callable-shell and ./object-shell).
  *
  * @param target The object to wrap
  * @param options Configuration options
@@ -1329,21 +1331,34 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     // Whether this object's own code reads internal slots (see INTERNAL_SLOT_BUILTINS)
     const hasInternalSlots = INTERNAL_SLOT_BUILTINS.has(builtinTag(obj));
 
-    // Without the hooks a function stands on a shell of another realm (see ./callable-shell).
-    const shell = !classifiesValues && typeof obj === 'function' ? createCallableShell(isConstructor(obj)) : undefined;
+    // Without the hooks a function stands on a shell of another realm (see ./callable-shell), an object on a fresh one
+    // (see ./object-shell).
+    const isFunction = typeof obj === 'function';
+    const createShell = (): object | undefined =>
+      isFunction ? createCallableShell(isConstructor(obj)) : createObjectShell(obj);
+    const shell = classifiesValues ? undefined : createShell();
 
-    // A value thrown by a call: without the hooks, an object that is not an Error is wrapped like a returned one.
+    // What any trap throws, without the hooks (see createAnsweringHandler): a host error as a safe error, and an object
+    // that is not an Error wrapped like a returned one.
     const thrownToSandbox = (thrown: unknown): unknown => {
-      const laundered = launderHostError(unguarded(thrown));
-      if (classifiesValues || !isProxyable(laundered) || isSafeError(laundered) || proxySet.has(laundered)) {
+      let laundered: unknown;
+      try {
+        laundered = launderHostError(thrown);
+      } catch {
+        // An error that throws when it is asked for its name or message
+        laundered = createSafeError('Operation failed');
+      }
+      if (!isProxyable(laundered) || isSafeError(laundered) || proxySet.has(laundered)) {
         return laundered;
       }
       return proxyWithDepth(laundered, depth + 1);
     };
 
-    // A value thrown by a getter or a setter: with the hooks it is left to the airlock in front (see ./realm-airlock).
-    const thrownByAccessor = (thrown: unknown): unknown =>
-      classifiesValues ? unguarded(thrown) : thrownToSandbox(thrown);
+    // With the hooks: a host error that a call threw as a safe error, and what a getter or a setter threw left to the
+    // airlock in front (see ./realm-airlock).
+    const thrownByCall = (thrown: unknown): unknown =>
+      classifiesValues ? launderHostError(unguarded(thrown)) : thrown;
+    const thrownByAccessor = unguarded;
 
     // Without the hooks a script holds this proxy itself: a constructor answers `prototype` with an object.
     const lendsRealmPrototype = (holder: object, property: string | symbol, answer: unknown): boolean =>
@@ -1766,7 +1781,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
             preparedArguments(obj, builtinMethod, argArray),
           );
         } catch (error) {
-          throw thrownToSandbox(error);
+          throw thrownByCall(error);
         }
 
         // Proxy the return value if it's an object or function
@@ -1799,7 +1814,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
           const constructor = obj as unknown as new (...args: unknown[]) => unknown;
           instance = ReflectConstruct(constructor, argArray, newTarget === proxy ? constructor : newTarget);
         } catch (error) {
-          throw thrownToSandbox(error);
+          throw thrownByCall(error);
         }
 
         // Proxy the instance so the created object stays behind the security barrier.
@@ -1810,7 +1825,11 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         return instance;
       },
     };
-    const proxy = new Proxy((shell ?? obj) as U, shell ? describedOnShell(handler) : handler);
+    const answers = shell && isFunction ? describedOnShell(handler) : handler;
+    const proxy = new Proxy(
+      (shell ?? obj) as U,
+      classifiesValues ? answers : createAnsweringHandler(answers, thrownToSandbox, isFunction ? undefined : obj),
+    );
 
     // Cache the proxy with config key
     if (ownProxies) {

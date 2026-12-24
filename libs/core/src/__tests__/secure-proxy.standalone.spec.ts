@@ -1,5 +1,6 @@
 // createSecureProxy and createSafeReflect on their own: functions stand on a separate realm, and no host value changes.
 
+import { inspect } from 'node:util';
 import * as vm from 'node:vm';
 import { createSafeReflect, createSecureProxy } from '../secure-proxy';
 
@@ -60,6 +61,94 @@ describe('a function behind createSecureProxy', () => {
     expect(Object.getOwnPropertyDescriptor(fn, 'length')?.value).toBe(0);
     expect(Object.isExtensible(fn)).toBe(true);
     expect(fn()).toBe(1);
+  });
+});
+
+describe('an object behind createSecureProxy', () => {
+  /** What each question is answered with, or 'an error' */
+  const answers = (...questions: Array<() => unknown>): unknown[] =>
+    questions.map((ask) => {
+      try {
+        return ask();
+      } catch {
+        return 'an error';
+      }
+    });
+
+  const forms: Array<[string, () => object]> = [
+    ['an open object', () => ({ b: 1, a: 'x' })],
+    ['a frozen object', () => Object.freeze({ b: 1, a: 'x' })],
+    ['a sealed object', () => Object.seal({ b: 1, a: 'x' })],
+    ['a non-extensible object', () => Object.preventExtensions({ b: 1, a: 'x' })],
+    ['a list', () => [3, 'x']],
+    ['a frozen list', () => Object.freeze([3, 'x'])],
+  ];
+
+  it.each(forms)('has the keys, values and state of the host object: %s', (_form, create) => {
+    const seen = (value: object) =>
+      answers(
+        () => Reflect.ownKeys(value),
+        () => Object.entries(value),
+        () => Object.getOwnPropertyDescriptors(value),
+        () => ['a', 'b', '0', 'length', 'missing'].map((key) => key in value),
+        () => [Object.isExtensible(value), Object.isSealed(value), Object.isFrozen(value), Array.isArray(value)],
+        () => ({ ...value }),
+      );
+    const value = createSecureProxy(create());
+
+    expect(seen(value)).toEqual(seen(create()));
+    // And again, after its state has been asked for
+    expect(seen(value)).toEqual(seen(create()));
+  });
+
+  it.each(forms)('has no prototype, and a for...in loop visits its own keys: %s', (_form, create) => {
+    const value = createSecureProxy(create());
+    const visited = () => {
+      const keys: string[] = [];
+      for (const key in value) keys.push(key);
+      return keys;
+    };
+
+    expect(
+      answers(
+        () => Object.getPrototypeOf(value),
+        () => value instanceof Object,
+        () => value instanceof Array,
+        visited,
+      ),
+    ).toEqual([null, false, false, Object.keys(create())]);
+  });
+
+  it('follows the host object after its state has been asked for', () => {
+    const target: Record<string, unknown> = Object.preventExtensions({ a: 1, b: 2 });
+    const value = createSecureProxy(target);
+
+    expect(Object.isFrozen(value)).toBe(false);
+    delete target['a'];
+    target['b'] = 3;
+    expect(
+      answers(
+        () => Object.entries(value),
+        () => 'a' in value,
+      ),
+    ).toEqual([[['b', 3]], false]);
+    Object.freeze(target);
+    expect(
+      answers(
+        () => Object.isFrozen(value),
+        () => value['b'],
+      ),
+    ).toEqual([true, 3]);
+  });
+
+  it('is printed as the host object is', () => {
+    class Point {
+      x = 1;
+    }
+    for (const value of [{ a: { b: 1 } }, [1, { a: 1 }], new Point(), new Map([['a', 1]]), new Date(0)]) {
+      expect(inspect(createSecureProxy(value))).toBe(inspect(value));
+      expect(inspect({ list: [createSecureProxy(value)] })).toBe(inspect({ list: [value] }));
+    }
   });
 });
 
