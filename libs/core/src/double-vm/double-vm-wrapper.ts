@@ -29,7 +29,7 @@ import { createConsoleSink } from '../console-handler';
 import { hasHostStackReserve } from '../stack-reserve';
 import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
-import { chainedByScript, guardSandboxRejections } from '../sandbox-rejections';
+import { chainedByScript, guardSandboxRejections, readByScript } from '../sandbox-rejections';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   createHostGlobalFunctionInvoker,
@@ -396,6 +396,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
     // What such a method made, on its way to the script
     Object.defineProperty(parentContext, '__host_chainedByScript__', {
       value: chainedByScript,
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // What a script read from an object of the host, on its way to the script
+    Object.defineProperty(parentContext, '__host_readByScript__', {
+      value: readByScript,
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
     });

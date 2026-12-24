@@ -36,7 +36,7 @@ import {
 } from './global-function-gate';
 import { createCallableShell } from './callable-shell';
 import { createAnsweringHandler, createObjectShell } from './object-shell';
-import { chainedByScript } from './sandbox-rejections';
+import { chainedByScript, readByScript } from './sandbox-rejections';
 
 // SECURITY (GHSA-3279 defense-in-depth): pin pristine reflection intrinsics at module load so the
 // membrane traps below never re-read a global that could be overwritten to capture a raw target.
@@ -1463,6 +1463,8 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
         }
 
         if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+          // (Without the hooks the reader may be code of the application, whose rejections are its own)
+          if (classifiesValues) readByScript(obj, property, value);
           return memberAsRead(obj, value as object);
         }
 

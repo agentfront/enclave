@@ -26,13 +26,21 @@ describe.each(VMS)('a promise of the host, in the %s', (_name, backend) => {
   });
   afterEach(() => warn.mockRestore());
 
-  /** Runs a script whose global `store` has a promise with an order and one that has failed, put there by the host. */
+  /** Runs a script whose global `store` has a promise with an order, one that has failed, and a shop with getters for both. */
   async function run(script: string, Kind: PromiseConstructor): Promise<unknown> {
     const store: Record<string, unknown> = {};
     const enclave = new Enclave({ timeout: 10_000, globals: { store }, ...backend });
     const failed = Kind.reject(new RangeError('out of stock'));
     failed.catch(() => undefined);
-    Object.assign(store, { order: Kind.resolve({ id: 7, lines: [{ sku: 'a' }] }), failed });
+    const shop = {
+      get order() {
+        return Kind.resolve({ id: 8 });
+      },
+      get failed() {
+        return Kind.reject(new RangeError('closed'));
+      },
+    };
+    Object.assign(store, { order: Kind.resolve({ id: 7, lines: [{ sku: 'a' }] }), failed, shop });
     try {
       const result = await enclave.run(script);
       if (!result.success) throw new Error(`script failed: ${result.error?.code}`);
@@ -66,6 +74,18 @@ describe.each(VMS)('a promise of the host, in the %s', (_name, backend) => {
       );
 
       expect(value).toEqual(['RangeError: out of stock', 'out of stock', 'RangeError']);
+    });
+
+    it('comes from a getter as well, with its value or its error', async () => {
+      const value = await run(
+        `const seen = [(await store.shop.order).id];
+         try { await store.shop.failed; } catch (e) { seen.push(e.name + ': ' + e.message); }
+         seen.push(await store.shop.failed.catch((e) => e.message));
+         return seen;`,
+        Kind,
+      );
+
+      expect(value).toEqual([8, 'RangeError: closed', 'closed']);
     });
 
     it('hands on what a callback returns, awaits or throws', async () => {

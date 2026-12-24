@@ -22,8 +22,9 @@
  *   promise is not a promise of the engine at all: a promise library reports the rejections of
  *   its own promise type by emitting the event itself, and Node.js never does that for a script.
  *
- * A promise that a function of the runtime makes for a script, and one that a script chains on a promise of the host, are
- * the script's too, whatever their realm: see {@link heldByScript} and {@link chainedByScript}.
+ * A promise that a function of the runtime makes for a script, one that a script chains on a promise of the host, and one that
+ * a getter of the host gives it are the script's too, whatever their realm: see {@link heldByScript}, {@link chainedByScript}
+ * and {@link readByScript}.
  *
  * A reason is never read, formatted or passed on here. Formatting one with `util.inspect`, as a
  * log line or Node's printer for an uncaught error would, calls a method the value can supply
@@ -146,6 +147,50 @@ export function chainedByScript<T>(method: unknown, made: T): T {
     heldByScript(made as object);
   }
   return made;
+}
+
+/** The promises {@link readByScript} has handed on: a getter can give the same one each time it is read */
+const handedOn = new WeakSet<object>();
+
+/**
+ * Takes what a script read from an object of the host, and hands it on.
+ *
+ * A promise that a getter gives, or a proxy of the host, is made for whoever reads it, like the result of a function: when a
+ * script reads it, it is the script's. A promise that is stored in the object is the application's and is left as it is.
+ *
+ * @param holder The object it was read from
+ * @param property The property that was read
+ * @param value What the read gave
+ */
+export function readByScript<T>(holder: object, property: string | symbol, value: T): T {
+  if (isEnginePromise(value) && isHostPromise(value)) {
+    const promise = value as object;
+    if (!handedOn.has(promise) && !isStoredIn(holder, property, promise)) {
+      handedOn.add(promise);
+      heldByScript(promise);
+    }
+  }
+  return value;
+}
+
+/** Whether a promise is the value of a data property, of the object itself or of one it inherits from */
+function isStoredIn(holder: object, property: string | symbol, promise: object): boolean {
+  try {
+    let current: object | null = holder;
+    for (let depth = 0; depth < MAX_PROTOTYPE_CHAIN; depth++) {
+      if (current === null) {
+        return false;
+      }
+      const descriptor = ReflectGetOwnPropertyDescriptor(current, property);
+      if (descriptor) {
+        return descriptor.value === promise;
+      }
+      current = ObjectGetPrototypeOf(current);
+    }
+  } catch {
+    // A proxy of the host whose trap throws: nothing is known about the property
+  }
+  return true;
 }
 
 type Emit = (this: unknown, event: string | symbol, ...args: unknown[]) => boolean;

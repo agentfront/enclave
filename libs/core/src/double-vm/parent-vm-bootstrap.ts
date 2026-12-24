@@ -1362,6 +1362,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostInvokeGlobal = typeof __host_invokeGlobal__ === 'function' ? __host_invokeGlobal__ : null;
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     const hostChainedByScript = typeof __host_chainedByScript__ === 'function' ? __host_chainedByScript__ : function(method, made) { return made; };
+    const hostReadByScript = typeof __host_readByScript__ === 'function' ? __host_readByScript__ : function(holder, property, value) { return value; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
     // Fail closed without the classifier: every host function read off a host value is refused.
@@ -1394,6 +1395,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_chainedByScript__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_readByScript__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_hasEngineStack__; } catch (e) { /* ignore */ }
@@ -2814,6 +2816,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         // Recursively proxy nested objects to maintain security barrier
         // This prevents attacks like: process.env.__proto__.constructor
         if (value !== null && typeof value === 'object') {
+          if (host) hostReadByScript(obj, property, value);
           return createSecureProxy(value, depth + 1, host);
         }
 
