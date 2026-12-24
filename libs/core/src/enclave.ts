@@ -37,6 +37,7 @@ import { transformAgentScript, isWrappedInMain, AGENTSCRIPT_DISALLOWED_PROPERTIE
 import {
   extractLargeStrings,
   transformConcatenation,
+  transformLargeResults,
   transformTemplateLiterals,
   guardComputedMemberKeys,
   guardArrayWrites,
@@ -80,6 +81,7 @@ import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native
 import { assertRunToolHandler, normalizeEnclaveOptions } from './enclave-options';
 import { describeThrown, normalizeErrorText } from './thrown-value';
 import { refuseDynamicImport } from './dynamic-import';
+import { refuseRuntimeName } from './runtime-names';
 import { separateAsyncContexts } from './async-context';
 import { ARRAY_ELEMENT_BYTES } from './realm-memory';
 import { hostClockReaders } from './realm-clock';
@@ -882,13 +884,14 @@ export class Enclave {
 
       // Step 2.3: no dynamic import reaches an adapter. Every preset refuses it; this holds with
       // validation off as well (see ./dynamic-import).
-      const importRefusal = refuseDynamicImport(transformedCode);
-      if (importRefusal) {
+      // Nor does a script that declares a name the transforms gave a function of the runtime.
+      const refusal = refuseDynamicImport(transformedCode) ?? refuseRuntimeName(code, transformedCode);
+      if (refusal) {
         return {
           success: false,
           error: {
             name: 'SecurityError',
-            message: importRefusal,
+            message: refusal,
             code: 'SECURITY_VIOLATION',
           },
           stats: {
@@ -1287,6 +1290,10 @@ export class Enclave {
     // This also enables memory tracking for template string creation
     transformTemplateLiterals(ast);
 
+    // f(...items), [a, ...rest] = items and x ** y go through the runtime too, which measures what they
+    // would make (see ./realm-memory)
+    if (this.accountsForArrays()) transformLargeResults(ast);
+
     // Generate code from the transformed AST
     return generate(ast);
   }
@@ -1317,6 +1324,8 @@ export class Enclave {
 
     // Transform template literals (`Hello ${name}` -> __safe_template(['Hello ', ''], name))
     transformTemplateLiterals(ast);
+
+    if (this.config.memoryLimit && this.accountsForArrays()) transformLargeResults(ast);
 
     // Generate code from the transformed AST
     return generate(ast);

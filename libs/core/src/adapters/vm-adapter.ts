@@ -325,6 +325,8 @@ const REALM_SYMBOL_REGISTRY_SCRIPT = new ReusableSandboxScript(INNER_REALM_SYMBO
  *
  * - `createForOf(startLoop)`: the `__safe_forOf` generator. `startLoop()` is the host's
  *   per-loop counter; it returns a function that counts one iteration and throws at the limit.
+ * - `accountWith(accounting)`: what `__safe_forOf` reads its source through from then on (see
+ *   `oneByOne` in ../realm-memory).
  * - `createLoops(startLoop)`: `__safe_for`, `__safe_while` and `__safe_doWhile`, counted the same way.
  * - `createParallel(isAborted)`: `__safe_parallel`.
  * - `createReporter(report)`: the policy-violation reporter of STRICT and SECURE.
@@ -350,6 +352,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
     var isArray = Array.isArray;
     var mathMin = Math.min;
     var mathMax = Math.max;
+    var oneByOne = function (iterable) { return iterable; };
 
     function securityError(message) {
       var error = new RealmError(message);
@@ -361,11 +364,15 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
       createForOf: function (startLoop) {
         return freeze(function* __safe_forOf(iterable) {
           var countIteration = startLoop();
+          iterable = oneByOne(iterable);
           for (var item of iterable) {
             countIteration();
             yield item;
           }
         });
+      },
+      accountWith: function (accounting) {
+        oneByOne = accounting.oneByOne;
       },
       createLoops: function (startLoop) {
         return freeze({
@@ -492,7 +499,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
   { filename: 'realm-runtime.js' },
 );
 
-/** `createSafeReflect(blocked)` of the sandbox realm (see ../realm-safe-reflect). */
+/** `createSafeReflect` of the sandbox realm (see ../realm-safe-reflect). */
 const REALM_SAFE_REFLECT_SCRIPT = new ReusableSandboxScript(REALM_SAFE_REFLECT_SOURCE, {
   filename: 'realm-reflect.js',
 });
@@ -500,6 +507,7 @@ const REALM_SAFE_REFLECT_SCRIPT = new ReusableSandboxScript(REALM_SAFE_REFLECT_S
 /** What {@link REALM_RUNTIME_FACTORY_SCRIPT} evaluates to. */
 interface RealmRuntimeFactories {
   createForOf(startLoop: () => () => void): unknown;
+  accountWith(accounting: RealmAccounting): void;
   createLoops(startLoop: () => () => void): Record<string, unknown>;
   createParallel(isAborted: () => boolean): unknown;
   createReporter(report: (kind: string) => void): unknown;
@@ -847,7 +855,10 @@ export class VmAdapter implements SandboxAdapter {
       )(realmMembrane.own);
       const detachGlobalPrototype = DETACH_GLOBAL_PROTOTYPE_SCRIPT.runInContext(baseSandbox) as () => void;
       const realmRuntime = REALM_RUNTIME_FACTORY_SCRIPT.runInContext(baseSandbox) as RealmRuntimeFactories;
-      const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (blocked: string) => unknown;
+      const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (
+        blocked: string,
+        argumentList: RealmAccounting['argumentList'],
+      ) => unknown;
       const freezePrototypes = executionContext.freezeBuiltinPrototypes
         ? (PROTOTYPE_FREEZER_SCRIPT.runInContext(baseSandbox) as () => void)
         : undefined;
@@ -1071,33 +1082,15 @@ export class VmAdapter implements SandboxAdapter {
 
             // Array.prototype.fill is accounted for with the other array operations (see
             // ../realm-memory), where its range is worked out by the built-in's own rules.
-
-            // Array.from and Array.of build an array of any size in one call: charged for what
-            // they built (8 bytes per element), on the realm's own Array, so that the constructor
-            // of any array literal is covered as well.
-            var RealArray = arrayProto.constructor;
-            var apply = Reflect.apply;
-            var originalFrom = RealArray.from;
-            var originalOf = RealArray.of;
-            RealArray.from = function from() {
-              var result = apply(originalFrom, this, arguments);
-              trackMemory(saneSize(result && result.length) * 8);
-              return result;
-            };
-            RealArray.of = function of() {
-              var result = apply(originalOf, this, arguments);
-              trackMemory(saneSize(result && result.length) * 8);
-              return result;
-            };
           })();
         `);
         patchScript.runInContext(baseSandbox);
       }
 
-      // The tool bridge writes its requests with the realm's own JSON.stringify, as the double VM does
-      const bridgeStringify: unknown = compileSandboxScript('JSON.stringify', {
+      // The tool bridge writes its requests and reads the answers with the realm's own JSON, as the double VM does
+      const bridgeJson = compileSandboxScript('({ stringify: JSON.stringify, parse: JSON.parse })', {
         filename: 'json-native.js',
-      }).runInContext(baseSandbox);
+      }).runInContext(baseSandbox) as { stringify: unknown; parse: unknown };
 
       // JSON.stringify writes its text within the memory budget (see ../realm-json); it reads boxed primitives from their slots
       Object.defineProperty(baseSandbox, '__host_is_boxed__', {
@@ -1124,6 +1117,7 @@ export class VmAdapter implements SandboxAdapter {
       ).runInContext(baseSandbox);
       connectRealmAccounting(memoryTracker, realmAccounting);
       airlock.chargeTo(realmAccounting as RealmAccounting);
+      realmRuntime.accountWith(realmAccounting as RealmAccounting);
 
       compileSandboxScript(
         realmSafeGlobalsSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
@@ -1211,7 +1205,8 @@ export class VmAdapter implements SandboxAdapter {
               admitted++;
               return true;
             }, false),
-            stringify: bridgeStringify,
+            stringify: bridgeJson.stringify,
+            parse: bridgeJson.parse,
             start: realmMembrane.wrap(
               (requestJson: string, resolve: (responseJson: string) => void, reject: (error: unknown) => void) => {
                 if (admitted <= 0) {
@@ -1239,7 +1234,7 @@ export class VmAdapter implements SandboxAdapter {
             var countCall = bridge && bridge.count;
             var startCall = bridge && bridge.start;
             var stringify = bridge && bridge.stringify;
-            var parse = JSON.parse;
+            var parse = bridge && bridge.parse;
             var hasOwn = Object.prototype.hasOwnProperty;
             var RealmPromise = Promise;
             var promiseThen = Promise.prototype.then;
@@ -1543,7 +1538,7 @@ export class VmAdapter implements SandboxAdapter {
       const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
       if (blockedReflectMethods !== undefined) {
         Object.defineProperty(baseSandbox, 'Reflect', {
-          value: createSafeReflect(blockedReflectMethods),
+          value: createSafeReflect(blockedReflectMethods, (realmAccounting as RealmAccounting).argumentList),
           writable: false,
           configurable: false,
           enumerable: true,

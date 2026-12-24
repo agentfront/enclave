@@ -504,7 +504,8 @@ export interface EnclaveConfig {
    *
    * Note: This is enforced via allocation tracking, not V8 heap limits. The VM adapter counts
    * operations that make text and arrays grow, and the new entries of a Set or Map (16 bytes each);
-   * copies and objects are not counted.
+   * copies and objects are not counted. What one step makes (the arguments spread into a call, the
+   * lists in a parsed text) is checked before it is made.
    * The portable interpreter additionally charges copied host-function results and tool responses
    * by serialized size.
    * For the engine's own limit, use the worker_threads adapter.
