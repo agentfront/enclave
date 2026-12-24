@@ -1331,12 +1331,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       var characters = 0;
       var converted = false;
       for (var i = 0; i < length; i++) {
-        // The text of an object can be made by code that changes the list: from the first one on
-        // each item is copied again when its turn comes
-        if (converted) {
-          receiver[i] = undefined;
-          readItem(receiver, i, true);
-        }
+        // The text of an object can be made by code that changes the list: the copy ends with the first
+        // one, and each item after it is copied when its turn comes
+        if (converted) readItem(receiver, i, true);
         var item = receiver[i];
         if (readItem !== undefined && isObject(item)) converted = true;
         var text = (item === undefined || item === null) ? '' : convert(item);
@@ -2048,10 +2045,12 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
   }
 
   /**
-   * Counts the set a method makes of \`set\` and of the keys it is told, one after the other. Which of them
-   * the set has already is asked only once their number alone does not fit: then for all so far.
+   * Counts the set \`method\` makes of a set of the host and of the keys it is told, one after the other. Which
+   * of them the set has already is asked only once their number alone does not fit: then for all so far. What
+   * is asked is what the method makes of the set alone, a plain set: one of a class can answer as it likes.
    */
-  function sizeOfSet(set, isUnion, label) {
+  function sizeOfSet(method, isUnion, label) {
+    var set = apply(method, undefined, [nothing]);
     var size = set.size;
     var keys = [];
     var seen = null;
@@ -2076,6 +2075,13 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     };
   }
 
+  /** A set without keys, as far as a method of a set asks */
+  var nothing = objectCreate(null, {
+    size: { value: 0 },
+    has: { value: function () { return false; } },
+    keys: { value: function () { return { next: function () { return { done: true, value: undefined }; } }; } }
+  });
+
   /** A method for the membrane to hand out. (Written as a member: like the built-in it stands for it is no constructor) */
   function methodOf(name, arity, run) {
     var method = { method() { return run(arguments); } }.method;
@@ -2098,8 +2104,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // For the membrane, which knows the lists of another realm. With a limit, \`onCopy\` answers for
     // a method that makes a longer list or a text: this realm's method of the name, on a copy of
     // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
-    // is called; for flatMap one item, and \`fillNext\` the next one from an index on, or the one at
-    // that index. \`handOver\`, if given, answers with the list the script gets for the one that was made.
+    // is called; for flatMap one item, and \`fillNext\` the next one from an index on; for a text the items
+    // up to the first object, and \`fillNext\` the one at an index. \`handOver\`, if given, answers with the
+    // list the script gets for the one that was made.
     onCopy: !limited ? null : function (name, arity, list, fill, fillNext, handOver) {
       return methodOf(name, arity, function (given) {
         var copy = [];
@@ -2122,7 +2129,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       return methodOf(name, arity, function (given) {
         var other = given[0];
         if (!isObject(other)) return apply(method, undefined, [other]);
-        var another = sizeOfSet(set, name === 'union', 'Set.' + name);
+        var another = sizeOfSet(method, name === 'union', 'Set.' + name);
         return apply(method, undefined, [objectCreate(null, {
           size: { get: function () { return other.size; } },
           has: { get: function () {

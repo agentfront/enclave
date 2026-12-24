@@ -70,6 +70,7 @@ const HostFunctionApply = Function.prototype.apply;
 const HostFunctionBind = Function.prototype.bind;
 const HostArrayConcat = Array.prototype.concat;
 const HostArraySlice = Array.prototype.slice;
+const HostArrayAt = Array.prototype.at;
 const ReflectGet = Reflect.get;
 const ReflectHas = Reflect.has;
 const ReflectOwnKeys = Reflect.ownKeys;
@@ -144,18 +145,19 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
 
     const { mostSlots, anotherItem } = accounting;
     let collected: unknown[] | undefined;
-    // An item as the script holds it, read off the list once
+    // An item as the script holds it, read off the list once and through the membrane, like the script reads it
     const itemAt = (list: unknown[], index: number): unknown => {
       const own = ReflectGetOwnPropertyDescriptor(list, index);
-      if (own && 'value' in own) {
-        if (!isReference(own.value)) return own.value;
-        if (own.writable || own.configurable) return toRealm(ReflectGet(hostValue as object, index, hostValue));
+      if (own && !own.writable && !own.configurable && isReference(own.value)) {
+        // (An object in a frozen list cannot be read behind a proxy of the list: a method of the list answers with it)
+        if (ReflectGet(list, 'at') === HostArrayAt) return toRealm((hostValue as unknown[]).at(index));
+        if (ReflectGet(list, 'slice') === HostArraySlice) {
+          return toRealm((hostValue as unknown[]).slice(index, index + 1)[0]);
+        }
       }
-      // What a getter gives, and an item of a frozen list, comes from a copy
-      const single =
-        ReflectGet(list, 'slice') === HostArraySlice ? (hostValue as unknown[]).slice(index, index + 1) : undefined;
-      return toRealm(single ? single[0] : ReflectGet(hostValue as object, index, hostValue));
+      return toRealm(ReflectGet(hostValue as object, index, hostValue));
     };
+    const makesText = name === 'join' || name === 'toString' || name === 'toLocaleString';
     const fill = (copy: unknown[], from: number, one = false): void => {
       if (of === 'iterator') {
         // The host makes the list, of one item more than the limit holds at most
@@ -170,8 +172,8 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       for (let i = from; i < end; i++) {
         if (!(i in list)) continue;
         copy[i] = itemAt(list, i);
-        // (Its callback runs before the next item is read)
-        if (name === 'flatMap') break;
+        // (Its callback, or the text of an object, is asked for before the next item is read)
+        if (name === 'flatMap' || (makesText && isReference(copy[i]))) break;
       }
       if (copy.length !== length) copy.length = length;
     };

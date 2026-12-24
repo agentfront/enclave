@@ -1741,8 +1741,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   /**
    * Puts the items of a list of this realm or of the host (or what an iterator of this realm yields)
    * into 'copy', an array of the script's realm, each as the script may hold it ('asHeld'). For flatMap,
-   * whose callback can change the list, it is the first item at or after 'from', and with 'one' the
-   * item at 'from' alone.
+   * whose callback can change the list, it is the first item at or after 'from', for a method that makes
+   * a text the items up to the first object, whose text can, and with 'one' the item at 'from' alone.
    */
   function copyItems(name, list, copy, from, one, asHeld) {
     if (name === 'toArray') {
@@ -1759,10 +1759,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     var length = from === 0 ? list.length : copy.length;
     var end = one ? from + 1 : length;
+    var makesText = name === 'join' || name === 'toString' || name === 'toLocaleString';
     for (var i = from; i < end; i++) {
       if (!(i in list)) continue;
-      copy[i] = asHeld(list[i]);
-      if (name === 'flatMap') break;
+      var item = asHeld(list[i]);
+      copy[i] = item;
+      if (name === 'flatMap' || (makesText && item !== null && (typeof item === 'object' || typeof item === 'function'))) break;
     }
     if (copy.length !== length) copy.length = length;
   }

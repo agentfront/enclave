@@ -282,6 +282,53 @@ describe('large steps', () => {
       expect(result.value).toEqual(['xyz!', 'xyzxyz', 'xyz--', 1, 2]);
     });
 
+    it('a set of the host whose class counts its lookups is joined with itself', async () => {
+      class Counted extends Set<number> {
+        lookups = 0;
+        override has(value: number): boolean {
+          this.lookups++;
+          return super.has(value);
+        }
+      }
+      const counted = new Counted(Array.from({ length: 5000 }, (_, i) => i));
+      const holder: Record<string, unknown> = { counted: null };
+      const enclave = new Enclave({ ...vm, memoryLimit: 64 * 1024, globals: { holder }, timeout: 20000 });
+      holder['counted'] = counted;
+      const result = await enclave.run(
+        'const { counted } = holder; return [counted.union(counted).size, counted.symmetricDifference(counted).size];',
+      );
+      enclave.dispose();
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toEqual([5000, 0]);
+      expect(counted.lookups).toBe(0);
+    });
+
+    it('a text of a list reads each item once, and a list behind a proxy is what the proxy answers', async () => {
+      let reads = 0;
+      const holder: Record<string, unknown> = { list: null, front: null };
+      const enclave = new Enclave({ ...vm, globals: { holder }, timeout: 20000 });
+      holder['list'] = Object.defineProperty([{ id: 1 }, 0, 'x'], 1, { get: () => ++reads, enumerable: true });
+      holder['front'] = new Proxy(['a', 'b'], {
+        get: (list, key, receiver) => (key === '0' ? 'first' : Reflect.get(list, key, receiver)),
+      });
+      const result = await enclave.run(
+        `const { list, front } = holder;
+         return [list.join('-'), String(list), front.join(), front.concat(['c']), front.flat(), front.toSpliced(1, 1)];`,
+      );
+      enclave.dispose();
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toEqual([
+        '[object Object]-1-x',
+        '[object Object],2,x',
+        'first,b',
+        ['first', 'b', 'c'],
+        ['first', 'b'],
+        ['first'],
+      ]);
+    });
+
     it('without a memory limit the answers are the same', async () => {
       const result = await run(
         'const list = [4, 2]; const [a, ...b] = list; return [Math.max(...list, 9), a, b, 3n ** 4n === 81n];',
