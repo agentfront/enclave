@@ -22,7 +22,8 @@
  *   promise is not a promise of the engine at all: a promise library reports the rejections of
  *   its own promise type by emitting the event itself, and Node.js never does that for a script.
  *
- * A promise that a script chains on one of the host is the script's too, whatever its realm: see {@link chainedByScript}.
+ * A promise that a function of the runtime makes for a script, and one that a script chains on a promise of the host, are
+ * the script's too, whatever their realm: see {@link heldByScript} and {@link chainedByScript}.
  *
  * A reason is never read, formatted or passed on here. Formatting one with `util.inspect`, as a
  * log line or Node's printer for an uncaught error would, calls a method the value can supply
@@ -110,20 +111,10 @@ const CHAINING_METHODS: ReadonlySet<unknown> = new Set([
 const ignoreRejection = (): void => undefined;
 
 /**
- * Takes what a built-in method of the host made for a script, and hands it on.
- *
- * A promise that a script chains on one of the host (with `then`, `catch` or `finally`) is of the host realm, but it is
- * the script's: like the rejections of its other promises, those of this one are not the application's to handle. The
- * promise it is chained on is left as it is.
- *
- * @param method The method that was called
- * @param made What it returned
+ * Hands on a promise of the host realm that is made for a script and held by nobody else. Whether it is awaited is up to
+ * the script, like for the other promises it has: a rejection of it is not the application's to handle.
  */
-export function chainedByScript<T>(method: unknown, made: T): T {
-  if (!CHAINING_METHODS.has(method) || !isEnginePromise(made)) {
-    return made;
-  }
-  const promise = made as object;
+export function heldByScript<T extends object>(promise: T): T {
   // `then` makes its own promise with the constructor it finds: for a class of the host, the plain one here
   const lent =
     ObjectGetPrototypeOf(promise) !== HostPromisePrototype &&
@@ -136,6 +127,23 @@ export function chainedByScript<T>(method: unknown, made: T): T {
   }
   if (lent) {
     ReflectDeleteProperty(promise, 'constructor');
+  }
+  return promise;
+}
+
+/**
+ * Takes what a built-in method of the host made for a script, and hands it on.
+ *
+ * A promise that a script chains on one of the host (with `then`, `catch` or `finally`) is of the host realm, but it is
+ * the script's: like the rejections of its other promises, those of this one are not the application's to handle. The
+ * promise it is chained on is left as it is.
+ *
+ * @param method The method that was called
+ * @param made What it returned
+ */
+export function chainedByScript<T>(method: unknown, made: T): T {
+  if (CHAINING_METHODS.has(method) && isEnginePromise(made)) {
+    heldByScript(made as object);
   }
   return made;
 }

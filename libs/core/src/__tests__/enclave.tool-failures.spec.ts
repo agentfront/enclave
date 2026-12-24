@@ -68,4 +68,17 @@ describe.each(SETTINGS)('a tool that fails, in the %s', (_name, options) => {
 
     expect(value).toBe(true);
   });
+
+  it('stays with the script, which goes on and can await the call when it needs it', async () => {
+    const value = await run(
+      `callTool('orders:get', { id: 7 }, { throwOnError: false });
+       const held = callTool('orders:get', { id: 8 });
+       const steps = [1, 2, 3].map((step) => step * 2);
+       try { await held; } catch (e) { steps.push(e.message.includes('no such order')); }
+       return steps;`,
+      () => new Error('no such order'),
+    );
+
+    expect(value).toEqual([2, 4, 6, true]);
+  });
 });
