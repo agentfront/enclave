@@ -43,6 +43,16 @@ function realm() {
   return { clock, checks, passes };
 }
 
+/** Starts a console line: what ended the script instead, or `undefined` */
+function lineStarts(checks: RealmDeadlineChecks): unknown {
+  try {
+    checks.consoleCallStarts();
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
 describe('deadline checks until the first await, without the timeout of vm', () => {
   it('ends steps that take long at the timeout', () => {
     const { checks, passes } = realm();
@@ -72,6 +82,17 @@ describe('deadline checks until the first await, without the timeout of vm', () 
     clock.readings = 0;
     passes(16_000, 0);
     expect(clock.readings).toBeLessThan(16_000 / MAX_TICKS_PER_CLOCK_CHECK_AT_START + 10);
+  });
+
+  it('starts no console line after the timeout, whether or not the check before it has read the clock', () => {
+    const { clock, checks, passes } = realm();
+    checks.scriptStarts();
+    // (After these the next check does not read it)
+    expect(passes(8, 0)).toBe(8);
+    clock.time += TIMEOUT;
+    expect(passes(1, 0)).toBe(1);
+    expect(lineStarts(checks)).toBe(TIMED_OUT);
+    expect(passes(10, 0)).toBe(0);
   });
 
   it('counts the time from the start of the script, not from the setup of its realm', () => {
@@ -114,9 +135,8 @@ describe('deadline checks of every other script', () => {
     checks.consoleCallStarts();
     checks.consoleCallReturned();
     clock.time += TIMEOUT;
-    // (Also when it is seen by another console call first)
-    checks.consoleCallStarts();
-    checks.consoleCallReturned();
+    // (Another line is not started)
+    expect(lineStarts(checks)).toBe(TIMED_OUT);
     expect(passes(1000, 0)).toBe(0);
   });
 

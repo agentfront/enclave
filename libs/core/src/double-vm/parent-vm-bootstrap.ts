@@ -3822,11 +3822,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         throw createSafeError('Console output size limit exceeded (max: ' + maxConsoleBytes + ' bytes). This limit prevents I/O flood attacks.');
       }
       __ag_deadlineChecks.consoleCallStarts();
-      // false: the host refused to start its console with the stack nearly full
-      if (hostConsoleWrite(level, output) === false) {
-        throw createSafeError('Maximum call stack size exceeded', 'RangeError');
+      try {
+        // false: the host refused to start its console with the stack nearly full
+        if (hostConsoleWrite(level, output) === false) {
+          throw createSafeError('Maximum call stack size exceeded', 'RangeError');
+        }
+      } finally {
+        // (Also when the console of the host throws: it has had the thread all the same)
+        __ag_deadlineChecks.consoleCallReturned();
       }
-      __ag_deadlineChecks.consoleCallReturned();
     };
   }
 

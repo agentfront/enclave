@@ -151,7 +151,7 @@ export const UTF8_LENGTH_SOURCE = `
  * Evaluated in a sandbox realm, returns `install(write, maxCalls, maxBytes)`, which builds the
  * script's console there: a frozen, null-prototype object whose realm-local methods format their
  * arguments, enforce the limits with realm errors, then call `write(level, line)` and discard its
- * result and errors.
+ * result and errors. (A string it throws is passed on: the deadline has passed, the line is not written.)
  */
 export const CONSOLE_FACTORY_SOURCE = `
 (function () {
@@ -311,7 +311,10 @@ export const CONSOLE_FACTORY_SOURCE = `
         }
         try {
           write(level, line);
-        } catch (e) {}
+        } catch (e) {
+          // A string is the deadline's (see ./deadline-guard), never the handler's
+          if (typeof e === 'string') throw e;
+        }
       };
     }
 

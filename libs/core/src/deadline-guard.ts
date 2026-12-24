@@ -99,6 +99,11 @@ export interface RealmDeadlineChecks {
    * the next check reads the clock. That holds from the first line that starts before the deadline
    * until the script gives up the thread in time: one that goes on after the deadline with a tool
    * result that was delivered late may go on for a few steps.
+   *
+   * `consoleCallStarts` is called when the line is ready. Where the script has had the thread since
+   * before the deadline, as until its first `await`, and the deadline has passed (at the start of the
+   * console call no check may have read the clock, and an object that is written can take time), it
+   * throws what a check throws, and the line is not written.
    */
   consoleCallStarts(): void;
   consoleCallReturned(): void;
@@ -341,9 +346,13 @@ export function realmTickSource(timeoutMs: number): string {
       distance = ${TICKS_PER_CLOCK_CHECK};
     },
     consoleCallStarts: function () {
-      if (inTime || now() >= deadline) return;
-      forgetConsoleCalls();
-      inTime = true;
+      if (now() < deadline) {
+        if (!inTime) forgetConsoleCalls();
+        inTime = true;
+      } else if ((starting || inTime) && !ended) {
+        expired = true;
+        throw message;
+      }
     },
     consoleCallReturned: function () {
       readNext = inTime;

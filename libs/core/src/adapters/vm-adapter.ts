@@ -637,8 +637,12 @@ function createSafeConsole(
 
       // Safe to call the real console method with pre-stringified output only
       checks.consoleCallStarts();
-      method(output);
-      checks.consoleCallReturned();
+      try {
+        method(output);
+      } finally {
+        // (Also when the console of the host throws: it has had the thread all the same)
+        checks.consoleCallReturned();
+      }
     };
 
   return {
