@@ -4,7 +4,7 @@
   "license": "Apache-2.0",
   "packageManager": "yarn@4.14.1",
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
     "build": "nx run-many -t build --outputStyle stream",
