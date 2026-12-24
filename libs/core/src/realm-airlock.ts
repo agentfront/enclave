@@ -26,6 +26,7 @@
 
 import { createSecureProxy, isSecureProxy, unwrapGuard, unwrapSecureProxy } from './secure-proxy';
 import {
+  GROWING_LIST_METHODS,
   HOST_REGEXP_MESSAGE,
   HOST_VALUE_READ_ONLY_MESSAGE,
   growingBuiltinMethod,
@@ -121,6 +122,8 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     callable?: unknown,
   ): ((...args: unknown[]) => unknown) | undefined {
     if (!accounting) return undefined;
+    const ofRealm = isReference(hostValue) || accounting.onCopy === null ? undefined : realmListMethods.get(method);
+    if (ofRealm !== undefined) return (...args) => ReflectApply(ofRealm, hostValue, args);
     const value: unknown = isReference(hostValue) ? unwrapSecureProxy(hostValue) : hostValue;
     const growing = growingBuiltinMethod(method, value);
     if (growing === undefined) return undefined;
@@ -243,6 +246,10 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       }, false),
     ],
   ]);
+
+  // The realm's own methods of a list for those that can make far more than it: a text or a number has no items of the
+  // host, so the realm's does the work, within the memory limit (see chargeTo)
+  const realmListMethods = new Map<unknown, (...args: unknown[]) => unknown>();
 
   function isAirlockProxy(value: object): boolean {
     return inward.has(value);
@@ -466,6 +473,10 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     accounting = target;
     // (The realm's own by now, which reads its list of arguments within the memory limit)
     realmCounterparts.set(HostFunctionApply, ReflectGet(realmFunction, 'apply'));
+    const realmList = realm.shell('array');
+    for (const name of GROWING_LIST_METHODS) {
+      realmListMethods.set(ReflectGet(Array.prototype, name), ReflectGet(realmList, name));
+    }
   }
 
   return { toRealm, toHost, isRealmValue, isAirlockProxy, chargeTo };

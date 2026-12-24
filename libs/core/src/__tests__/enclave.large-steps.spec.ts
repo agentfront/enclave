@@ -360,6 +360,30 @@ describe('large steps', () => {
       expect(answers).toEqual([expected, expected]);
     });
 
+    it.each([0, 1 << 20])(
+      'counts each call of a function of the host, with a memoryLimit of %d',
+      async (memoryLimit) => {
+        const fn = jest.fn(() => 1);
+        const enclave = new Enclave({
+          ...vm,
+          memoryLimit,
+          preset: 'permissive',
+          allowFunctionsInGlobals: true,
+          maxGlobalFunctionCalls: 3,
+          globals: { fn },
+        });
+        try {
+          const result = await enclave.run(
+            'fn(1); fn.call(null, 1); fn.apply(null, [1]); fn.apply(null, [1]); return 1;',
+          );
+          expect(result.success).toBe(false);
+          expect(fn).toHaveBeenCalledTimes(3);
+        } finally {
+          enclave.dispose();
+        }
+      },
+    );
+
     it('without a memory limit the answers are the same', async () => {
       const result = await run(
         'const list = [4, 2]; const [a, ...b] = list; return [Math.max(...list, 9), a, b, 3n ** 4n === 81n];',

@@ -231,6 +231,9 @@ export interface GrowingBuiltinMethod {
   readonly of: 'list' | 'iterator' | 'helper' | 'text' | 'set' | 'function';
 }
 
+/** The methods of a list that make a longer list or a text. */
+export const GROWING_LIST_METHODS = ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString'];
+
 /**
  * The built-in methods that make a longer list or a text (of a list, of a `String` object, `toArray`
  * of an iterator), the ones that add what another set yields to a copy of a `Set`, the items an
@@ -253,7 +256,7 @@ const GROWING_BUILTIN_METHODS: ReadonlyMap<unknown, GrowingBuiltinMethod> = (() 
       if (typeof prototype[name] === 'function') methods.set(prototype[name], { name, of });
     }
   };
-  add(lists, 'list', ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString']);
+  add(lists, 'list', GROWING_LIST_METHODS);
   add(typedArrays, 'list', ['join', 'toLocaleString']);
   add(iterators, 'iterator', ['toArray']);
   methods.set(iterators[Symbol.iterator], { name: 'items', of: 'helper' });

@@ -2634,7 +2634,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (own !== null) {
         return own;
       }
-      if (hostBuiltin) {
+      // ('apply' calls the function it is read off: counted like every call of it)
+      if (hostBuiltin && hostBuiltin !== 'apply') {
         return hostMethod(value, obj);
       }
       var ofText = foreign && handsTextOn.has(value) && hasSlot(__ag_StringValueOf, obj);
