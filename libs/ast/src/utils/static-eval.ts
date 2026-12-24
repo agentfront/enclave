@@ -66,7 +66,11 @@
  *   `typeof` of a global, whether a platform function or a newer method exists, a function of
  *   `Math` whose last digit the language leaves open, a variable declared twice, `this` of a
  *   function called without an object, `arguments`.
- * - **A limit that is reached is an unresolved value.** Never a shorter list of values.
+ * - **A limit that is reached is an unresolved value.** Never a shorter list of values. Where a
+ *   variable is given more than is built here, a key that is read from it is evaluated a second
+ *   time, for names only: a list that is too long is then the set of what it holds, in no known
+ *   order, and an expression that costs too much is any text that is written in it. That adds
+ *   names to the answer, and takes nothing from it.
  *
  * And one rule on top of these, so that none of them is the only thing between a script and a
  * wrong value: an expression in which anything assigned, or anything was not evaluated, has no
@@ -163,6 +167,12 @@ const MAX_DEPTH = 200;
 const MAX_ALTERNATIVES = 131_072;
 /** Elements of an array that is built here. */
 const MAX_ITEMS = MAX_STATIC_KEY_LENGTH;
+/** Length of a text the search for names builds (see `keyOf`): it may be a list that is split again. */
+const MAX_SEARCHED_LENGTH = 64 * MAX_STATIC_KEY_LENGTH;
+/** Lists an array literal or a call may be, in that search, before they are taken together. */
+const MAX_SEARCHED_LISTS = 64;
+/** Keys of a kind that are compared with every text, in a program that costs more than that search may. */
+const MAX_ASKED = 16;
 /** Size of a BigInt that is built here, in bits. */
 const MAX_BIGINT_BITS = 1024;
 /** Digits of a BigInt literal that is read. */
@@ -224,6 +234,8 @@ interface ArrayValue extends Stamp {
    * holds, in the order they are written. Any element of it may be read at any index.
    */
   readonly bag?: true;
+  /** A bag that has the marker `UNORDERED` among its items */
+  readonly unordered?: true;
 }
 interface ObjectValue extends Stamp {
   readonly kind: 'object';
@@ -320,6 +332,13 @@ const UNDEFINED = primitive(undefined);
  */
 const HOLE = primitive(undefined);
 /**
+ * Stands in a list whose elements are known and their order is not: any of them may be read at any
+ * index. (It reads as `undefined`, and goes wherever the elements go.)
+ */
+const UNORDERED = primitive(undefined);
+/** The member that holds that marker in an object made of such a list. */
+const UNORDERED_MEMBER = '\0';
+/**
  * The value of an optional chain that stopped (`a?.b.c` where `a` is `null`): the rest of the
  * chain is not evaluated, and the chain as a whole is `undefined`.
  */
@@ -368,8 +387,9 @@ class Alternatives {
     return true;
   }
 
-  private static idOf(value: Value): unknown {
-    return value.kind === 'primitive' && !value.boxed && value !== HOLE && value !== STOPPED ? value.value : value;
+  static idOf(value: Value): unknown {
+    const marker = value === HOLE || value === STOPPED || value === UNORDERED;
+    return value.kind === 'primitive' && !value.boxed && !marker ? value.value : value;
   }
 }
 
@@ -859,6 +879,39 @@ const WALKING_METHODS: ReadonlySet<string> = new Set([
   'toSorted',
 ]);
 
+/** Methods whose result tells something about what they are called on, and holds none of it. */
+const TELLING_METHODS: ReadonlySet<string> = new Set([
+  'endsWith',
+  'every',
+  'findIndex',
+  'findLastIndex',
+  'forEach',
+  'has',
+  'hasOwn',
+  'hasOwnProperty',
+  'includes',
+  'indexOf',
+  'lastIndexOf',
+  'localeCompare',
+  'push',
+  'search',
+  'some',
+  'startsWith',
+  'test',
+  'unshift',
+]);
+
+/** Methods that give a callback what it returned before. */
+const REDUCING_METHODS: ReadonlySet<string> = new Set(['reduce', 'reduceRight']);
+
+/** Expressions that make a value out of others */
+const MAKING_NODES: ReadonlySet<string> = new Set([
+  'BinaryExpression',
+  'CallExpression',
+  'MemberExpression',
+  'TemplateLiteral',
+]);
+
 /** Methods that store their arguments into the object they are called on. */
 const STORING_METHODS: ReadonlySet<string> = new Set(['push', 'unshift', 'splice', 'fill', 'add', 'set']);
 
@@ -1046,6 +1099,8 @@ class StaticEvaluator {
   /** The two limits for this program: the base, and what its size adds */
   private stepLimit = MAX_STEPS;
   private totalLimit = MAX_TOTAL_STEPS;
+  /** Where the search stops to evaluate at all */
+  private lastTotal = 0;
   private depth = 0;
   /** Assignments to variables seen so far in the expression that is evaluated */
   private writes = 0;
@@ -1069,7 +1124,36 @@ class StaticEvaluator {
   private epoch = 0;
   private epochs = 0;
 
-  constructor(ast: unknown) {
+  /** A limit was reached in what a variable was given that the expression being evaluated reads */
+  private limited = false;
+  /** An expression is evaluated only if that takes few steps (see `cheaply`) */
+  private trying = false;
+  /** The variables, the undeclared names and the keys of which that is so */
+  private readonly cutShort = new Set<unknown>();
+  /** The evaluation of the same program that looks for the names such a variable may hold */
+  private search: StaticEvaluator | undefined;
+  private readonly namesOf = new Map<AnyNode, string[]>();
+  private readonly nameMemo = new WeakMap<StaticAlternative[], StaticKey>();
+  private readonly textMemo = new Map<AnyNode, Value[]>();
+  /** What is read from these values under a run-time key, and what these values are as keys */
+  private readonly readMemo = new WeakMap<readonly Value[], Value[]>();
+  private readonly keyMemo = new WeakMap<readonly Value[], StaticAlternative[]>();
+  /** Every text the keys of the program are made of, and how many keys of a kind were compared with them */
+  private written: StaticAlternative[] | undefined;
+  private readonly askedFor = new Map<string, number>();
+  /** The length of a text that is built here */
+  private readonly maxLength: number;
+
+  /**
+   * @param forNames Evaluate for the names an expression may be, and nothing else: a list that is
+   *   too long to build is kept as the set of what it holds, and an expression that costs too much
+   *   as what is written in it.
+   */
+  constructor(
+    private readonly ast: unknown,
+    private readonly forNames = false,
+  ) {
+    this.maxLength = forNames ? MAX_SEARCHED_LENGTH : MAX_STATIC_KEY_LENGTH;
     if (!isAstNode(ast)) return;
 
     // One walk: the parent of every node, the functions declared in a block, and what in the
@@ -1098,6 +1182,7 @@ class StaticEvaluator {
     }
     this.stepLimit = MAX_STEPS + STEPS_PER_NODE * nodes;
     this.totalLimit = MAX_TOTAL_STEPS + 8 * STEPS_PER_NODE * nodes;
+    this.lastTotal = this.totalLimit + 2 * this.stepLimit;
 
     const scopes = sharedScopes(ast);
     for (const binding of scopes.bindings) {
@@ -1623,6 +1708,70 @@ class StaticEvaluator {
   }
 
   /**
+   * What a key may be: what `describe` gives, and, where a variable was given more than is built
+   * here, the names that may be read from it.
+   */
+  keyOf(node: AnyNode, variables: boolean): StaticKey {
+    const found = this.describe(node, true, variables);
+    const key = this.namesIn(found);
+    // (A key that is unresolved is refused, and one that is resolved is that)
+    const open = !key.unresolved && found.some((alternative) => alternative.type === 'dynamic');
+    if (!variables || !open || !this.cutShort.has(node)) return key;
+    let looked = this.namesOf.get(node);
+    if (!looked) {
+      this.search ??= new StaticEvaluator(this.ast, true);
+      looked = this.namesIn(this.search.lookedUp(node)).names;
+      this.namesOf.set(node, looked);
+    }
+    return { names: key.names.length > 0 ? key.names.concat(looked) : looked, unresolved: false };
+  }
+
+  /** The names among the alternatives of a key, and whether one of them is not resolved. */
+  private namesIn(alternatives: StaticAlternative[]): StaticKey {
+    let key = this.nameMemo.get(alternatives);
+    if (!key) {
+      const names = new Set<string>();
+      for (const alternative of alternatives) if (alternative.key !== undefined) names.add(alternative.key);
+      key = { names: [...names], unresolved: alternatives.some((alternative) => alternative.type === 'unresolved') };
+      this.nameMemo.set(alternatives, key);
+    }
+    return key;
+  }
+
+  /** What the search for names finds for a key. */
+  private lookedUp(node: AnyNode): StaticAlternative[] {
+    // (A key that takes few steps is evaluated also where the program has used up its budget)
+    if (this.total >= this.totalLimit && this.total < this.lastTotal) this.totalLimit = this.total + PASS_STEPS;
+    let found: StaticAlternative[] = [];
+    try {
+      found = this.describe(node, false, true);
+      if (!this.cutShort.has(node)) return found;
+      // (A limit of this key alone: it may be any text it is made of)
+      if (this.total < this.totalLimit) return found.concat(this.summarize(this.textsOf(node), node));
+    } catch (signal) {
+      if (!isSignal(signal)) throw signal;
+    }
+    // The program costs more than the search may: a key may be any text its keys are made of. These
+    // are the same for every key, so that they are compared with the first ones of each kind. (A rule
+    // may ask for some of them only: the members that are called, or not those that are assigned.)
+    const parent = this.parentOf.get(node);
+    const user = this.parentOf.get(parent);
+    const role = [user?.operator, user?.callee === parent, user?.left === parent];
+    const kind = [parent?.type, user?.type, ...role, user?.type === 'Property' && this.parentOf.get(user)?.type].join();
+    const asked = this.askedFor.get(kind) ?? 0;
+    this.askedFor.set(kind, asked + 1);
+    if (asked >= MAX_ASKED) return found;
+    if (!this.written) {
+      this.totalLimit = Infinity;
+      const known = (key: AnyNode): boolean => this.described.followed.has(key) && !this.cutShort.has(key);
+      const texts = this.textsOf(this.ast as AnyNode, [node, ...this.computedKeys.filter((key) => !known(key))]);
+      this.written = this.summarize(texts.slice(1), node);
+      this.totalLimit = this.total;
+    }
+    return found.concat(this.written);
+  }
+
+  /**
    * Every value `node` may have.
    *
    * @param asKey The expression is a property key: a value too large to build is an error of the
@@ -1660,6 +1809,7 @@ class StaticEvaluator {
     this.effect = false;
     this.assumed = false;
     this.epoch = ++this.epochs;
+    this.limited = false;
     let result: StaticAlternative[];
     try {
       result = this.summarize(this.ev(node, undefined), node);
@@ -1680,7 +1830,9 @@ class StaticEvaluator {
       if (open && this.writes + this.heap > 0) result = [...result, ...this.candidates(node, result)];
     } catch (signal) {
       if (!isSignal(signal)) throw signal;
-      if (variables) {
+      if (this.forNames) {
+        result = this.summarize(this.textsOf(node), node);
+      } else if (variables) {
         // Following the variables ends where it costs too much: the expression is then read as
         // it is written, which is a limit of its own
         try {
@@ -1708,6 +1860,7 @@ class StaticEvaluator {
       }
     }
     memo.set(node, result);
+    if (this.limited) this.cutShort.add(node);
     return result;
   }
 
@@ -1748,6 +1901,8 @@ class StaticEvaluator {
   }
 
   private summarize(values: Value[], node: AnyNode): StaticAlternative[] {
+    const known = this.keyMemo.get(values);
+    if (known) return known;
     const out: StaticAlternative[] = [];
     const seen = new Set<string>();
     // (Each value is written down for the rules, and kept with the expression)
@@ -1761,7 +1916,14 @@ class StaticEvaluator {
       out.push(alternative);
     };
 
-    for (const value of values) {
+    const all = new Set(values);
+    for (const value of all) {
+      if (this.forNames && value.kind === 'array' && value.items.length > 1) {
+        // The text of a list has commas in it, unless it is a list of one
+        this.tick(value.items.length >> 2);
+        if (value.unordered) for (const item of value.items) all.add(item);
+        continue;
+      }
       switch (value.kind) {
         case 'primitive':
           if (value.boxed) {
@@ -1816,6 +1978,7 @@ class StaticEvaluator {
           break;
       }
     }
+    if (this.forNames) this.keyMemo.set(values, out);
     return out;
   }
 
@@ -1846,7 +2009,7 @@ class StaticEvaluator {
 
   /** A string that is built here. */
   private text(value: string, node: AnyNode): PrimitiveValue {
-    if (value.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+    if (value.length > this.maxLength) throw new TooLong(node);
     this.tick(value.length >> 6);
     return primitive(value);
   }
@@ -1866,14 +2029,63 @@ class StaticEvaluator {
 
   /** An array that is built here. */
   private arrayOf(items: readonly Value[], node: AnyNode): ArrayValue {
-    if (items.length > MAX_ITEMS) throw new TooLong(node);
+    if (items.length > MAX_ITEMS) {
+      if (!this.forNames) throw new TooLong(node);
+      return this.unordered(items);
+    }
     this.tick(items.length >> 3);
     return this.rawArray(items);
   }
 
   /** An array whose size is that of something the script wrote out. */
   private rawArray(items: readonly Value[]): ArrayValue {
+    if (this.forNames && items.includes(UNORDERED)) return this.unordered(items);
     return { kind: 'array', items, epoch: this.epoch, born: this.heap };
+  }
+
+  /** A list any element of which may be read at any index. */
+  private bagWith(items: readonly Value[]): ArrayValue {
+    return { ...this.rawArray(items), bag: true };
+  }
+
+  /** The list that holds these elements in some order, each as often as it may be: each is kept once. */
+  private unordered(items: readonly Value[]): ArrayValue {
+    this.tick(items.length >> 2);
+    const held = new Map<unknown, Value>();
+    // (What is not known is not a name)
+    for (const item of items) if (isResolved(item)) held.set(Alternatives.idOf(item), filled(item));
+    held.delete(UNORDERED);
+    held.set(UNORDERED, UNORDERED);
+    return {
+      kind: 'array',
+      items: [...held.values()],
+      bag: true,
+      unordered: true,
+      epoch: this.epoch,
+      born: this.heap,
+    };
+  }
+
+  /**
+   * In the search for names: every one of the lists and of what is added to them, in one list of
+   * no known order, where they are too many or get too long. `undefined` where they do not.
+   */
+  private merged(lists: Value[][], added: readonly Value[][], longest = MAX_ITEMS): Value[][] | undefined {
+    if (!this.forNames) return undefined;
+    const size = (of: readonly Value[][]): number => of.reduce((most, list) => Math.max(most, list.length), 0);
+    const [first] = lists;
+    const begun = lists.length === 1 && first[first.length - 1] === UNORDERED;
+    if (!begun && lists.length * added.length <= MAX_SEARCHED_LISTS && size(lists) + size(added) <= longest) {
+      return undefined;
+    }
+    const all = begun ? first : [...this.unordered(lists.flat()).items];
+    all.pop();
+    for (const list of added) {
+      this.tick(list.length);
+      for (const item of list) all.push(item);
+    }
+    all.push(UNORDERED);
+    return [all];
   }
 
   private objectOf(
@@ -1958,7 +2170,7 @@ class StaticEvaluator {
         else if (value.kind === 'unresolved' && !value.object) complete = false;
       }
     } catch (signal) {
-      if (!isSignal(signal)) throw signal;
+      this.ended(signal);
       complete = false;
     }
     return complete;
@@ -1969,9 +2181,166 @@ class StaticEvaluator {
     try {
       return compute();
     } catch (signal) {
-      if (!isSignal(signal)) throw signal;
+      this.ended(signal);
       return [UNRESOLVED];
     }
+  }
+
+  /** An evaluation for what something holds ended early: that is not all known. */
+  private ended(signal: unknown): void {
+    if (!isSignal(signal)) throw signal;
+    this.limited = true;
+  }
+
+  /**
+   * The values of an expression that something is given (a variable, a parameter, a list). In the
+   * search for names each has a budget of its own, and what costs more is what is written in it.
+   */
+  private given(node: AnyNode): Value[] {
+    if (!this.forNames) return this.ev(node, undefined);
+    const steps = this.steps;
+    this.steps = 0;
+    try {
+      return this.ev(node, undefined);
+    } catch (signal) {
+      if (!isSignal(signal)) throw signal;
+      return this.textsOf(node);
+    } finally {
+      this.steps = steps;
+    }
+  }
+
+  /**
+   * What an expression that is not evaluated to its end may be: a text that is written in it, or in
+   * what its variables are given, or a list of them. A part of it that costs little is evaluated.
+   */
+  private textsOf(root: AnyNode, parts = [root]): Value[] {
+    let result = this.textMemo.get(root);
+    if (result) return result;
+    // (It is paid for by the program)
+    const { limit } = this;
+    this.steps = 0;
+    this.limit = Infinity;
+    try {
+      const texts = this.textsIn(parts).map(primitive);
+      result = [this.unordered(texts), ...texts];
+    } finally {
+      this.steps = 0;
+      this.limit = limit;
+    }
+    this.textMemo.set(root, result);
+    return result;
+  }
+
+  private textsIn(parts: AnyNode[]): string[] {
+    const texts = new Set<unknown>();
+    const seen = new Set<Value>();
+    const paid = this.total + this.stepLimit;
+    // (What is added to a set while it is walked is walked too)
+    const nodes = new Set(parts);
+    const hold = (values: readonly Value[]): void => {
+      const lists = [values];
+      for (const list of lists) {
+        this.tick(list.length);
+        for (const value of list) {
+          if (value.kind === 'primitive') texts.add(value.value);
+          if (value.kind === 'primitive' || seen.has(value)) continue;
+          seen.add(value);
+          if (value.kind === 'array') lists.push(value.items);
+          else if (value.kind === 'object') for (const slot of value.properties.values()) lists.push(slot.values ?? []);
+        }
+      }
+    };
+    for (const node of nodes) {
+      this.tick();
+      if (node.type === 'Literal') texts.add(node.value);
+      else if (node.type === 'TemplateElement') texts.add(node.value?.cooked);
+      else if (node.type === 'Property' && setsPrototype(node)) {
+        nodes.add(node.value);
+        continue;
+      } else if (node.type === 'Property' && !node.computed) texts.add(node.key?.name);
+      else if (node.type === 'Identifier') {
+        const binding = this.bindingOf.get(node) ?? this.declared.get(node);
+        const values = (binding && !this.computing.has(binding) && this.bindingMemo.get(binding)) || [];
+        hold(values);
+        for (const value of values) if (value.kind === 'function') nodes.add(value.node);
+        if (values.length === 0 || this.cutShort.has(binding)) {
+          for (const source of this.givenTo(node)) nodes.add(source);
+        }
+      } else if (MAKING_NODES.has(node.type) && this.parentOf.get(node)?.callee !== node && this.total < paid) {
+        const values = this.cheaply(node);
+        hold(values ?? []);
+        if (values) continue;
+      }
+      // What decides something, and what is compared or looked up, is not what the expression gives
+      if (isTelling(node)) continue;
+      forEachChild(node, (child) => {
+        if (child !== node.test) nodes.add(child);
+      });
+    }
+    return Array.from(texts).filter((text): text is string => typeof text === 'string');
+  }
+
+  /** The values of an expression that takes few steps, with those of the variables it reads. */
+  private cheaply(node: AnyNode): Value[] | undefined {
+    const { steps, limit, totalLimit, limited, trying } = this;
+    this.steps = 0;
+    this.limit = PASS_STEPS;
+    this.totalLimit = Math.min(totalLimit, this.total + PASS_STEPS);
+    this.limited = false;
+    this.trying = true;
+    try {
+      const values = this.ev(node, undefined);
+      return this.limited ? undefined : values;
+    } catch (signal) {
+      if (!isSignal(signal)) throw signal;
+      return undefined;
+    } finally {
+      this.steps = steps;
+      this.limit = limit;
+      this.totalLimit = totalLimit;
+      this.limited = limited;
+      this.trying = trying;
+    }
+  }
+
+  /** The expressions, functions and classes the variable an identifier stands for is given its values by. */
+  private givenTo(identifier: AnyNode): AnyNode[] {
+    const nodes: unknown[] = [];
+    const from = (source: Source): void => {
+      if (source.kind === 'simple' || source.kind === 'pattern') nodes.push(source.init, source.loop?.right);
+      else if (source.kind === 'function' || source.kind === 'class') nodes.push(source.node);
+      else if (source.kind === 'catch') nodes.push(...this.statementsOf(source.block, 'ThrowStatement'));
+      else if (source.kind === 'param') {
+        const { index, rest } = source;
+        const { node, parent } = this.placeOf(source.fn);
+        const calls = this.callsByName(source.fn);
+        if (parent?.type === 'CallExpression' && parent.callee === node) calls.push(parent);
+        else if (parent?.type === 'CallExpression') {
+          // (A callback: what it is called with comes from the rest of the call, or was returned by it)
+          const again = REDUCING_METHODS.has(staticName(parent.callee) ?? '');
+          nodes.push(parent.callee, ...parent.arguments.filter((argument: AnyNode) => again || argument !== node));
+        }
+        for (const { arguments: args } of calls) {
+          // (From a spread on, which argument is which is not known)
+          const spread = args.findIndex((argument: AnyNode) => argument.type === 'SpreadElement');
+          if (spread >= 0 && spread <= index) nodes.push(...args.slice(spread));
+          else nodes.push(...args.slice(index, rest ? undefined : index + 1));
+        }
+      }
+      if ('defaultNode' in source) nodes.push(source.defaultNode);
+    };
+    const binding = this.bindingOf.get(identifier) ?? this.declared.get(identifier);
+    if (binding) {
+      for (const declaration of [binding, ...(binding.redeclarations ?? [])]) from(this.sourceOf(declaration.node));
+      nodes.push(...(this.storesTo.get(binding) ?? []));
+    }
+    for (const write of (binding ? this.writesTo.get(binding) : this.globalWrites.get(identifier.name)) ?? []) {
+      if ('target' in write) from(this.sourceOf(write.target));
+      else if ('copies' in write) from(this.sourceOf(write.copies.node));
+      else nodes.push(write.right);
+    }
+    return nodes.filter(isAstNode);
   }
 
   // --- constants or not -----------------------------------------------------------------------
@@ -2302,6 +2671,7 @@ class StaticEvaluator {
       // (While it is computed, what is kept for it is what it holds so far, not all it holds: what
       // is computed from it is not kept either)
       if (this.computing.has(binding)) this.cuts.push(binding);
+      if (this.cutShort.has(binding)) this.limited = true;
       return cached;
     }
     if (this.computing.has(binding)) {
@@ -2311,6 +2681,11 @@ class StaticEvaluator {
       this.gather(soFar, this.partial.get(binding) ?? []);
       soFar.add(DYNAMIC);
       return soFar.values;
+    }
+    if (this.forNames && this.cutShort.has(binding)) {
+      // (It costs too much, and what was computed was not kept: it is not computed each time)
+      this.limited = true;
+      return this.textsOf(binding.node);
     }
 
     // A chain of constants (`const b = a + ''; const c = b + ''; ...`) is computed from its start,
@@ -2361,6 +2736,7 @@ class StaticEvaluator {
       assumed: this.assumed,
       epoch: this.epoch,
       lenient: this.lenient,
+      limited: this.limited,
     };
     this.steps = 0;
     this.limit = this.stepLimit;
@@ -2371,6 +2747,7 @@ class StaticEvaluator {
     this.assumed = false;
     this.epoch = ++this.epochs;
     this.lenient = false;
+    this.limited = false;
     try {
       const mark = this.cuts.length;
       let values = this.readBinding(binding);
@@ -2390,9 +2767,12 @@ class StaticEvaluator {
       // What was read of another variable still being computed is not all it holds: what is
       // computed from it is not kept, and is computed again when it is asked for again
       const incomplete = this.cuts.slice(mark).some((cut) => cut !== binding && this.computing.has(cut));
-      if (!incomplete) this.bindingMemo.set(binding, values);
+      // (Nor is what a limit cut short that is lower than that of a variable, see `cheaply`)
+      if (!incomplete && !(this.trying && this.limited)) this.bindingMemo.set(binding, values);
       return values;
     } finally {
+      if (this.limited && !this.trying) this.cutShort.add(binding);
+      this.limited ||= saved.limited;
       this.steps = saved.steps;
       this.limit = saved.limit;
       this.writes = saved.writes;
@@ -2416,7 +2796,7 @@ class StaticEvaluator {
 
     if (this.isSimpleConst(binding) && source.kind === 'simple') {
       const init: AnyNode = source.init;
-      const exact = this.attempt(() => this.ev(init, undefined));
+      const exact = this.attempt(() => this.given(init));
       // (With a run-time part it is not a constant: what it may be is looked for below)
       if (exact.every(isScalar) && !exact.some((value) => value.kind === 'dynamic')) {
         if (!this.disturbed && !this.assumed) return exact;
@@ -2453,7 +2833,7 @@ class StaticEvaluator {
           if (held.add(value)) grew = true;
         }
       } catch (signal) {
-        if (!isSignal(signal)) throw signal;
+        this.ended(signal);
         unresolved = true; // (what was not looked at is not known)
       }
       return grew;
@@ -2478,19 +2858,13 @@ class StaticEvaluator {
       }
       const { operator, right } = write;
       if (operator === '=' || LOGICAL_ASSIGNMENTS.has(operator)) {
-        take(this.attempt(() => this.ev(right, undefined)));
+        take(this.attempt(() => this.given(right)));
         if (this.attempt(() => (this.mentions(right, binding) ? [DYNAMIC] : [])).length > 0) {
-          building.push(() => this.ev(right, undefined));
+          building.push(() => this.given(right));
         }
       } else {
         building.push(() =>
-          this.binaryValues(
-            operator.slice(0, -1),
-            known.filter(isResolved),
-            this.ev(right, undefined),
-            right,
-            undefined,
-          ),
+          this.binaryValues(operator.slice(0, -1), known.filter(isResolved), this.given(right), right, undefined),
         );
       }
     }
@@ -2514,7 +2888,13 @@ class StaticEvaluator {
           if (!grew) break;
         }
       } catch (signal) {
-        if (!isSignal(signal)) throw signal;
+        if (!this.forNames) this.ended(signal);
+        else if (!isSignal(signal)) throw signal;
+        else {
+          // (It may be any text it is built from)
+          this.limit = limit;
+          take(this.textsOf(binding.node));
+        }
         // (What it would have built is not known)
         unresolved = true;
       } finally {
@@ -2529,12 +2909,15 @@ class StaticEvaluator {
   /** What a name the script assigns without declaring it can be seen holding, and "or anything else". */
   private globalValues(name: string, writes: Write[]): Value[] {
     const cached = this.globalMemo.get(name);
+    if (this.cutShort.has(name)) this.limited = true;
     if (cached) return cached;
     this.globalMemo.set(name, [DYNAMIC]); // (while it is computed: a name that is assigned itself)
-    const saved = { lenient: this.lenient, disturbed: this.disturbed, effect: this.effect, assumed: this.assumed };
+    const { lenient, disturbed, effect, assumed, limited } = this;
     this.lenient = true;
+    this.limited = false;
     const known = new Alternatives();
     let missed = false;
+    let partly = false;
     try {
       for (const write of writes) {
         const given = (): Value[] =>
@@ -2543,19 +2926,24 @@ class StaticEvaluator {
             : 'copies' in write
               ? this.bindingValues(write.copies)
               : write.operator === '=' || LOGICAL_ASSIGNMENTS.has(write.operator)
-                ? this.ev(write.right, undefined)
+                ? this.given(write.right)
                 : [];
         if (!this.eachKnown(given, (value) => known.add(value))) missed = true;
       }
     } finally {
-      this.lenient = saved.lenient;
-      this.disturbed = saved.disturbed;
-      this.effect = saved.effect;
-      this.assumed = saved.assumed;
+      this.lenient = lenient;
+      this.disturbed = disturbed;
+      this.effect = effect;
+      this.assumed = assumed;
+      this.globalMemo.delete(name);
+      // (Kept as the values of a variable are, see `computeBinding`)
+      partly = this.trying && this.limited;
+      if (this.limited && !partly) this.cutShort.add(name);
+      this.limited ||= limited;
     }
     // (A constant it was given that is not computed is one of the things it may hold)
     const values = [...known.values, ...(missed ? [UNRESOLVED] : []), DYNAMIC];
-    this.globalMemo.set(name, values);
+    if (!partly) this.globalMemo.set(name, values);
     return values;
   }
 
@@ -2573,7 +2961,7 @@ class StaticEvaluator {
         for (const item of value.items) items.push(filled(item));
       }
     } catch (signal) {
-      if (!isSignal(signal)) throw signal;
+      this.ended(signal);
       missed();
     }
     for (const node of nodes) {
@@ -2585,15 +2973,15 @@ class StaticEvaluator {
         const values = loop
           ? this.loopElements(loop)
           : node.type === 'SpreadElement'
-            ? this.elementsOf(this.ev(node.argument, undefined))
-            : this.ev(node, undefined);
+            ? this.elementsOf(this.given(node.argument))
+            : this.given(node);
         this.tick(values.length);
         return values;
       };
       // (A constant that was stored and is not computed is one of the things it may hold)
       if (!this.eachKnown(stored, (value) => items.push(value))) missed();
     }
-    return { kind: 'array', items, bag: true, epoch: this.epoch, born: this.heap };
+    return this.bagWith(items);
   }
 
   /** The constants a declaration or an assigning pattern gives a variable. */
@@ -2602,18 +2990,14 @@ class StaticEvaluator {
     switch (source.kind) {
       case 'simple':
         if (source.loop) this.gather(out, this.loopElements(source.loop));
-        else if (isAstNode(source.init)) this.gather(out, this.ev(source.init, undefined));
+        else if (isAstNode(source.init)) this.gather(out, this.given(source.init));
         else if (declaration && declaration.kind !== 'param') out.add(UNDEFINED);
         break;
       case 'pattern':
         this.gather(
           out,
           this.project(
-            source.loop
-              ? this.loopElements(source.loop)
-              : isAstNode(source.init)
-                ? this.ev(source.init, undefined)
-                : [],
+            source.loop ? this.loopElements(source.loop) : isAstNode(source.init) ? this.given(source.init) : [],
             source.path,
           ),
         );
@@ -2637,7 +3021,7 @@ class StaticEvaluator {
         for (const thrown of this.statementsOf(source.block, 'ThrowStatement')) {
           this.gather(
             out,
-            this.attempt(() => this.ev(thrown.argument, undefined)),
+            this.attempt(() => this.given(thrown.argument)),
           );
         }
         break;
@@ -2645,7 +3029,7 @@ class StaticEvaluator {
         break;
     }
     if (source.kind !== 'function' && source.kind !== 'class' && source.kind !== 'catch' && source.defaultNode) {
-      this.gather(out, this.ev(source.defaultNode, undefined));
+      this.gather(out, this.given(source.defaultNode));
     }
     return out.values;
   }
@@ -2678,7 +3062,7 @@ class StaticEvaluator {
     for (const expression of this.statementsOf(definition.body, 'YieldExpression')) {
       const argument: AnyNode = expression.argument;
       if (!argument) continue;
-      const values = this.attempt(() => this.ev(argument, undefined));
+      const values = this.attempt(() => this.given(argument));
       this.tick(values.length >> 2);
       for (const value of values) {
         // `yield* list` yields what the list holds
@@ -2687,7 +3071,7 @@ class StaticEvaluator {
         } else if (isResolved(value)) items.push(value);
       }
     }
-    return { kind: 'array', items, bag: true, epoch: this.epoch, born: this.heap };
+    return this.bagWith(items);
   }
 
   /** What a class holds itself: its static fields, methods and getters. */
@@ -2718,7 +3102,7 @@ class StaticEvaluator {
         this.gather(held, value.properties.get(name)?.values ?? []);
         this.gather(
           held,
-          this.attempt(() => this.ev(right, undefined)),
+          this.attempt(() => this.given(right)),
         );
         value.properties.set(name, { values: held.values });
       }
@@ -2736,7 +3120,7 @@ class StaticEvaluator {
       if (name === undefined) continue;
       if (member.type === 'PropertyDefinition') {
         const value: AnyNode = member.value;
-        properties.set(name, { values: value ? this.attempt(() => this.ev(value, undefined)) : [UNDEFINED] });
+        properties.set(name, { values: value ? this.attempt(() => this.given(value)) : [UNDEFINED] });
       } else if (member.type === 'MethodDefinition') {
         const fn: FunctionValue = { kind: 'function', node: member.value, env: undefined, name };
         if (member.kind === 'get') properties.set(name, { getter: fn });
@@ -2777,7 +3161,7 @@ class StaticEvaluator {
     }
 
     const out: Value[] = [];
-    for (const value of this.ev(source, undefined)) {
+    for (const value of this.given(source)) {
       if (value.kind === 'unresolved') {
         // Constants that are not read: a name among them cannot be seen
         if (!value.object) out.push(UNRESOLVED);
@@ -2836,24 +3220,28 @@ class StaticEvaluator {
           if (!lists) out.add(UNRESOLVED);
           else for (const list of lists) out.add(this.arrayOf(list, call));
         } catch (signal) {
-          if (!isSignal(signal)) throw signal;
-          out.add(UNRESOLVED);
+          if (this.forNames && isSignal(signal)) this.gather(out, this.textsOf(call));
+          else {
+            this.ended(signal);
+            out.add(UNRESOLVED);
+          }
         }
         return;
       }
       // (After a spread, which argument is which is not known)
       if (args.slice(0, index + 1).some((argument) => argument.type === 'SpreadElement')) return;
       const argument = args[index];
-      this.gather(out, argument ? this.attempt(() => this.ev(argument, undefined)) : [UNDEFINED]);
+      this.gather(out, argument ? this.attempt(() => this.given(argument)) : [UNDEFINED]);
     };
-    const elementsOf = (list: AnyNode): Value[] => this.elementsOf(this.attempt(() => this.ev(list, undefined)));
+    const elementsOf = (list: AnyNode): Value[] => {
+      const lists = this.attempt(() => this.given(list));
+      const elements = this.elementsOf(lists);
+      // In the search for names, where no list is known: any text that is written in it
+      const open = this.forNames && (elements.length === 0 || lists.some((value) => value.kind === 'unresolved'));
+      return open ? elements.concat(this.textsOf(list).filter(isScalar)) : elements;
+    };
 
-    let node: AnyNode = fn;
-    let parent = this.parentOf.get(node);
-    while (parent?.type === 'ParenthesizedExpression') {
-      node = parent;
-      parent = this.parentOf.get(node);
-    }
+    const { node, parent } = this.placeOf(fn);
     if (parent?.type === 'CallExpression' && parent.callee === node) {
       fromCall(parent);
     } else if (parent?.type === 'CallExpression' && parent.arguments?.[0] === node) {
@@ -2867,12 +3255,10 @@ class StaticEvaluator {
         if (index === 0) {
           const start: AnyNode | undefined = parent.arguments[1];
           const items = [
-            ...((name === 'reduce' || name === 'reduceRight') && start
-              ? this.attempt(() => this.ev(start, undefined))
-              : []),
+            ...((name === 'reduce' || name === 'reduceRight') && start ? this.attempt(() => this.given(start)) : []),
             ...elementsOf(callee.object),
           ].filter(isResolved);
-          out.add({ kind: 'array', items, bag: true, epoch: this.epoch, born: this.heap });
+          out.add(this.bagWith(items));
           out.add(DYNAMIC);
         }
       } else if (name !== undefined && WALKING_METHODS.has(name)) {
@@ -2883,15 +3269,35 @@ class StaticEvaluator {
           const start: AnyNode = parent.arguments[1];
           this.gather(
             out,
-            this.attempt(() => this.ev(start, undefined)),
+            this.attempt(() => this.given(start)),
           );
         }
         if (index === 0 || (index === 1 && (reducing || comparing))) this.gather(out, elementsOf(callee.object));
       }
     }
 
-    // By name: `const f = (k) => ...; f('a')`, `function f(k) { ... } f('a')`, and the default of a
-    // parameter, `function g(f = (k) => ...) { f('a'); }`
+    for (const call of this.callsByName(fn)) fromCall(call);
+    return out.values;
+  }
+
+  /** Where a function is written, outside its parentheses. */
+  private placeOf(fn: AnyNode): { node: AnyNode; parent: AnyNode | undefined } {
+    let node = fn;
+    let parent = this.parentOf.get(node);
+    while (parent?.type === 'ParenthesizedExpression') {
+      node = parent;
+      parent = this.parentOf.get(node);
+    }
+    return { node, parent };
+  }
+
+  /**
+   * The calls of the name a function is declared under: `const f = (k) => ...; f('a')`,
+   * `function f(k) { ... } f('a')`, and the default of a parameter,
+   * `function g(f = (k) => ...) { f('a'); }`.
+   */
+  private callsByName(fn: AnyNode): AnyNode[] {
+    const { node, parent } = this.placeOf(fn);
     const declarator =
       fn.type === 'FunctionDeclaration'
         ? fn.id
@@ -2901,12 +3307,13 @@ class StaticEvaluator {
             ? parent.left
             : undefined;
     const binding = declarator ? this.declared.get(declarator) : undefined;
+    const calls: AnyNode[] = [];
     for (const read of binding ? (this.readsOf.get(binding) ?? []) : []) {
       this.tick();
       const call = this.parentOf.get(read);
-      if (call?.type === 'CallExpression' && call.callee === read) fromCall(call);
+      if (call?.type === 'CallExpression' && call.callee === read) calls.push(call);
     }
-    return out.values;
+    return calls;
   }
 
   /** The part of each value a pattern picks: `[a, b]`, `{ key: a }`, with their defaults. */
@@ -2921,7 +3328,7 @@ class StaticEvaluator {
           continue;
         }
         if (step.type === 'default') {
-          if (isUndefined(value)) this.gather(next, this.ev(step.node, undefined));
+          if (isUndefined(value)) this.gather(next, this.given(step.node));
           else next.add(value);
         } else if (step.type === 'objectRest') {
           next.add(value);
@@ -2933,13 +3340,14 @@ class StaticEvaluator {
             items = Array.from(value.value).map(primitive);
           }
           if (!items) continue;
-          if (value.kind === 'array' && value.bag) this.gather(next, items);
+          if (this.forNames && step.type === 'rest' && value.kind === 'array' && value.bag) next.add(value);
+          else if (value.kind === 'array' && value.bag) this.gather(next, items);
           else if (step.type === 'rest') next.add(this.rawArray(items.slice(step.index)));
           else next.add(items[step.index] ?? UNDEFINED);
         } else {
           const property = step.property;
           const keys: KeyName[] = property.computed
-            ? this.keysOf(this.ev(property.key, undefined), property.key, undefined)
+            ? this.keysOf(this.given(property.key), property.key, undefined)
             : [{ name: property.key?.type === 'Identifier' ? property.key.name : String(property.key?.value) }];
           for (const key of keys) {
             if (typeof key === 'object' && 'name' in key) {
@@ -3263,7 +3671,7 @@ class StaticEvaluator {
         else {
           const first = String(a.value);
           const second = String(b.value);
-          if (first.length + second.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+          if (first.length + second.length > this.maxLength) throw new TooLong(node);
           out.push(this.text(first + second, node));
         }
       }
@@ -3387,7 +3795,7 @@ class StaticEvaluator {
       const left = String(x);
       const right = String(y);
       // (Measured before it is built: a literal can be long)
-      if (left.length + right.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+      if (left.length + right.length > this.maxLength) throw new TooLong(node);
       return [this.text(left + right, node)];
     }
     // (Converting a text to a number reads all of it, and so can comparing two texts, for order
@@ -3542,7 +3950,10 @@ class StaticEvaluator {
       const fits = (list: Value[], added: Value[]): void => {
         if (spread && list.length + added.length > MAX_ITEMS) throw new TooLong(node);
       };
-      if (expansions.length === 1) {
+      const merged = this.merged(lists, expansions, spread ? MAX_ITEMS : Infinity);
+      if (merged) {
+        lists = merged;
+      } else if (expansions.length === 1) {
         const added = expansions[0];
         for (const list of lists) fits(list, added);
         this.tick(lists.length * Math.max(1, added.length));
@@ -3572,7 +3983,7 @@ class StaticEvaluator {
         this.tick(value.items.length);
         out.push(dense(value.items));
       } else if (value.kind === 'primitive' && !value.boxed && typeof value.value === 'string') {
-        out.push(this.characters(value.value, node).map(primitive));
+        out.push(this.characters(value.value, node));
       } else if (this.lenient) {
         // (Where names are looked for, what can be spread is; the rest is left out)
         continue;
@@ -3582,16 +3993,22 @@ class StaticEvaluator {
   }
 
   /** The characters a string iterates over. */
-  private characters(text: string, node: AnyNode): string[] {
-    if (text.length > MAX_ITEMS) throw new TooLong(node);
+  private characters(text: string, node: AnyNode): Value[] {
+    if (text.length > MAX_ITEMS) {
+      if (!this.forNames) throw new TooLong(node);
+      this.tick(text.length >> 4);
+      return [...Array.from(new Set(text), primitive), UNORDERED];
+    }
     this.tick(text.length);
-    return Array.from(text);
+    return Array.from(text).map(primitive);
   }
 
   private object(node: AnyNode, env: Env | undefined): Value[] {
     const properties = new Map<string, Slot>();
     const symbols = new Map<string, Slot>();
     let proto: ObjectValue | null | undefined;
+    // What was spread into it from lists of no known order: any key may read any of it
+    let unordered: Value[] = [];
 
     // Every property is evaluated where it is written, in order: a later one sees what an
     // earlier one changed
@@ -3613,6 +4030,10 @@ class StaticEvaluator {
           }
         } else if (source.kind === 'array' && this.fresh(source)) {
           this.tick(source.items.length);
+          if (source.unordered) {
+            unordered = unordered.concat(source.items);
+            continue;
+          }
           if (hasHole(source.items)) return this.giveUp(node, env, true);
           source.items.forEach((item, index) => properties.set(String(index), { values: [item] }));
         } else if (source.kind === 'primitive' && !source.boxed) {
@@ -3674,8 +4095,7 @@ class StaticEvaluator {
         ? [{ kind: 'function', node: valueNode, env, name: label }]
         : this.ev(valueNode, env);
 
-      // `{ __proto__: value }` sets the prototype of the new object: it is not a property
-      if (name === '__proto__' && !property.computed && !property.shorthand && !property.method) {
+      if (setsPrototype(property)) {
         if (values.length !== 1) return this.giveUp(node, env, true);
         const value = values[0];
         if (value.kind === 'object') proto = value;
@@ -3688,6 +4108,10 @@ class StaticEvaluator {
       slots.set(key, { values });
     }
 
+    if (unordered.length > 0) {
+      const values = Array.from(properties.values(), (slot) => slot.values ?? []);
+      return [this.rawArray(unordered.concat(...values))];
+    }
     return [this.objectOf(properties, symbols, proto)];
   }
 
@@ -3843,12 +4267,15 @@ class StaticEvaluator {
     // (`toString` of an array is `join`, of its prototype)
     if (!this.ok || !this.fresh(array)) return this.giveUp(node, env);
     if (this.depth >= MAX_DEPTH) throw new OutOfBudget();
-    const items = array.items;
+    // (Of a list of no known order: every text in it, in the order they were found)
+    const items = array.unordered
+      ? this.unordered(this.contentsOf(array.items)).items.filter((item) => item !== UNORDERED && isScalar(item))
+      : array.items;
     this.tick(items.length);
 
     // The usual case: every element is a primitive
     let length = Math.max(0, items.length - 1) * separator.length;
-    if (length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+    if (length > this.maxLength) throw new TooLong(node);
     const parts: string[] = [];
     let simple = true;
     for (const item of items) {
@@ -3858,7 +4285,7 @@ class StaticEvaluator {
       }
       const part = item.value == null ? '' : String(item.value);
       length += part.length;
-      if (length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+      if (length > this.maxLength) throw new TooLong(node);
       parts.push(part);
     }
     if (simple) return [primitive(parts.join(separator))];
@@ -3940,6 +4367,14 @@ class StaticEvaluator {
     // The key is evaluated only when an object is there to read it from: `nothing?.[key]`
     // stops before it
     let keys: KeyName[] | undefined;
+    if (this.forNames) {
+      keys = this.propertyKeys(node, env);
+      if (keys.length === 1 && keys[0] === 'dynamic') {
+        // (The same for every such key, so that a long list is gone through once)
+        const read = this.readMemo.get(objects);
+        if (read) return read;
+      }
+    }
     const out = new Alternatives();
     for (const object of objects) {
       if (object === STOPPED) {
@@ -3980,6 +4415,9 @@ class StaticEvaluator {
         }
       }
     }
+    if (this.forNames && keys?.length === 1 && keys[0] === 'dynamic' && out.values.length > MAX_SEARCHED_LISTS) {
+      this.readMemo.set(objects, out.values);
+    }
     return out.values;
   }
 
@@ -3989,8 +4427,11 @@ class StaticEvaluator {
       this.tick(values.length >> 2);
       for (const held of values) if (isResolved(held)) into.add(filled(held));
     };
-    if (value.kind === 'array' && this.fresh(value)) add(value.items);
-    else if (value.kind === 'object' && this.fresh(value)) {
+    if (value.kind === 'array' && this.fresh(value)) {
+      add(value.items);
+      // (Where the order is not known, how deep an element lies may not be either)
+      if (this.forNames && value.bag) into.add(value);
+    } else if (value.kind === 'object' && this.fresh(value)) {
       this.tick(value.properties.size >> 2);
       for (const slot of value.properties.values()) if (slot.values) add(slot.values);
     }
@@ -4032,10 +4473,13 @@ class StaticEvaluator {
 
       case 'array':
         if (!this.fresh(object)) return this.giveUp(node, env);
-        if (name === 'length') return [primitive(object.items.length)];
+        if (name === 'length') return [object.unordered ? DYNAMIC : primitive(object.items.length)];
         // What is stored into something a variable holds may be read back under any key
         // (and what was stored may have been stored one level down: `table.list[0] = value`)
-        if (object.bag && !ARRAY_METHODS.has(name)) return [...this.elements(object), object];
+        if (object.bag && !ARRAY_METHODS.has(name)) {
+          const known = [...this.elements(object), object];
+          return object.unordered ? [...known, DYNAMIC] : known;
+        }
         if (isArrayIndex(name) && Number(name) < object.items.length) {
           const item = object.items[Number(name)];
           // (An empty slot is read from the prototype)
@@ -4143,6 +4587,13 @@ class StaticEvaluator {
         continue;
       }
       if (!known) continue;
+      // (The values of one argument stay apart: which argument they are is known)
+      const apart = argument.type !== 'SpreadElement' && Math.min(lists.length, expansions.length) === 1;
+      const merged = apart ? undefined : this.merged(lists, expansions);
+      if (merged) {
+        lists = merged;
+        continue;
+      }
       if (lists.length * expansions.length > MAX_ALTERNATIVES) throw new OutOfBudget();
       const next: Value[][] = [];
       for (const list of lists) {
@@ -4238,7 +4689,15 @@ class StaticEvaluator {
           }
         }
       }
-      return out.values;
+      // Cut from a text that was not computed to its end, of which only parts are known: what it is
+      // cut into has no known order
+      const cut =
+        this.forNames &&
+        receivers.some((receiver) => !isResolved(receiver)) &&
+        keys?.some((key) => typeof key === 'object' && 'name' in key && STRING_ARRAY_METHODS.has(key.name));
+      if (!cut) return out.values;
+      const others = out.values.filter((value) => value.kind !== 'array');
+      return [...others, this.unordered(this.elementsOf(out.values))];
     }
 
     for (const target of this.ev(callee, env)) {
@@ -4575,10 +5034,15 @@ class StaticEvaluator {
     };
 
     if (definition.type === 'FunctionExpression' && definition.id) bindings.set(definition.id, [fn]);
+    const unordered = this.forNames && args.includes(UNORDERED);
     for (let index = 0; index < params.length; index++) {
       const param = params[index];
       const given = args[index];
-      if (param.type === 'Identifier') {
+      if (unordered && param.type !== 'RestElement') {
+        // (Any argument may be the one of any parameter)
+        const byDefault = param.type === 'AssignmentPattern' ? this.ev(param.right, scope) : [];
+        bindings.set(param.left ?? param, args.concat(byDefault));
+      } else if (param.type === 'Identifier') {
         bindings.set(param, [given ?? UNDEFINED]);
       } else if (param.type === 'AssignmentPattern') {
         if (given !== undefined && !isResolved(given)) {
@@ -4590,7 +5054,7 @@ class StaticEvaluator {
           bindings.set(param.left, isUndefined(given) ? this.ev(param.right, scope) : [given]);
         }
       } else {
-        bindings.set(param.argument, [this.arrayOf(args.slice(index), node)]);
+        bindings.set(param.argument, [this.arrayOf(unordered ? args : args.slice(index), node)]);
       }
     }
 
@@ -4710,6 +5174,7 @@ class StaticEvaluator {
    */
   private hostArguments(args: Value[], node: AnyNode, env: Env | undefined): StaticPrimitive[] | Value[] {
     const out: StaticPrimitive[] = [];
+    if (this.forNames && args.includes(UNORDERED)) return [DYNAMIC];
     for (const arg of args) {
       if (!isResolved(arg)) return [plain(arg)];
       if (arg.kind === 'primitive' && !arg.boxed) {
@@ -4767,8 +5232,8 @@ class StaticEvaluator {
       const number = Number(value);
       return Number.isNaN(number) ? 0 : number;
     };
-    if (name === 'repeat' && text.length * count(given[0]) > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
-    if ((name === 'padStart' || name === 'padEnd') && count(given[0]) > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+    if (name === 'repeat' && text.length * count(given[0]) > this.maxLength) throw new TooLong(node);
+    if ((name === 'padStart' || name === 'padEnd') && count(given[0]) > this.maxLength) throw new TooLong(node);
     if (name === 'replace' || name === 'replaceAll') {
       // A string pattern only: a pattern object is never run here
       const [pattern, replacement] = given;
@@ -4790,17 +5255,17 @@ class StaticEvaluator {
         }
         // `$&` and `` $` `` in a replacement stand for parts of the text
         const each = replacement.length + (replacement.includes('$') ? text.length * replacement.length : 0);
-        if (text.length + occurrences * each > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+        if (text.length + occurrences * each > this.maxLength) throw new TooLong(node);
       }
     }
     if (name === 'concat') {
       const total = given.reduce((sum: number, arg) => sum + String(arg).length, text.length);
-      if (total > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+      if (total > this.maxLength) throw new TooLong(node);
     }
     if (name === 'split' && given.length > 0 && given[0] !== undefined && typeof given[0] !== 'string') {
       return this.giveUp(node, env, true);
     }
-    if (name === 'normalize' && text.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+    if (name === 'normalize' && text.length > this.maxLength) throw new TooLong(node);
 
     let result: unknown;
     try {
@@ -4877,9 +5342,64 @@ class StaticEvaluator {
     return results.length === 1 ? results[0] : null;
   }
 
+  /** What is in a list, and in the lists in it. */
+  private contentsOf(items: readonly Value[]): Value[] {
+    // (What is added to a set while it is walked is walked too)
+    const found = new Set(items);
+    for (const value of found) {
+      this.tick();
+      if (value.kind === 'array') for (const item of value.items) found.add(item);
+    }
+    return [...found];
+  }
+
+  /**
+   * A method of a list of no known order, or one that is given the elements of one: the elements it
+   * may give, or a list of all of them, whatever it does with their order.
+   */
+  private unorderedMethod(
+    array: ArrayValue,
+    name: string,
+    args: Value[],
+    node: AnyNode,
+    env: Env | undefined,
+  ): Value[] {
+    if (TELLING_METHODS.has(name)) return [DYNAMIC];
+    if (name === 'valueOf') return [array];
+    const [callback] = args;
+    const reducing = REDUCING_METHODS.has(name);
+    const flattened = (values: Value[]): Value[] =>
+      values.flatMap((value) => (value.kind === 'array' ? value.items : [value]));
+    let found: Value[] = [];
+    if (!WALKING_METHODS.has(name) || name === 'sort' || name === 'toSorted') {
+      const added = name === 'concat' ? flattened(args) : name === 'fill' ? args : [];
+      found = [...array.items, ...added];
+    } else if (callback && isCallable(callback)) {
+      // (What was returned so far is the start, or anything)
+      const starts = reducing ? [args[1] ?? DYNAMIC, DYNAMIC] : [undefined];
+      for (const item of array.items) {
+        for (const start of starts) {
+          const given = start ? [start, item, DYNAMIC, array] : [item, DYNAMIC, array];
+          const results = this.invoke(callback, given, undefined, node, env);
+          if (reducing || name === 'map' || name === 'flatMap') for (const result of results) found.push(result);
+          else if (results.some((result) => this.truthiness(result) !== false)) found.push(item);
+        }
+      }
+    }
+    if (MUTATING_ARRAY_METHODS.has(name)) this.heap++;
+    if (reducing || (name === 'flat' && args.length > 0)) found = this.contentsOf(found);
+    else if (name === 'flat' || name === 'flatMap') found = flattened(found);
+    const list = this.unordered(found);
+    return ARRAY_RETURNING_METHODS.has(name) ? [list] : [DYNAMIC, list, ...found];
+  }
+
   private arrayMethod(array: ArrayValue, name: string, args: Value[], node: AnyNode, env: Env | undefined): Value[] {
     const items = array.items;
     this.tick(items.length);
+    // (Joined, they are read in the order they were found)
+    if (this.forNames && name !== 'join' && name !== 'toString' && (array.unordered || args.includes(UNORDERED))) {
+      return this.unorderedMethod(array, name, args, node, env);
+    }
     const givesArray = ARRAY_RETURNING_METHODS.has(name);
     // (A method that changes a frozen list throws, and so does one that adds to a sealed list or
     // takes from it. One that only writes the elements a sealed list has does not.)
@@ -4918,9 +5438,7 @@ class StaticEvaluator {
       this.skipped();
       if (through(unknown).kind !== 'dynamic') return [UNRESOLVED];
       const held = dense(items).filter(isResolved);
-      return givesArray
-        ? [DYNAMIC, { kind: 'array', items: held, bag: true, epoch: this.epoch, born: this.heap }]
-        : [DYNAMIC, ...held];
+      return givesArray ? [DYNAMIC, this.bagWith(held)] : [DYNAMIC, ...held];
     };
 
     switch (name) {
@@ -4948,7 +5466,7 @@ class StaticEvaluator {
           if (arg.kind === 'array') {
             if (!this.fresh(arg)) return this.giveUp(node, env, true);
             // (Measured and paid for before it is copied: each list may fit where all do not)
-            if (out.length + arg.items.length > MAX_ITEMS) throw new TooLong(node);
+            if (!this.forNames && out.length + arg.items.length > MAX_ITEMS) throw new TooLong(node);
             this.tick(arg.items.length);
             out.push(...arg.items);
           } else if (arg.kind === 'object')
@@ -5005,7 +5523,7 @@ class StaticEvaluator {
               if (hasHole(value.items) || !this.fresh(value)) unknown = true;
               out.push(...flatten(value.items, level - 1));
             } else out.push(value);
-            if (out.length > MAX_ITEMS) throw new TooLong(node);
+            if (!this.forNames && out.length > MAX_ITEMS) throw new TooLong(node);
           }
           return out;
         };
@@ -5070,7 +5588,7 @@ class StaticEvaluator {
               if (hasHole(result.items) || !this.fresh(result)) return this.giveUp(node, env, true);
               mapped.push(...result.items);
             } else mapped.push(result);
-            if (mapped.length > MAX_ITEMS) throw new TooLong(node);
+            if (!this.forNames && mapped.length > MAX_ITEMS) throw new TooLong(node);
             continue;
           }
           // The others decide on whether the result is true
@@ -5158,10 +5676,7 @@ class StaticEvaluator {
             if (value && isResolved(value)) items.push(value);
           } else if (isResolved(entry)) items.push(entry);
         }
-        return [
-          { kind: 'array', items, bag: true, epoch: this.epoch, born: this.heap },
-          ...this.giveUp(node, env, true),
-        ];
+        return [this.bagWith(items), ...this.giveUp(node, env, true)];
       }
       if (path === 'Error' || path.endsWith('Error')) {
         const message = args[0] ?? primitive('');
@@ -5170,6 +5685,9 @@ class StaticEvaluator {
       }
     }
     if (!this.ok) return this.giveUp(node, env, isNew);
+    if (this.forNames && args.includes(UNORDERED)) {
+      return path === 'Array' || path === 'Array.of' ? [this.rawArray(args)] : [DYNAMIC];
+    }
     const first = args[0];
 
     switch (path) {
@@ -5270,7 +5788,10 @@ class StaticEvaluator {
         ) {
           const length = first.value;
           if (!Number.isInteger(length) || length < 0) return this.giveUp(node, env); // a RangeError
-          if (length > MAX_ITEMS) throw new TooLong(node);
+          if (length > MAX_ITEMS) {
+            if (!this.forNames) throw new TooLong(node);
+            return [this.unordered([UNDEFINED])];
+          }
           this.tick(length);
           return [
             this.arrayOf(
@@ -5298,7 +5819,7 @@ class StaticEvaluator {
           this.tick(first.items.length);
           items = dense(first.items);
         } else if (first.kind === 'primitive' && !first.boxed && typeof first.value === 'string') {
-          items = this.characters(first.value, node).map(primitive);
+          items = this.characters(first.value, node);
         } else return this.giveUp(node, env, true);
         if (args.length === 1) return [this.arrayOf(items, node)];
         if (args.length > 2) return this.giveUp(node, env, true);
@@ -5311,6 +5832,7 @@ class StaticEvaluator {
         if (!isCallable(mapper)) return this.giveUp(node, env, true); // a TypeError
         // (Unlike `map`, the mapper is not given the list: a third parameter keeps its default)
         const source = this.arrayOf(items, node);
+        if (source.unordered) return this.unorderedMethod(source, 'map', [mapper], node, env);
         const mapped: Value[] = [];
         for (let index = 0; index < items.length; index++) {
           const result = this.callOnce(mapper, [items[index], primitive(index)], node, env);
@@ -5323,7 +5845,7 @@ class StaticEvaluator {
 
       case 'String.fromCharCode':
       case 'String.fromCodePoint': {
-        if (args.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+        if (args.length > this.maxLength) throw new TooLong(node);
         const given = this.hostArguments(args, node, env);
         if (!isPrimitiveList(given)) return given;
         if (given.some((arg) => typeof arg === 'bigint')) return this.giveUp(node, env);
@@ -5381,7 +5903,7 @@ class StaticEvaluator {
               : typeof indent.value === 'string'
                 ? Math.min(10, indent.value.length)
                 : 0;
-        const data = this.toHostData(first, node, env, { left: MAX_ITEMS, written: 0, gap }, 0);
+        const data = this.toHostData(first, node, env, { left: this.maxLength, written: 0, gap }, 0);
         if (data === NO_VALUE) return this.giveUp(node, env);
         let text: unknown;
         try {
@@ -5405,7 +5927,7 @@ class StaticEvaluator {
             continue;
           }
           const source = String(text.value);
-          if (source.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+          if (source.length > this.maxLength) throw new TooLong(node);
           let data: unknown;
           try {
             data = JSON.parse(source);
@@ -5413,7 +5935,7 @@ class StaticEvaluator {
             out.push(...this.giveUp(node, env)); // a SyntaxError
             continue;
           }
-          const value = this.fromHostData(data, node, { left: MAX_ITEMS }, 0);
+          const value = this.fromHostData(data, node, { left: this.maxLength }, 0);
           out.push(...(value ? [value] : this.giveUp(node, env)));
         }
         return out;
@@ -5448,7 +5970,10 @@ class StaticEvaluator {
         }
         this.tick(entries.length);
         if (path === 'Object.keys' || path === 'Object.getOwnPropertyNames') {
-          return [this.rawArray(entries.map(([key]) => primitive(key)))];
+          const names = entries.map(([key]) => primitive(key));
+          // (See Object.fromEntries)
+          if (first.kind === 'object' && first.properties.has(UNORDERED_MEMBER)) names.push(UNORDERED);
+          return [this.rawArray(names)];
         }
         const items: Value[] = [];
         for (const [key, read] of entries) {
@@ -5456,7 +5981,8 @@ class StaticEvaluator {
           // (A getter can change the object that is being listed)
           if (values.length !== 1 || (first.kind === 'object' && !this.fresh(first)))
             return this.giveUp(node, env, true);
-          items.push(path === 'Object.values' ? values[0] : this.rawArray([primitive(key), values[0]]));
+          const alone = path === 'Object.values' || values[0] === UNORDERED;
+          items.push(alone ? values[0] : this.rawArray([primitive(key), values[0]]));
         }
         return [this.rawArray(items)];
       }
@@ -5525,12 +6051,19 @@ class StaticEvaluator {
         if (first.kind !== 'array' || !this.fresh(first) || hasHole(first.items)) return this.giveUp(node, env, true);
         const properties = new Map<string, Slot>();
         this.tick(first.items.length);
+        const { unordered } = first;
+        if (unordered) properties.set(UNORDERED_MEMBER, { values: [UNORDERED] });
         for (const entry of first.items) {
+          if (entry === UNORDERED) continue;
           if (!isResolved(entry)) return [entry.kind === 'unresolved' && !entry.held ? UNRESOLVED_OBJECT : DYNAMIC];
           if (entry.kind !== 'array' || !this.fresh(entry)) return this.giveUp(node, env, true);
           const keys = this.keysOf([elementAt(entry.items, 0) ?? UNDEFINED], node, env);
           const only = keys.length === 1 ? keys[0] : undefined;
-          if (!only || typeof only !== 'object' || !('name' in only)) return this.giveUp(node, env, true);
+          if (!only || typeof only !== 'object' || !('name' in only)) {
+            // (What is not known is not a name)
+            if (unordered) continue;
+            return this.giveUp(node, env, true);
+          }
           properties.set(only.name, { values: [elementAt(entry.items, 1) ?? UNDEFINED] });
         }
         return [this.objectOf(properties, new Map(), undefined)];
@@ -5549,7 +6082,7 @@ class StaticEvaluator {
           continue;
         }
         const source = String(text.value);
-        if (source.length > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+        if (source.length > this.maxLength) throw new TooLong(node);
         let converted: string | undefined;
         try {
           converted = convert(source);
@@ -5596,7 +6129,7 @@ class StaticEvaluator {
     this.tick();
     const written = (count: number): void => {
       budget.written += count;
-      if (budget.written > MAX_STATIC_KEY_LENGTH) throw new TooLong(node);
+      if (budget.written > this.maxLength) throw new TooLong(node);
     };
     /** A line of its own, indented, for what is inside an array or an object. */
     const line = budget.gap > 0 ? 1 + budget.gap * (depth + 1) : 0;
@@ -5633,7 +6166,7 @@ class StaticEvaluator {
         return out;
       }
       default:
-        return NO_VALUE;
+        return this.forNames ? undefined : NO_VALUE; // (no name is lost with it)
     }
   }
 
@@ -5683,6 +6216,20 @@ function forEachChild(node: AnyNode, visit: (child: AnyNode) => void): void {
       visit(child);
     }
   }
+}
+
+/** Whether a property of an object literal is `__proto__: value`: that sets the prototype, and is no property. */
+function setsPrototype(property: AnyNode): boolean {
+  const { key, kind, computed, shorthand, method } = property;
+  return kind === 'init' && !computed && !shorthand && !method && (key.name ?? key.value) === '__proto__';
+}
+
+/** Whether an expression tells something about its operands, and holds none of them. */
+function isTelling(node: AnyNode): boolean {
+  if (node.type === 'UnaryExpression') return true;
+  if (node.type === 'BinaryExpression') return node.operator !== '+';
+  const method = node.type === 'CallExpression' ? staticName(node.callee) : undefined;
+  return method !== undefined && TELLING_METHODS.has(method);
 }
 
 /** The values of a variable of a function that is being applied, with when they were given. */
@@ -5958,17 +6505,7 @@ export function evaluateStatic(
  * @throws {StaticKeyExpansionError} when the key is made of constants and is too large to build
  */
 export function resolveStaticKey(ast: unknown, key: AnyNode, options: StaticEvaluationOptions = {}): StaticKey {
-  const names: string[] = [];
-  const seen = new Set<string>();
-  let unresolved = false;
-  for (const alternative of evaluatorOf(ast).describe(key, true, options.variables === true)) {
-    if (alternative.type === 'unresolved') unresolved = true;
-    else if (alternative.key !== undefined && !seen.has(alternative.key)) {
-      seen.add(alternative.key);
-      names.push(alternative.key);
-    }
-  }
-  return { names, unresolved };
+  return evaluatorOf(ast).keyOf(key, options.variables === true);
 }
 
 /**

@@ -446,6 +446,71 @@ describe('static evaluation of a property key', () => {
       });
     });
 
+    describe('leaves large tables to the script', () => {
+      const words = (count: number, prefix: string) =>
+        `[${Array.from({ length: count }, (_unused, index) => `'${prefix}${index}'`).join(', ')}]`;
+      const rows = Array.from({ length: 3000 }, (_unused, index) => `{ id: 'r${index}', group: 'g${index % 7}' }`);
+
+      it.each([
+        [
+          'a table of words that is joined, copied and counted',
+          `const first = ${words(3000, 'a')}; const second = ${words(3000, 'b')};
+           const all = [...first, ...second]; const copy = [...all];
+           const count = {}; for (const word of copy) { count[word] = (count[word] || 0) + 1; }`,
+        ],
+        [
+          'a long list that is sorted and cut into pages',
+          `const all = [...${words(6000, 'k')}]; const sorted = [...all].sort();
+           const page = (o, at) => sorted.slice(at, at + 20).map((key) => o[key]);`,
+        ],
+        [
+          'a range of numbers that is copied',
+          `const range = Array.from({ length: 5000 }, (_value, index) => index); const order = [...range].reverse();
+           const pick = (o, at) => o[order[at]];`,
+        ],
+        [
+          'the letters of a long text',
+          `const text = 'lorem ipsum '.repeat(600); const letters = [...text.split('')];
+           const seen = {}; letters.forEach((letter) => { seen[letter] = true; });`,
+        ],
+        [
+          'records that are grouped by a field',
+          `const rows = [${rows.join(', ')}]; const all = [...rows, ...rows];
+           const groups = all.reduce((found, row) => { found[row.group] = row.id; return found; }, {});`,
+        ],
+        [
+          'a list a word is taken out of',
+          `const all = ['secret', ...${words(6000, 'k')}]; const copy = [...all];
+           const pick = (o, at) => { const key = copy.filter((word) => word !== 'secret')[at]; return o[key]; };`,
+        ],
+        [
+          'a text that is built of words and cut again',
+          `const all = [...${words(3000, 'a')}, ...${words(3000, 'b')}]; let text = ''; for (const word of all) text += word + ';';
+           const count = (o) => text.split(';').map((key) => o[key]);`,
+        ],
+        [
+          'the members of an object that is made of a long list',
+          `const all = [...${words(3000, 'a')}, ...${words(3000, 'b')}]; const index = Object.fromEntries(all.map((word) => [word, 1]));
+           const pick = (o) => Object.keys(index).map((key) => o[key]);`,
+        ],
+        [
+          'a list that is filled from another',
+          `const all = [...${words(3000, 'a')}, ...${words(3000, 'b')}]; const copy = []; copy.push(...all); all.forEach((word) => copy.push(word));
+           const pick = (o, at) => o[copy[at]];`,
+        ],
+        [
+          'a table that is copied again and again',
+          `const t0 = ${words(3000, 'k')}; ${Array.from({ length: 60 }, (_unused, index) => `const t${index + 1} = [...t${index}, ...t${index}];`).join(' ')}
+           const pick = (o, at) => o[t60[at]];`,
+        ],
+      ])('%s', async (_what, source) => {
+        const names = new DisallowedIdentifierRule({ disallowed: ['secret'] });
+
+        expect(await codesOf([names], source)).toEqual([]);
+        expect(await codesOf(createSecurePreset(), source)).toEqual([]);
+      });
+    });
+
     it('keeps what is stored into a list as often as it is stored', () => {
       const prelude = `const list = ['a']; list.push('l'); list.push('l'); list.push('y');`;
 
