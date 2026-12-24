@@ -397,6 +397,27 @@ describe('AgentScript Transformer', () => {
       expect(output).toContain('__iter_1');
       expect(output).toContain('__iter_2');
     });
+
+    it.each([
+      ['the body of an if', 'if (n) for (let i = 0; i < n; i++) work(i);'],
+      ['the body of an else', 'if (n) work(); else while (more()) work();'],
+      ['the body of another loop', 'for (const row of rows) for (let i = 0; i < n; i++) do work(i); while (more());'],
+      [
+        'a case of a switch',
+        'switch (n) { case 1: for (let i = 0; i < n; i++) work(i); break; default: while (more()) work(); }',
+      ],
+      ['behind a label', 'outer: for (;;) { while (more()) { break outer; } }'],
+      ['behind a label in an if', 'if (n) outer: for (;;) { break outer; }'],
+    ])('declares the counter of a loop that is %s right before it', (_name, input) => {
+      const output = transformAgentScript(input, { wrapInMain: false, transformCallTool: false, transformLoops: true });
+
+      const counters = [...output.matchAll(/\+\+(__iter_\d+)/g)].map((match) => match[1]);
+      expect(counters).toHaveLength((input.match(/for \((let|;)|while \(/g) ?? []).length);
+      for (const counter of counters) {
+        const declared = output.match(new RegExp(`let ${counter} = 0;\\s*(outer:\\s*)?(for|while|do)\\b`, 'g'));
+        expect(declared).toHaveLength(1);
+      }
+    });
   });
 
   describe('Combined Transformations', () => {

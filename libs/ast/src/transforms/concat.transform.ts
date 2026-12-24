@@ -89,12 +89,14 @@ export function isAppendKeyName(name: string): boolean {
  * Whether evaluating an assignment target a second time does nothing: a name, or a member of a
  * name, `this` or `super` under a fixed name, a literal key or a name. Anything longer reads a
  * property on its way (`a.b.c`), and that can be a getter; anything else calls or computes.
+ * With `keysOnce` a key in a name is not repeated either: where it holds an object, each use asks
+ * that for its text.
  */
-function isRepeatableTarget(target: Node): boolean {
+function isRepeatableTarget(target: Node, keysOnce: boolean): boolean {
   if (target.type === 'Identifier') return true;
   const { object, property } = target;
   if (object.type !== 'Identifier' && object.type !== 'ThisExpression' && object.type !== 'Super') return false;
-  return !target.computed || property.type === 'Literal' || property.type === 'Identifier';
+  return !target.computed || property.type === 'Literal' || (property.type === 'Identifier' && !keysOnce);
 }
 
 function identifier(name: string): Node {
@@ -117,7 +119,7 @@ function arrow(params: string[], body: Node): Node {
   };
 }
 
-/** What the rewriting of a `+=` has to know about the program around it. */
+/** What the rewriting of a compound assignment has to know about the program around it. */
 interface Surroundings {
   /** The nodes that call a function, wait or yield while they are evaluated */
   calling: Set<Node>;
@@ -125,7 +127,7 @@ interface Surroundings {
 }
 
 /** Read a program once for what `appendOnce` has to know. */
-function surroundingsOf(ast: Node): Surroundings {
+function surroundingsOf(ast: Node, helpers: ReadonlyMap<string, string>): Surroundings {
   const calling = new Set<Node>();
   const taken = new Set<string>();
   const mark = (_node: Node, _state: unknown, ancestors: Node[]): void => {
@@ -147,9 +149,9 @@ function surroundingsOf(ast: Node): Surroundings {
     ImportExpression: mark,
     AwaitExpression: mark,
     YieldExpression: mark,
-    // (A `+=` is a call once it is rewritten)
+    // (Such an assignment is a call once it is rewritten)
     AssignmentExpression: (node: Node, state: unknown, ancestors: Node[]) => {
-      if (node.operator === '+=') mark(node, state, ancestors);
+      if (helpers.has(node.operator)) mark(node, state, ancestors);
     },
     Identifier: take,
     VariablePattern: take,
@@ -230,6 +232,48 @@ function cloneNode(node: any): any {
 }
 
 /**
+ * Rewrite `target op= value` into `target = helper(target, value)`, for each operator that has a
+ * helper. The object and the key of the target are evaluated once, as the operator does
+ * (see `appendOnce`).
+ *
+ * @param ast - The AST to process (mutated in place)
+ * @param helpers - The assignment operators to rewrite, each with the name of its runtime function
+ * @param options - `applies`: which of these assignments are rewritten, all of them unless given.
+ *   `keysOnce`: whether a computed key is given to a function also where it is a name
+ * @returns The number of assignments rewritten
+ */
+export function rewriteCompoundAssignments(
+  ast: acorn.Node,
+  helpers: ReadonlyMap<string, string>,
+  { applies, keysOnce = false }: { applies?: (assignment: Node) => boolean; keysOnce?: boolean } = {},
+): number {
+  let count = 0;
+  let surroundings: Surroundings | undefined;
+  // (The walk is from the inside out: an assignment inside a target or a value is a call by then)
+  walk.simple(ast as any, {
+    AssignmentExpression: (node: Node) => {
+      const name = helpers.get(node.operator);
+      if (name === undefined || applies?.(node) === false) return;
+      const helper = (held: Node, value: Node): Node => callOf(identifier(name), [held, value]);
+      let target = node.left;
+      while (target.type === 'ParenthesizedExpression') target = target.expression;
+      if (isRepeatableTarget(target, keysOnce)) {
+        node.operator = '=';
+        node.right = helper(cloneNode(target), node.right);
+      } else {
+        surroundings ??= surroundingsOf(ast, helpers);
+        Object.assign(node, appendOnce(target, node.right, surroundings, helper));
+        delete node.operator;
+        delete node.left;
+        delete node.right;
+      }
+      count++;
+    },
+  });
+  return count;
+}
+
+/**
  * Transform string concatenation to safe function calls
  *
  * This function mutates the AST in place, replacing `+` binary expressions
@@ -261,30 +305,8 @@ export function transformConcatenation(ast: acorn.Node, config: ConcatTransformC
 
   // `target += value`, before the `+` pass below: the call it becomes is not a BinaryExpression,
   // and the value keeps being visited where it now sits.
-  // (The walk is from the inside out: a `+=` inside a target or a value is a call by then)
   if (config.compoundAssignment !== false) {
-    const concat = (held: Node, value: Node): Node => callOf(identifier(safeConcatName), [held, value]);
-    let surroundings: Surroundings | undefined;
-    walk.simple(ast as any, {
-      AssignmentExpression: (node: Node) => {
-        if (node.operator !== '+=') {
-          return;
-        }
-        let target = node.left;
-        while (target.type === 'ParenthesizedExpression') target = target.expression;
-        if (isRepeatableTarget(target)) {
-          node.operator = '=';
-          node.right = concat(cloneNode(target), node.right);
-        } else {
-          surroundings ??= surroundingsOf(ast);
-          Object.assign(node, appendOnce(target, node.right, surroundings, concat));
-          delete node.operator;
-          delete node.left;
-          delete node.right;
-        }
-        transformedCount++;
-      },
-    });
+    transformedCount += rewriteCompoundAssignments(ast, new Map([['+=', safeConcatName]]));
   }
 
   // `[a, ...b]`: each spread source goes through __safe_spread, and the literal as a whole is

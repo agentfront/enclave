@@ -270,6 +270,23 @@ function wrapInMainFunction(ast: any): any {
   return wrappedAst;
 }
 
+/** Where a statement holds one statement and not a list of them. */
+const STATEMENT_SLOTS: Readonly<Record<string, readonly string[] | undefined>> = {
+  IfStatement: ['consequent', 'alternate'],
+  ForStatement: ['body'],
+  ForInStatement: ['body'],
+  ForOfStatement: ['body'],
+  WhileStatement: ['body'],
+  DoWhileStatement: ['body'],
+};
+
+/** Whether a statement is a loop with a counter, with or without a label in front of it. */
+function isCountedLoop(statement: any): boolean {
+  let node = statement;
+  while (node?.type === 'LabeledStatement') node = node.body;
+  return node?.type === 'ForStatement' || node?.type === 'WhileStatement' || node?.type === 'DoWhileStatement';
+}
+
 /**
  * Transform loops in the AST for runtime safety
  *
@@ -405,24 +422,24 @@ function transformLoopsInAst(ast: any, prefix = '__safe_', maxIterations?: numbe
   }
 
   /**
-   * Find the parent statement list to insert counter declaration before the loop
+   * The statement list a loop stands in, and the statement of the list that is the loop: the loop
+   * itself, or the label in front of it.
    */
-  function findParentBody(ancestors: any[]): any[] | null {
-    // Walk backwards through ancestors to find a body array
-    for (let i = ancestors.length - 1; i >= 0; i--) {
-      const ancestor = ancestors[i];
-      if (ancestor.body && Array.isArray(ancestor.body)) {
-        return ancestor.body;
-      }
-      if (ancestor.type === 'BlockStatement' && Array.isArray(ancestor.body)) {
-        return ancestor.body;
-      }
-      if (ancestor.type === 'Program' && Array.isArray(ancestor.body)) {
-        return ancestor.body;
-      }
-    }
-    return null;
+  function placeOf(ancestors: any[]): { list: any[]; statement: any } | null {
+    let i = ancestors.length - 1;
+    while (i > 0 && ancestors[i - 1].type === 'LabeledStatement') i--;
+    const parent = ancestors[i - 1];
+    const list = parent?.type === 'SwitchCase' ? parent.consequent : parent?.body;
+    return Array.isArray(list) ? { list, statement: ancestors[i] } : null;
   }
+
+  // A loop that is the whole body of an `if`, an `else` or another loop gets a block of its own: its
+  // counter is declared right before it, and a declaration needs a statement list
+  walkAll(ast, (node) => {
+    for (const slot of STATEMENT_SLOTS[node.type] ?? []) {
+      if (isCountedLoop(node[slot])) node[slot] = { type: 'BlockStatement', body: [node[slot]] };
+    }
+  });
 
   // Collect loops to transform (can't modify while walking)
   const loopsToTransform: Array<{ node: any; ancestors: any[]; type: string }> = [];
@@ -468,14 +485,14 @@ function transformLoopsInAst(ast: any, prefix = '__safe_', maxIterations?: numbe
     injectIterationCheck(node, counterName);
 
     // The counter is declared right before the loop
-    const parentBody = findParentBody(ancestors);
-    if (parentBody) {
-      let declarations = declarationsByBody.get(parentBody);
+    const place = placeOf(ancestors);
+    if (place) {
+      let declarations = declarationsByBody.get(place.list);
       if (!declarations) {
         declarations = new Map<any, any>();
-        declarationsByBody.set(parentBody, declarations);
+        declarationsByBody.set(place.list, declarations);
       }
-      declarations.set(node, createCounterDeclaration(counterName));
+      declarations.set(place.statement, createCounterDeclaration(counterName));
     }
   }
   for (const [parentBody, declarations] of declarationsByBody) {

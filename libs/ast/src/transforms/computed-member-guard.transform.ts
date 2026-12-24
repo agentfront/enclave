@@ -12,8 +12,9 @@
  * - Applied AFTER validation, so it neither masks the static rules nor trips `no-user-functions`
  *   / reserved-prefix on its injected helper.
  * - The helper is injected at PROGRAM scope (before `__ag_main`), so its `String` reference and
- *   the intrinsic it captures resolve outside any user scope — sandbox code cannot shadow them.
- *   The `__ag_` name is reserved, so user code cannot reassign the helper either.
+ *   the intrinsic it captures resolve outside any user scope. It is a constant, so user code
+ *   cannot reassign it. Its `__ag_` name is reserved: whoever applies the transform refuses a
+ *   program that declares it (`ReservedPrefixRule`, or `@enclave-vm/core` with every preset).
  * - The guard returns the ALREADY-COERCED string, so the subsequent property read cannot
  *   re-coerce a crafted `toString`/`Symbol.toPrimitive` to a different (dangerous) value (TOCTOU).
  * - The blocked-key set and throw-vs-undefined behaviour MIRROR the runtime membrane for the
@@ -40,7 +41,7 @@ import type * as acorn from 'acorn';
 
 import { isAppendKeyName } from './concat.transform';
 
-/** Name of the injected runtime guard helper. Reserved prefix so user code cannot shadow it. */
+/** Name of the injected runtime guard helper, with a reserved prefix (see the module text). */
 export const GUARD_KEY_FN = '__ag_guardKey';
 
 /** Name of the captured `String` intrinsic used by the guard for coercion. */

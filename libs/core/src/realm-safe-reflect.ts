@@ -11,9 +11,10 @@ export function realmReflectBlockedMethods(securityLevel: SecurityLevel): string
 
 /**
  * Source of an expression evaluated in a pristine sandbox realm. Its value is
- * `createSafeReflect(blocked)`: a frozen copy of the realm's own `Reflect` without the methods
- * named in `blocked` (comma-separated), whose `construct` refuses the realm's function
- * constructors. It captures the realm's intrinsics when it is evaluated.
+ * `createSafeReflect(blocked, argumentList)`: a frozen copy of the realm's own `Reflect` without the
+ * methods named in `blocked` (comma-separated), whose `construct` refuses the realm's function
+ * constructors. `apply` and `construct` read their list of arguments with `argumentList` (see
+ * ./realm-memory). It captures the realm's intrinsics when it is evaluated.
  */
 export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   'use strict';
@@ -21,6 +22,7 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   var getOwnPropertyNames = Object.getOwnPropertyNames;
   var defineProperty = Object.defineProperty;
   var RealmReflect = Reflect;
+  var realmApply = Reflect.apply;
   var realmConstruct = Reflect.construct;
   var RealmError = Error;
   var FunctionCtor = Function;
@@ -34,11 +36,16 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
     return error;
   }
 
-  return function createSafeReflect(blocked) {
+  return function createSafeReflect(blocked, argumentList) {
     var safe = {};
     var names = getOwnPropertyNames(RealmReflect);
     for (var i = 0; i < names.length; i++) {
       if ((',' + blocked + ',').indexOf(',' + names[i] + ',') < 0) safe[names[i]] = RealmReflect[names[i]];
+    }
+    if (safe.apply) {
+      safe.apply = function apply(target, self, args) {
+        return realmApply(target, self, typeof target === 'function' ? argumentList(args, 'Reflect.apply') : args);
+      };
     }
     safe.construct = function construct(target, args) {
       if (
@@ -49,7 +56,8 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
       ) {
         throw securityError('Reflect.construct with function constructors is blocked');
       }
-      return arguments.length > 2 ? realmConstruct(target, args, arguments[2]) : realmConstruct(target, args);
+      var list = typeof target === 'function' ? argumentList(args, 'Reflect.construct') : args;
+      return arguments.length > 2 ? realmConstruct(target, list, arguments[2]) : realmConstruct(target, list);
     };
     return freeze(safe);
   };
