@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`transformLargeResults(ast)`** hands the operations that can make far more than they are given to the runtime: the lists spread into a call, the source of a rest element in a declaration or an assignment statement, and `*`, `**`, `<<`, `>>` where both operands can be a BigInt. `@enclave-vm/core` uses it when `memoryLimit` is set.
+
 ### Fixed
 
 - **`analyzeForReDoS` finds adjacent quantifiers that can match the same character** (`overlapping_quantifiers`, at the level `polynomial`). `^Bearer\s+(.+)$` scored 0, yet `\s+` and `.+` both take a tab: a long run of tabs that fails at the end is split between them in every possible way, and the match takes quadratic time (15.6 s at 200,000 tabs). A pattern is reported where two unbounded quantifiers (`+`, `*`, `{n,}`, lazy or not) follow each other with only optional items between them, or required items that both can match, and their character sets share a character: `\s*.*`, `[^<(]+?\s*`, `(a|b)+.+`, `\w+_\w+`. `\s+\S+`, `[ \t]+(\S.*)`, `\d+-\d+` and `[a-z]+[0-9]+` pass. The character sets are worked out from the pattern (literals, `.`, `\s` `\d` `\w` and their negations, classes with ranges and negation, groups and alternatives). The analysis reads the whole pattern in linear time (a 100,000-character pattern in a few milliseconds), and adds no dependency to `@enclave-vm/ast/redos`.

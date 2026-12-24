@@ -1399,6 +1399,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const hostObjectPrototype = __ag_ReflectGetPrototypeOf(hostConfig);
   const __ag_hasOwnProperty = Object.prototype.hasOwnProperty;
   const __ag_FunctionToString = Function.prototype.toString;
+  const __ag_FunctionApply = Function.prototype.apply;
   const __ag_ObjectToLocaleString = Object.prototype.toLocaleString;
   const __ag_Promise = Promise;
   const __ag_JSONStringify = JSON.stringify;
@@ -1648,21 +1649,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * A function that calls 'method' on 'holder', as 'method.bind(holder)' would, but as a closure
    * of this realm rather than a bound function that keeps the realm of 'method'.
    * With 'guardCallbacks' (a parent-realm method) it guards its callbacks however it is called.
-   * 'described' is the function that 'length' and 'name' describe. With 'grows' (a method of a host
-   * list) what it makes counts toward the memory limit.
+   * 'described' is the function that 'length' and 'name' describe.
    */
-  function createMethodForwarder(method, holder, guardCallbacks, described, grows) {
+  function createMethodForwarder(method, holder, guardCallbacks, described) {
     var before = guardCallbacks ? addingMethods.get(method) : undefined;
     var forwarder = guardCallbacks
       ? (...args) => {
           if (before !== undefined && args.length > before) __ag_realmAccounting.charge(args.length - before);
           return __ag_ReflectApply(method, holder, guardCallbacksForRealm(args));
         }
-      : (...args) => {
-          var made = __ag_ReflectApply(method, holder, args);
-          if (grows) chargeHostResult(made, holder);
-          return made;
-        };
+      : (...args) => __ag_ReflectApply(method, holder, args);
     forwardedMethods.set(forwarder, forwardedMethods.has(described) ? forwardedMethods.get(described) : described);
     return forwarder;
   }
@@ -1670,7 +1666,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // The methods of this realm's lists that count toward the memory limit when a script calls them.
   // push, unshift and splice change the list: they run here, and what they add is charged (the
   // number is how many arguments are not items). The others make a longer list or a text, and the
-  // script gets its own realm's on a copy of the list (see onCopy in ../realm-memory).
+  // script gets its own realm's on a copy of the list (see onCopy in ../realm-memory). For a list of
+  // the host it is the same, and the host names the method (see growingBuiltinMethod in
+  // ../global-function-gate).
   const addingMethods = new WeakMap([
     [Array.prototype.push, 0], [Array.prototype.unshift, 0], [Array.prototype.splice, 2]
   ]);
@@ -1685,12 +1683,66 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return name === 'toString' && growingMethods.get(list.join) !== 'join' ? undefined : name;
   }
 
+  const iteratorItems = __ag_ReflectGetPrototypeOf(__ag_ReflectGetPrototypeOf([].values()))[Symbol.iterator];
+  const iteratorHelperPrototype = typeof Iterator === 'function' && typeof Iterator.prototype.map === 'function'
+    ? __ag_ReflectGetPrototypeOf([].values().map(function() {})) : null;
+
   /**
-   * Puts the items of a list of this realm (or what an iterator of it yields) into 'copy', an array
-   * of the script's realm, each as the script may hold it. For flatMap, whose callback can change
-   * the list, it is the first item at or after 'from'.
+   * The inner realm's own method in place of 'value', a method that can make far more than 'obj', the
+   * value of this realm or of the host it was read off, which the script holds as 'proxy'. Null for
+   * every other method. 'hostName' is what the host calls it, and the list it makes is handed over as
+   * one of the host then, like every list out of a value of the host ('hostMethod' makes the method of
+   * a value of the host that the script calls).
    */
-  function copyItems(name, list, copy, from) {
+  function innerMethodFor(value, obj, proxy, ofRealm, hostName, hostMethod) {
+    var accounting = __ag_realmAccounting;
+    if (accounting.onCopy === null) return null;
+    if (hostName === 'apply' || (typeof obj === 'function' && value === __ag_FunctionApply)) return accounting.onApply(proxy);
+    if (hostName === 'items' ||
+        (value === iteratorItems && __ag_ReflectGetPrototypeOf(obj) === iteratorHelperPrototype)) {
+      return accounting.onHelper(proxy);
+    }
+    var name = ofRealm ? growingListMethod(value, obj) : hostName;
+    if (name === undefined) return null;
+    if (hostName === 'union' || hostName === 'symmetricDifference') {
+      return accounting.onSet(hostName, value.length, proxy, hostMethod(value, obj));
+    }
+    if (hostName !== undefined && hasSlot(__ag_StringValueOf, obj)) {
+      return accounting.onText(name, value.length, __ag_ReflectApply(__ag_StringValueOf, obj, []));
+    }
+    var collected = null;
+    var fill = guarded(ofRealm ? function(copy, from) { copyItems(name, obj, copy, from, toScriptValue); } :
+      name === 'toArray' ? function(copy) {
+        // The host makes the list, of one item more than the limit holds at most
+        var items = obj.take(accounting.mostSlots + 1).toArray();
+        accounting.anotherItem(items.length);
+        copy.length = items.length;
+        collected = items;
+      } : function(copy, from) {
+        copyItems(name, obj, copy, from, function(item, index) {
+          return item === null || (typeof item !== 'object' && typeof item !== 'function') ? item : proxy[index];
+        });
+      });
+    var handOver = ofRealm ? undefined : guarded(function(made) {
+      if (collected !== null) {
+        made = collected;
+        collected = null;
+        return wrapHostBuiltinResult(made);
+      }
+      var none = obj.slice(0, 0);
+      return hostMethod(none.concat, none)(made);
+    });
+    // The first call checks that stack is left, for the items that follow at the same depth too
+    return accounting.onCopy(name, value.length, proxy, __ag_innerMembrane.wrap(fill, true),
+      __ag_innerMembrane.wrap(fill, false), handOver && __ag_innerMembrane.wrap(handOver, true));
+  }
+
+  /**
+   * Puts the items of a list of this realm or of the host (or what an iterator of this realm yields)
+   * into 'copy', an array of the script's realm, each as the script may hold it ('asHeld'). For flatMap,
+   * whose callback can change the list, it is the first item at or after 'from'.
+   */
+  function copyItems(name, list, copy, from, asHeld) {
     if (name === 'toArray') {
       var next = list.next;
       for (var count = 0; ; count++) {
@@ -1700,34 +1752,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         }
         if (step.done) return;
         __ag_realmAccounting.anotherItem(count + 1);
-        copy[count] = toScriptValue(step.value);
+        copy[count] = asHeld(step.value);
       }
     }
     var length = from === 0 ? list.length : copy.length;
     for (var i = from; i < length; i++) {
       if (!(i in list)) continue;
-      copy[i] = toScriptValue(list[i]);
+      copy[i] = asHeld(list[i], i);
       if (name === 'flatMap') break;
     }
     if (copy.length !== length) copy.length = length;
-  }
-
-  // The refusal of a charge below. 'call' and 'apply' of a list method pass through the host (see
-  // callHostFunction), which hands on the text of an error only.
-  var hostResultRefusal = null;
-
-  /** Charges what a method of a host list or iterator made: the slots beyond that list's, or the text. */
-  function chargeHostResult(made, holder) {
-    try {
-      if (typeof made === 'string') {
-        __ag_realmAccounting.chargeText(made.length);
-      } else if (__ag_ArrayIsArray(made)) {
-        __ag_realmAccounting.charge(made.length - (__ag_ArrayIsArray(holder) ? holder.length : 0));
-      }
-    } catch (refusal) {
-      hostResultRefusal = refusal;
-      throw refusal;
-    }
   }
 
   /** A function of this realm that answers with a fixed text (see hostFunctionText). */
@@ -2517,6 +2551,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return value;
     }
 
+    // A built-in method of the host as the script gets it, called on 'holder', a value of the host
+    function hostMethod(value, holder) {
+      var method = createMethodForwarder(value, holder, false, value);
+      ungatedHostFunctions.add(method);
+      providedByHost.add(method);
+      return createSecureProxy(method, depth + 1, true);
+    }
+
     // A function read off obj as the script gets it: a method of a host value is called on obj.
     function memberFunction(value, propName) {
       if (scriptArray !== null && value === __ag_Array) {
@@ -2556,7 +2598,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
         }
       }
-      var hostBuiltin = host && hostIsBuiltinMethod(value);
+      // A method that is called on a value of its own kind has a name here (see growingBuiltinMethod)
+      var hostBuiltin = host && hostIsBuiltinMethod(value, obj);
       // push, sort, Map.prototype.set, ... called on host data would write to the host's
       // own object without ever reaching the set trap.
       var refusedMethod = host ? refusedHostBuiltin(value, propName, depth) : null;
@@ -2566,25 +2609,21 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       // A function without a known owner is called like one of the script's, through its guard.
       var guardFirst = foreign && valueOwner !== OWNER_REALM;
       var ofRealm = foreign && !guardFirst && typeof obj === 'object';
-      var growing = ofRealm ? growingListMethod(value, obj) : undefined;
-      if (growing !== undefined && __ag_realmAccounting.onCopy !== null) {
-        var fill = guarded(function(copy, from) { copyItems(growing, obj, copy, from); });
-        // The first call checks that stack is left, for the items that follow at the same depth too
-        return __ag_realmAccounting.onCopy(growing, value.length, proxy,
-          __ag_innerMembrane.wrap(fill, true), __ag_innerMembrane.wrap(fill, false));
+      var own = innerMethodFor(value, obj, proxy, ofRealm, typeof hostBuiltin === 'string' ? hostBuiltin : undefined, hostMethod);
+      if (own !== null) {
+        return own;
+      }
+      if (hostBuiltin) {
+        return hostMethod(value, obj);
       }
       var ofText = foreign && handsTextOn.has(value) && hasSlot(__ag_StringValueOf, obj);
       var method = createMethodForwarder(
         guardFirst ? guardScriptFunction(value) : value,
         ofText ? __ag_ReflectApply(__ag_StringValueOf, obj, []) : obj,
         ofRealm && !ofText && !handsArgumentsOn.has(value),
-        value,
-        hostBuiltin === 'grows'
+        value
       );
-      if (hostBuiltin) {
-        ungatedHostFunctions.add(method);
-        providedByHost.add(method);
-      } else if (host && (providedByHost.has(obj) || valueOwner === OWNER_HOST)) {
+      if (host && (providedByHost.has(obj) || valueOwner === OWNER_HOST)) {
         providedByHost.add(method);
       }
       return createSecureProxy(method, depth + 1, host);
@@ -3020,7 +3059,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   /**
    * Parse the host invoker's JSON envelope into a parent-realm value, or throw its error.
    */
-  function decodeGlobalFunctionResult(envelopeJson, refusal) {
+  function decodeGlobalFunctionResult(envelopeJson) {
     if (typeof envelopeJson !== 'string') {
       throw createSafeError('Global function bridge returned an invalid response');
     }
@@ -3036,7 +3075,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (envelope.ok === true) {
       return __ag_hasOwnProperty.call(envelope, 'value') ? envelope.value : undefined;
     }
-    if (refusal) throw refusal;
     var failure = envelope.error;
     var message = (failure && typeof failure.message === 'string') ? failure.message : 'Global function call failed';
     var name = (failure && typeof failure.name === 'string') ? failure.name : 'Error';
@@ -3072,10 +3110,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // The script's 'this' is never passed: a method read off a host object is a forwarder that
     // already calls it on that object, and a bare host function has no receiver to honor. The
     // host sanitizes the arguments into plain host data before the function sees them.
-    hostResultRefusal = null;
     var outcome = hostInvokeGlobal(target, undefined, args);
     if (typeof outcome === 'string') {
-      return createSecureProxy(decodeGlobalFunctionResult(outcome, hostResultRefusal));
+      return createSecureProxy(decodeGlobalFunctionResult(outcome));
     }
 
     // A host function that returned a thenable: settle to a sanitized parent-realm value. The
@@ -3482,6 +3519,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    */
   function* innerForOf(iterable) {
     var iterations = 0;
+    iterable = __ag_realmAccounting.oneByOne(iterable);
     for (var item of iterable) {
       if (hostAbortCheck()) {
         throw createSafeError('Execution aborted');
@@ -3803,7 +3841,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     filename: 'inner-scrub.js'
   }).runInContext(innerContext);
 
-  // createSafeReflect(blocked) of the inner realm (see ../realm-safe-reflect), on its pristine Reflect.
+  // createSafeReflect of the inner realm (see ../realm-safe-reflect), on its pristine Reflect.
   var __ag_createSafeReflect = new vm.Script(${JSON.stringify(REALM_SAFE_REFLECT_SOURCE)}, {
     filename: 'inner-reflect.js'
   }).runInContext(innerContext);
@@ -4388,6 +4426,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         // (The names of a text include its length)
         __ag_realmAccounting.makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), 'Object.' + name);
       }
+      if (name === 'entries') __ag_realmAccounting.checkEntries(value);
       return list(value);
     } }[name];
   });
@@ -4548,7 +4587,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           configurable: false,
           enumerable: false
         });
-        // Also add __safe_ prefixed version
+        // Also with the prefix of the runtime, unless a function of the runtime has that name
+        if (__ag_getOwnPropertyDescriptor(innerContext, '__safe_' + uKey)) continue;
         Object.defineProperty(innerContext, '__safe_' + uKey, {
           value: wrappedGlobal,
           writable: false,
@@ -4624,7 +4664,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       ? ''
       : `if ((!__ag_realmAllowed || __ag_realmAllowed.Reflect === true) && !__ag_hasOwnProperty.call(innerContext, 'Reflect')) {
     __ag_defineProperty(innerContext, 'Reflect', {
-      value: __ag_createSafeReflect(${JSON.stringify(reducedReflectMethods)}),
+      value: __ag_createSafeReflect(${JSON.stringify(reducedReflectMethods)}, __ag_realmAccounting.argumentList),
       writable: false,
       configurable: false,
       enumerable: false

@@ -275,13 +275,17 @@ describe.each(VMS)('whose value something is, in the %s', (_name, backend) => {
 });
 
 describe.each(VMS)('an object of the script that code of the host works with, in the %s', (_name, backend) => {
-  /** Runs `work` on `mine` in the `toLocaleString` of an element of a global list, and answers what the script has then */
+  /**
+   * Runs `work` on `mine` in the `toLocaleString` of an element of a global list, and answers what the script has then.
+   * (With a memory limit that element gets a copy, as every function in `globals` does.)
+   */
   async function after(mine: string, work: (given: object) => void): Promise<unknown> {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const rows: unknown[] = [];
     const row = { toLocaleString: (given: object) => (work(given), 'text') };
     const enclave = new Enclave({
       ...backend,
+      memoryLimit: 0,
       timeout: 10_000,
       globals: { rows, fill: () => rows.push(row) },
       allowFunctionsInGlobals: true,

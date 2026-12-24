@@ -27,6 +27,7 @@ import type { ExecutionContext } from './types';
 import { sanitizeValue } from './value-sanitizer';
 import { createSafeError } from './safe-error';
 import { globalFunctionLimitMessage } from './tool-bridge';
+import { GROWING_TEXT_METHODS } from './realm-memory';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
 import type { HostActivity } from './execution-deadline';
 
@@ -224,27 +225,102 @@ export function isBuiltinMethod(fn: unknown): boolean {
   );
 }
 
+/** A built-in method that can make far more than it is called on, and what it is called on. */
+export interface GrowingBuiltinMethod {
+  readonly name: string;
+  readonly of: 'list' | 'iterator' | 'helper' | 'text' | 'set' | 'function';
+}
+
 /**
- * The built-in methods that make a longer list or a text out of a list, and `toArray` of an
- * iterator. What they make of a value from `globals` counts toward the memory limit of the script
- * that calls them.
+ * The built-in methods that make a longer list or a text (of a list, of a `String` object, `toArray`
+ * of an iterator), the ones that add what another set yields to a copy of a `Set`, the items an
+ * iterator helper has for whoever collects them, and `apply`. Read off
+ * a value from `globals`, the sandbox realm's own does the work (see what `realmArrayAccountingSource`
+ * in ./realm-memory answers with), so what is made is measured before it is made and counts toward
+ * the memory limit of the script that asks for it.
  */
-const GROWING_BUILTIN_METHODS: ReadonlySet<unknown> = (() => {
+const GROWING_BUILTIN_METHODS: ReadonlyMap<unknown, GrowingBuiltinMethod> = (() => {
   const lists = Array.prototype as unknown as Record<string, unknown>;
   const typedArrays = ObjectGetPrototypeOf(Uint8Array.prototype) as Record<string, unknown>;
-  const iterators = ObjectGetPrototypeOf(ObjectGetPrototypeOf([][Symbol.iterator]())) as Record<string, unknown>;
-  const methods = new Set<unknown>([
-    ...['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString'].map((name) => lists[name]),
-    ...['join', 'toLocaleString'].map((name) => typedArrays[name]),
-    iterators['toArray'],
-  ]);
-  methods.delete(undefined);
+  const iterators = ObjectGetPrototypeOf(ObjectGetPrototypeOf([][Symbol.iterator]())) as Record<
+    string | symbol,
+    unknown
+  >;
+  const texts = String.prototype as unknown as Record<string, unknown>;
+  const methods = new Map<unknown, GrowingBuiltinMethod>();
+  const add = (prototype: Record<string, unknown>, of: GrowingBuiltinMethod['of'], names: readonly string[]): void => {
+    for (const name of names) {
+      if (typeof prototype[name] === 'function') methods.set(prototype[name], { name, of });
+    }
+  };
+  add(lists, 'list', ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString']);
+  add(typedArrays, 'list', ['join', 'toLocaleString']);
+  add(iterators, 'iterator', ['toArray']);
+  methods.set(iterators[Symbol.iterator], { name: 'items', of: 'helper' });
+  add(texts, 'text', GROWING_TEXT_METHODS);
+  add(Set.prototype as unknown as Record<string, unknown>, 'set', ['union', 'symmetricDifference']);
+  add(Function.prototype as unknown as Record<string, unknown>, 'function', ['apply']);
   return methods;
 })();
 
-/** Whether `fn` is a built-in method that makes a longer list or a text (see {@link GROWING_BUILTIN_METHODS}). */
-export function isGrowingBuiltinMethod(fn: unknown): boolean {
-  return GROWING_BUILTIN_METHODS.has(fn);
+const StringValueOf = String.prototype.valueOf;
+const ArrayPrototypeJoin = Array.prototype.join;
+const TypedArrayPrototypeJoin = (ObjectGetPrototypeOf(Uint8Array.prototype) as Uint8Array).join;
+const SetSize = ObjectGetOwnPropertyDescriptor(Set.prototype, 'size')?.get as () => number;
+/** The prototype of what `map`, `filter`, `flatMap`, `take` and `drop` of an iterator make. */
+const IteratorHelperPrototype: unknown = (() => {
+  const iterator = [][Symbol.iterator]() as unknown as { map?: (each: () => void) => object };
+  return typeof iterator.map === 'function' ? ObjectGetPrototypeOf(iterator.map(() => undefined)) : undefined;
+})();
+
+/** `fn` as one of those methods, where `receiver` is a value of the kind it works on; undefined otherwise. */
+export function growingBuiltinMethod(fn: unknown, receiver: unknown): GrowingBuiltinMethod | undefined {
+  const method = GROWING_BUILTIN_METHODS.get(fn);
+  if (method === undefined || receiver === null) return undefined;
+  if (method.of === 'function') return typeof receiver === 'function' ? method : undefined;
+  if (typeof receiver === 'object') return isOfKind(receiver, method) ? method : undefined;
+  // A method of a text works on every primitive value
+  return method.of === 'text' && receiver !== undefined && typeof receiver !== 'function' ? method : undefined;
+}
+
+function isOfKind(receiver: object, method: GrowingBuiltinMethod): boolean {
+  switch (method.of) {
+    case 'list':
+      // (concat adds the values of an array, and anything else as one value)
+      if (!ArrayIsArray(receiver) && (method.name === 'concat' || !ArrayBuffer.isView(receiver))) return false;
+      // toString of a list is its join, whichever that is
+      return method.name !== 'toString' || isBuiltinJoin((receiver as { join?: unknown }).join);
+    case 'text':
+      return textOf(receiver) !== undefined;
+    case 'set':
+      return isSet(receiver);
+    case 'helper':
+      return IteratorHelperPrototype !== undefined && ObjectGetPrototypeOf(receiver) === IteratorHelperPrototype;
+    default:
+      return true;
+  }
+}
+
+function isBuiltinJoin(join: unknown): boolean {
+  return join === ArrayPrototypeJoin || join === TypedArrayPrototypeJoin;
+}
+
+function isSet(value: object): boolean {
+  try {
+    ReflectApply(SetSize, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The text a `String` object stands for. */
+export function textOf(value: unknown): string | undefined {
+  try {
+    return ReflectApply(StringValueOf, value, []) as string;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

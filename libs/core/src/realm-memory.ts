@@ -21,6 +21,11 @@
  *    a length into that many elements (`Array.from({ length })`, the copying methods on an array
  *    with holes, `fill`) is among those. Where it is not known (an iterable given to
  *    `Array.from`, a nesting given to `flat`), the built-in is stopped at the limit.
+ *    The rule holds for lists a script does not keep as well: the arguments spread into a call or
+ *    given to `apply`, the rest of a pattern in a declaration or an assignment statement, the items
+ *    given to `Promise.all` and the functions like it, and, counted together, the lists in a text
+ *    given to `JSON.parse` and the pairs of `Object.entries`. It holds for the set that `union` and
+ *    `symmetricDifference` make of a Set from `globals`.
  * 2. What an operation ADDS is charged to the execution's total: the elements pushed, spliced
  *    or unshifted in, the elements `concat`, `flat`, `flatMap` and a spread literal add to the
  *    largest array they started from, the elements `Array.from` makes out of something that is
@@ -30,8 +35,8 @@
  *    `Object.keys` answers for a text.
  *    A list of the double VM's parent realm (`Object.keys`, a tool result) costs what a list of
  *    the script's own costs: what is added to it is charged, and the methods that make a longer
- *    list or a text out of it are this realm's, on a copy (see `onCopy`). What the host's own
- *    methods make of a list from `globals` the membrane adds to the total.
+ *    list or a text out of it are this realm's, on a copy (see `onCopy`). So are the ones a script
+ *    calls on a list or a text from `globals`; the membrane hands the list over as one of the host.
  * 3. What is checked is what the built-in works on. A built-in converts the length of its
  *    receiver and its arguments by the language's rules, after anything in front of it has
  *    looked at them: a length that is a text, a position beyond 32 bits, an object that answers
@@ -67,9 +72,12 @@
  *    copy, and one that moves the slots of its receiver works on the object itself only when
  *    its length is a number it holds.
  *
+ * BigInts have a size of their own, `MAX_BIGINT_BITS`, for the operators that lengthen them and for
+ * `BigInt.asUintN`.
+ *
  * What it does not cover: a copy is free, so a script can still hold many arrays that are each
- * within the limit; object literals are not counted (the entries of a Set or Map are, see
- * ./realm-safe-globals). With no limit (0) none of the rules applies, the fourth included.
+ * within the limit; arguments, parsed JSON and object literals are not charged (the entries of a
+ * Set or Map are, see ./realm-safe-globals). With no limit (0) none of the rules applies, the fourth included.
  * The limit is an estimate, not the engine's: where the host must survive whatever a script
  * allocates, the script belongs in a worker or a process of its own.
  *
@@ -77,6 +85,7 @@
  */
 
 import { booleanLiteral, numericLiteral } from './enclave-options';
+import { MAX_BIGINT_BITS } from './memory-tracker';
 
 /** Bytes an array element is counted as. */
 export const ARRAY_ELEMENT_BYTES = 8;
@@ -90,11 +99,54 @@ export const ARRAY_SPREAD_FN = '__safe_spread';
 /** Name of the realm function that closes the accounting of an array literal with spreads. */
 export const ARRAY_FINISH_FN = '__safe_array';
 
+/** Name of the realm function a source spread into the arguments of a call passes through (see transformLargeResults in @enclave-vm/ast). */
+export const CALL_SPREAD_FN = '__safe_args';
+
+/** Name of the realm function that closes the count of a call with more than one such source. */
+export const CALL_LIST_FN = '__safe_argList';
+
+/** Name of the realm function the source of a pattern with a rest element passes through. */
+export const REST_SOURCE_FN = '__safe_restOf';
+
 /** Name of the realm function a write `X[K] = V` goes through (see ARRAY_WRITE_SET_FN in @enclave-vm/ast). */
 export const ARRAY_SET_FN = '__safe_set';
 
 /** Name of the realm function that stands in for the target of every other write through a member. */
 export const ARRAY_SLOT_FN = '__safe_slot';
+
+/** Source of a list of pairs: a name of the realm's global object and the function defined under it. */
+function helperTable(helpers: readonly (readonly [name: string, implementation: string])[]): string {
+  return `[${helpers.map(([name, implementation]) => `[${JSON.stringify(name)}, ${implementation}]`).join(', ')}]`;
+}
+
+/** The methods of a text that make a longer one or a list of it: what a script calls on a String object of the host is this realm's. */
+export const GROWING_TEXT_METHODS = [
+  'repeat',
+  'padStart',
+  'padEnd',
+  'concat',
+  'replace',
+  'replaceAll',
+  'split',
+  'normalize',
+  'toUpperCase',
+  'toLowerCase',
+  'toLocaleUpperCase',
+  'toLocaleLowerCase',
+  'anchor',
+  'big',
+  'blink',
+  'bold',
+  'fixed',
+  'fontcolor',
+  'fontsize',
+  'italics',
+  'link',
+  'small',
+  'strike',
+  'sub',
+  'sup',
+] as const;
 
 /**
  * Source of a statement that patches the realm's array built-ins and defines the three helpers
@@ -135,16 +187,22 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
   var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   var getPrototypeOf = Object.getPrototypeOf;
   var ProxyCtor = typeof Proxy === 'function' ? Proxy : undefined;
+  var PromiseCtor = typeof Promise === 'function' ? Promise : undefined;
+  var BigIntCtor = typeof BigInt === 'function' ? BigInt : undefined;
   var RangeErrorCtor = RangeError;
   var TypeErrorCtor = TypeError;
   var StringCtor = String;
+  var NumberCtor = Number;
   var arrayProto = Array.prototype;
+  var arrayItems = arrayProto[Symbol.iterator];
+  var hasOwn = ObjectCtor.prototype.hasOwnProperty;
   var stringProto = String.prototype;
   var ArrayCtor = Array;
   var iteratorSymbol = Symbol.iterator;
   var speciesSymbol = Symbol.species;
   var spreadableSymbol = Symbol.isConcatSpreadable;
   var asyncIteratorSymbol = Symbol.asyncIterator;
+  var iteratorProto = getPrototypeOf(getPrototypeOf([][iteratorSymbol]()));
   var MAX_SAFE_INTEGER = 9007199254740991;
   var limited = memoryLimit > 0 && typeof track === 'function';
   var BYTES = ${ARRAY_ELEMENT_BYTES};
@@ -506,6 +564,87 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     if (limited && characters * 2 + pending > memoryLimit) refuse(label, characters * 2);
   }
 
+  // An iterator is asked for its items by built-ins, spreads and patterns that make one list of them,
+  // and only it knows how many there are: it is given to them as one that counts each item before
+  // it is handed over. The iterator is asked for once, and each step is read once.
+  function countedSteps(iterator, another) {
+    if (!isObject(iterator)) throw new TypeErrorCtor('Result of the Symbol.iterator method is not an object');
+    var next = iterator.next;
+    return objectCreate(iteratorProto, {
+      next: { value: function () {
+        var step = apply(next, iterator, []);
+        if (!isObject(step)) throw new TypeErrorCtor('Iterator result is not an object');
+        if (step.done) return { done: true, value: undefined };
+        another();
+        return { done: false, value: step.value };
+      } },
+      return: { value: function (value) {
+        var close = iterator.return;
+        return typeof close === 'function' ? apply(close, iterator, [value]) : { done: true, value: value };
+      } }
+    });
+  }
+
+  /**
+   * What stands for a source that is not a plain list (see \`isPlainList\`): its Symbol.iterator, read
+   * once, and each of its items counted. An array of a class yields what it has: \`known\` is told its size.
+   */
+  function countedItems(source, another, known) {
+    var iterate = source === null || source === undefined ? undefined : source[iteratorSymbol];
+    if (typeof iterate !== 'function') {
+      throw new TypeErrorCtor((isObject(source) ? typeof source : StringCtor(source)) + ' is not iterable');
+    }
+    var hasItsItems = iterate === arrayItems && ownArray(source);
+    if (hasItsItems) known(source.length);
+    var counted = {};
+    counted[iteratorSymbol] = { value: function () {
+      var iterator = apply(iterate, source, []);
+      return hasItsItems ? iterator : countedSteps(iterator, another);
+    } };
+    return objectCreate(null, counted);
+  }
+
+  /** Counts up to the slots of one list */
+  function oneList(label) {
+    var count = 0;
+    return function () { checkLength(++count, label); };
+  }
+
+  /**
+   * Whether the engine is given a source as it is: a text (at most as many items as it has characters),
+   * and an array that has its Symbol.iterator from Array.prototype. (A list of the membrane states no
+   * prototype.) Its size is known before it is spread.
+   */
+  function isPlainList(source) {
+    if (typeof source === 'string') return true;
+    if (!ownArray(source) || apply(hasOwn, source, [iteratorSymbol])) return false;
+    var proto = getPrototypeOf(source);
+    return proto === null || (proto === arrayProto && proto[iteratorSymbol] === arrayItems);
+  }
+
+  /** A source whose items become one list: one of a size that was checked, or what counts its items. */
+  function collected(source, label) {
+    if (!limited) return source;
+    if (!isPlainList(source)) return countedItems(source, oneList(label), function (length) { checkLength(length, label); });
+    checkLength(source.length, label);
+    return source;
+  }
+
+  /**
+   * The arguments \`apply\` is given (CreateListFromArrayLike): a list as it is, and anything else
+   * read once into one, of the length it states. What is not an object the built-in answers for.
+   */
+  function argumentList(given, label) {
+    if (!limited || !isObject(given)) return given;
+    if (ownArray(given)) {
+      checkLength(given.length, label);
+      return given;
+    }
+    var length = toLength(given.length);
+    checkLength(length, label);
+    return snapshot(given, length, false);
+  }
+
   function patch(holder, name, make) {
     var original = holder[name];
     if (typeof original !== 'function') return;
@@ -522,9 +661,21 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     }
   }
 
+  /** Before Object.entries: see where it is patched */
+  var checkEntries = function () {};
+
+  // What Symbol.iterator of an iterator helper is, and the functions the membrane answers with for one
+  // of another realm (see onHelper)
+  var helperItems;
+  var foreignHelperItems = new WeakSet();
+  var addTo = WeakSet.prototype.add;
+  var isIn = WeakSet.prototype.has;
+
   // The method \`name\` of this realm on \`copy\`, a copy of \`list\` (see onCopy). \`ofCopy\` holds
   // the methods it runs, taken once the patches are in place.
   var ofCopy = objectCreate(null);
+  // The same for the methods of a text (see onText)
+  var ofText = objectCreate(null);
   function applied(name, copy, given, list, fillNext) {
     if (name === 'toArray') {
       charge(copy.length);
@@ -832,7 +983,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
 
     // toArray, of every iterator (the built-in ones, the helpers, generators): what the iterator
     // yields is new, and is counted as it comes. How many items there are only the iterator knows.
-    patch(getPrototypeOf(getPrototypeOf([][iteratorSymbol]())), 'toArray', function (original) {
+    patch(iteratorProto, 'toArray', function (original) {
       return function toArray() {
         if (!isObject(this)) return apply(original, this, arguments);
         // (The iterator is the one it is called on, whatever its Symbol.iterator answers)
@@ -868,6 +1019,13 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         return false;
       }
     }
+    var keysOf = ObjectCtor.keys;
+    // Object.entries makes a pair for each member: two slots, and the one that holds the pair
+    checkEntries = function (value) {
+      if (!isObject(value) || isScriptProxy(value)) return;
+      if ((isArray(value) ? value.length : ownKeys(value).length) * 3 * BYTES <= memoryLimit) return;
+      checkLength(apply(keysOf, ObjectCtor, [value]).length * 3, 'Object.entries');
+    };
     var listing = ['keys', 'values', 'entries', 'getOwnPropertyNames'];
     for (var o = 0; o < listing.length; o++) {
       (function (name) {
@@ -876,6 +1034,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
           return function (value) {
             // (The names of a text include its length)
             if (typeof value === 'string') makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), label);
+            else if (name === 'entries') checkEntries(value);
             var list = apply(original, this, arguments);
             if (typeof value !== 'string' && list.length > 0 && standsForText(value, list[0])) makes(list.length, label);
             return list;
@@ -1039,6 +1198,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // built-in, which the results of the built-ins are made with, unless \`setConstructor\` is set.
     patch(ArrayCtor, 'of', function (original) {
       return function of() {
+        // (A list of its arguments, like Array(a, b) and a short literal: bounded, not charged)
+        checkLength(arguments.length, 'Array.of');
         return apply(original, this === guardedArray ? ArrayCtor : this, arguments);
       };
     });
@@ -1588,6 +1749,179 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         });
       })(converting[c]);
     }
+
+    // What an iterator helper yields depends on its callbacks: whatever collects its items asks for them
+    // here. (A for...of holds one at a time, see \`oneByOne\`.)
+    if (typeof iteratorProto.map === 'function') {
+      var helperProto = getPrototypeOf(apply(iteratorProto.map, [][iteratorSymbol](), [function () {}]));
+      helperItems = { [iteratorSymbol]() { return countedSteps(this, oneList('Iterator')); } }[iteratorSymbol];
+      defineProperty(helperProto, iteratorSymbol, { value: helperItems, writable: true, enumerable: false, configurable: true });
+    }
+
+    // JSON.parse: the slots of all lists of a text together are bounded like those of one list, and
+    // counted before the text is parsed. A text is read for that only where it is long enough.
+    function occurrences(text, character) {
+      var count = 0;
+      for (var at = apply(stringIndexOf, text, [character]); at !== -1; at = apply(stringIndexOf, text, [character, at + 1])) count++;
+      return count;
+    }
+    function endOfText(text, start) {
+      for (var end = start; ; ) {
+        end = apply(stringIndexOf, text, ['"', end + 1]);
+        if (end === -1) return text.length;
+        var escapes = 0;
+        while (text[end - 1 - escapes] === '\\\\') escapes++;
+        if (escapes % 2 === 0) return end;
+      }
+    }
+    function checkListsIn(text) {
+      // Each slot but the first of a list has a comma before it
+      if ((occurrences(text, ',') + occurrences(text, '[')) * BYTES <= memoryLimit) return;
+      var inList = [];
+      var depth = 0;
+      var slots = 0;
+      for (var i = 0; i < text.length; i++) {
+        var character = text[i];
+        if (character === '"') i = endOfText(text, i);
+        else if (character === '{') inList[++depth] = false;
+        else if (character === ']' || character === '}') depth--;
+        else if (character === '[' || (character === ',' && inList[depth] === true)) {
+          if (character === '[') inList[++depth] = true;
+          checkLength(++slots, 'JSON.parse');
+        }
+      }
+    }
+    patch(JSON, 'parse', function (original) {
+      return function parse(text, reviver) {
+        var source = toText(text);
+        // (A slot takes two characters, itself and its comma)
+        if (source.length * (BYTES / 2) > memoryLimit) checkListsIn(source);
+        return apply(original, JSON, [source, reviver]);
+      };
+    });
+
+    // Promise.all and the functions like it keep something for every item of their source, which is one
+    // list like the arguments of a call. They answer every failure with a promise that is rejected, so
+    // the source is read when they read it: its Symbol.iterator once, and what that answers is theirs to
+    // judge.
+    var together = PromiseCtor === undefined ? [] : ['all', 'allSettled', 'any', 'race'];
+    for (var w = 0; w < together.length; w++) {
+      (function (name) {
+        var label = 'Promise.' + name;
+        patch(PromiseCtor, name, function (original) {
+          return { method(items) {
+            if (isPlainList(items)) checkLength(items.length, label);
+            else if (isObject(items)) {
+              var counted = {};
+              counted[iteratorSymbol] = { get: function () {
+                var iterate = items[iteratorSymbol];
+                if (typeof iterate !== 'function') return iterate;
+                return function () { return countedSteps(apply(iterate, items, []), oneList(label)); };
+              } };
+              return apply(original, this, [objectCreate(null, counted)]);
+            }
+            return apply(original, this, [items]);
+          } }.method;
+        });
+      })(together[w]);
+    }
+
+    // BigInt.asUintN makes a BigInt of as many bits as it is told out of a negative one: held to the size
+    // of the operators below. (asIntN never makes a longer one. Of a number of bits that no BigInt has it
+    // answers with the value itself, converted: once, here.)
+    if (BigIntCtor !== undefined) {
+      var asIntN = BigIntCtor.asIntN;
+      patch(BigIntCtor, 'asUintN', function (original) {
+        return { method(bits, value) {
+          var wanted = toInteger(bits);
+          if (!(wanted > MAX_BITS && wanted <= MAX_SAFE_INTEGER)) return apply(original, this, [wanted, value]);
+          var operand = apply(asIntN, BigIntCtor, [MAX_SAFE_INTEGER, value]);
+          if (operand < 0n) tooLarge();
+          return apply(original, this, [wanted, operand]);
+        } }.method;
+      });
+    }
+
+    // apply reads its list of arguments by the length it states (and so do the functions of the Reflect a
+    // script has, see ./realm-safe-reflect)
+    patch(Function.prototype, 'apply', function (original) {
+      // (Written as a member: like the built-in it has no prototype)
+      return { apply(self, given) {
+        return apply(original, this, [self, typeof this === 'function' ? argumentList(given, 'Function.apply') : given]);
+      } }.apply;
+    });
+
+    var growingTexts = ${JSON.stringify(GROWING_TEXT_METHODS)};
+    for (var t = 0; t < growingTexts.length; t++) ofText[growingTexts[t]] = stringProto[growingTexts[t]];
+  }
+
+  // \`*\`, \`**\`, \`<<\` and \`>>\` can make a BigInt far longer than their operands, and are compiled
+  // to these functions. A value is held to the size the interpreter holds it to: by its operands
+  // where they say that it is larger, otherwise when it is there.
+  var MAX_BITS = ${MAX_BIGINT_BITS};
+  var bigToString = BigIntCtor !== undefined ? BigIntCtor.prototype.toString : undefined;
+
+  function tooLarge() {
+    throw new RangeErrorCtor('A BigInt cannot be larger than ' + MAX_BITS + ' bits');
+  }
+  function fitsWord(value) {
+    return value < 18446744073709551616n && value > -18446744073709551616n;
+  }
+  /** The bits of a BigInt, without its sign. */
+  function bitsOf(value) {
+    // Hexadecimal is the one form the engine writes in time proportional to the size
+    var digits = apply(bigToString, value < 0n ? -value : value, [16]);
+    var first = digits[0];
+    return (digits.length - 1) * 4 + (first === '0' ? 0 : first === '1' ? 1 : first < '4' ? 2 : first < '8' ? 3 : 4);
+  }
+  function measured(value) {
+    if (!fitsWord(value) && bitsOf(value) > MAX_BITS) tooLarge();
+    return value;
+  }
+  /** ToNumeric, for what is neither a number nor a BigInt: read once, before the operator is applied */
+  function toNumeric(value) {
+    return typeof value === 'number' || typeof value === 'bigint' ? value : -(-value);
+  }
+  /** Whether a result can be too large at all. (Two kinds in one operation are refused by the operator.) */
+  function lengthens(left, right) {
+    return limited && typeof left === 'bigint' && typeof right === 'bigint' && left !== 0n;
+  }
+  function times(left, right) {
+    if (typeof left === 'number' && typeof right === 'number') return left * right;
+    left = toNumeric(left);
+    right = toNumeric(right);
+    if (!lengthens(left, right) || (fitsWord(left) && fitsWord(right))) return left * right;
+    // (A product is at most one bit shorter than its factors together)
+    if (bitsOf(left) + bitsOf(right) - 1 > MAX_BITS) tooLarge();
+    return measured(left * right);
+  }
+  function power(left, right) {
+    if (typeof left === 'number' && typeof right === 'number') return left ** right;
+    left = toNumeric(left);
+    right = toNumeric(right);
+    if (!lengthens(left, right) || right <= 1n) return left ** right;
+    // (A power has at least (bits - 1) * exponent + 1 bits)
+    var bits = bitsOf(left);
+    if (bits > 1 && (bits - 1) * NumberCtor(right) + 1 > MAX_BITS) tooLarge();
+    return measured(left ** right);
+  }
+  function checkShift(left, count) {
+    if (count > 0 && bitsOf(left) + count > MAX_BITS) tooLarge();
+  }
+  function shiftLeft(left, right) {
+    if (typeof left === 'number' && typeof right === 'number') return left << right;
+    left = toNumeric(left);
+    right = toNumeric(right);
+    if (lengthens(left, right)) checkShift(left, NumberCtor(right));
+    return left << right;
+  }
+  function shiftRight(left, right) {
+    if (typeof left === 'number' && typeof right === 'number') return left >> right;
+    left = toNumeric(left);
+    right = toNumeric(right);
+    // (To the right by a negative count is to the left)
+    if (lengthens(left, right)) checkShift(left, -NumberCtor(right));
+    return left >> right;
   }
 
   // An array literal with spreads: [a, ...b, ...c] is compiled to
@@ -1608,61 +1942,49 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
   }
 
   function spread(source) {
+    if (!limited) return source;
     var frame = frames.length > 0 ? frames[frames.length - 1] : null;
-    if (ownArray(source) || typeof source === 'string') {
-      // An array, or a text (which yields at most as many items as it has characters): its
-      // size is known before it is spread
-      var length = source.length;
-      checkLength(length, 'Array spread');
-      if (frame) {
-        frame.total += length;
-        if (typeof source !== 'string' && length > frame.largest) frame.largest = length;
-        checkLength(frame.total, 'Array spread');
-      }
+    if (typeof source === 'string') {
+      hasItems(frame, source.length, false);
       return source;
     }
-    if (!limited || source === null || source === undefined) return source;
+    if (isPlainList(source)) {
+      hasItems(frame, source.length, true);
+      return source;
+    }
     // Anything else that is iterated yields as many items as it likes: it is spread through an
     // iterator that counts them as they come, so the literal is stopped at the limit and not
-    // measured when it exists. The iterator is asked for once, and each step is read once.
-    var iterate = source[iteratorSymbol];
-    if (typeof iterate !== 'function') return source;
-    var counted = {};
-    counted[iteratorSymbol] = {
-      value: function () {
-        var iterator = apply(iterate, source, []);
-        if (!isObject(iterator)) throw new TypeErrorCtor('Result of the Symbol.iterator method is not an object');
-        var next = iterator.next;
-        return {
-          next: function () {
-            var step = apply(next, iterator, []);
-            if (!isObject(step)) throw new TypeErrorCtor('Iterator result is not an object');
-            if (step.done) return { done: true, value: undefined };
-            if (frame) {
-              frame.total += 1;
-              checkLength(frame.total, 'Array spread');
-            }
-            return { done: false, value: step.value };
-          },
-          return: function (value) {
-            var close = iterator.return;
-            return typeof close === 'function' ? apply(close, iterator, [value]) : { done: true, value: value };
-          }
-        };
+    // measured when it exists.
+    return countedItems(source, function () {
+      if (!frame) return;
+      frame.total += 1;
+      checkLength(frame.total, 'Array spread');
+    }, function (length) { hasItems(frame, length, true); });
+  }
+
+  /** Counts a source of a known size in the frame of its literal. */
+  function hasItems(frame, length, isList) {
+    checkLength(length, 'Array spread');
+    if (!frame) return;
+    frame.total += length;
+    if (isList && length > frame.largest) frame.largest = length;
+    checkLength(frame.total, 'Array spread');
+  }
+
+  /** Closes the frame of a literal, and the ones left above it; answers with its largest source. */
+  function closeFrame(id) {
+    for (var i = id === 0 ? -1 : frames.length - 1; i >= 0; i--) {
+      if (frames[i].id === id) {
+        var largest = frames[i].largest;
+        frames.length = i;
+        return largest;
       }
-    };
-    return objectCreate(null, counted);
+    }
+    return 0;
   }
 
   function arrayFinish(id, array) {
-    var largest = 0;
-    for (var i = id === 0 ? -1 : frames.length - 1; i >= 0; i--) {
-      if (frames[i].id === id) {
-        largest = frames[i].largest;
-        frames.length = i;
-        break;
-      }
-    }
+    var largest = closeFrame(id);
     if (isArray(array)) {
       checkLength(array.length, id === 0 ? 'Array literal' : 'Array spread');
       charge(array.length - largest);
@@ -1670,9 +1992,37 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     return array;
   }
 
-  var helpers = [[${JSON.stringify(ARRAY_START_FN)}, arrayStart], [${JSON.stringify(ARRAY_SPREAD_FN)}, spread], [${JSON.stringify(
-    ARRAY_FINISH_FN,
-  )}, arrayFinish], [${JSON.stringify(ARRAY_SET_FN)}, guardedSet], [${JSON.stringify(ARRAY_SLOT_FN)}, slot]];
+  // A call that spreads: f(a, ...b) is compiled to f(a, ...__safe_args(b)), and one with more than one
+  // source, or with arguments after it, to
+  //   f(...__safe_argList(__safe_arrayStart(), [a, ...__safe_spread(b), ...__safe_spread(c)]))
+  // The list of arguments is bounded like any other. It is gone with the call, so it is not charged.
+  function callSpread(source) {
+    return collected(source, 'Argument spread');
+  }
+  function callList(id, list) {
+    closeFrame(id);
+    checkLength(list.length, 'Argument spread');
+    return list;
+  }
+  /** What a pattern with a rest element, [a, ...rest], is given. */
+  function restSource(source) {
+    return collected(source, 'Rest element');
+  }
+
+  var helpers = ${helperTable([
+    [ARRAY_START_FN, 'arrayStart'],
+    [ARRAY_SPREAD_FN, 'spread'],
+    [ARRAY_FINISH_FN, 'arrayFinish'],
+    [ARRAY_SET_FN, 'guardedSet'],
+    [ARRAY_SLOT_FN, 'slot'],
+    [CALL_SPREAD_FN, 'callSpread'],
+    [CALL_LIST_FN, 'callList'],
+    [REST_SOURCE_FN, 'restSource'],
+    ['__safe_times', 'times'],
+    ['__safe_power', 'power'],
+    ['__safe_shiftLeft', 'shiftLeft'],
+    ['__safe_shiftRight', 'shiftRight'],
+  ])};
   for (var h = 0; h < helpers.length; h++) {
     defineProperty(globalThis, helpers[h][0], {
       value: helpers[h][1],
@@ -1680,6 +2030,14 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       configurable: false,
       enumerable: false
     });
+  }
+
+  /** A method for the membrane to hand out. (Written as a member: like the built-in it stands for it is no constructor) */
+  function methodOf(name, arity, run) {
+    var method = { method() { return run(arguments); } }.method;
+    defineProperty(method, 'name', { value: name, configurable: true });
+    defineProperty(method, 'length', { value: arity, configurable: true });
+    return method;
   }
 
   // For the host: the charge of what is pending at the end of a run, and the note that the tracker refused an allocation
@@ -1696,26 +2054,72 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // For the membrane, which knows the lists of another realm. With a limit, \`onCopy\` answers for
     // a method that makes a longer list or a text: this realm's method of the name, on a copy of
     // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
-    // is called; for flatMap one item, and \`fillNext\` the next one from an index on.
-    onCopy: !limited ? null : function (name, arity, list, fill, fillNext) {
-      // (Written as a member: like the built-in it stands for it is no constructor)
-      var method = { method() {
+    // is called; for flatMap one item, and \`fillNext\` the next one from an index on. \`handOver\`,
+    // if given, answers with the list the script gets for the one that was made.
+    onCopy: !limited ? null : function (name, arity, list, fill, fillNext, handOver) {
+      return methodOf(name, arity, function (given) {
         var copy = [];
         fill(copy, 0);
-        return applied(name, copy, arguments, list, fillNext);
-      } }.method;
-      defineProperty(method, 'name', { value: name, configurable: true });
-      defineProperty(method, 'length', { value: arity, configurable: true });
-      return method;
+        var made = applied(name, copy, given, list, fillNext);
+        return handOver && isObject(made) ? handOver(made) : made;
+      });
     },
+    // The same for a String object of the host: this realm's method of the name, on its text
+    onText: !limited ? null : function (name, arity, text) {
+      return methodOf(name, arity, function (given) { return apply(ofText[name], text, given); });
+    },
+    // \`union\` and \`symmetricDifference\` of a Set of the host, \`set\` as the script holds it: \`method\`, given
+    // a stand-in for the other set. That is asked for what the method reads (its size, \`has\` and \`keys\`)
+    // when the method reads it, and each of its keys is counted as one more of the set that is made.
+    onSet: !limited ? null : function (name, arity, set, method) {
+      return methodOf(name, arity, function (given) {
+        var other = given[0];
+        if (!isObject(other)) return apply(method, undefined, [other]);
+        var count = set.size;
+        var another = function () { checkLength(++count, 'Set.' + name); };
+        return apply(method, undefined, [objectCreate(null, {
+          size: { get: function () { return other.size; } },
+          has: { get: function () {
+            var has = other.has;
+            return typeof has !== 'function' ? has : function (value) { return apply(has, other, [value]); };
+          } },
+          keys: { get: function () {
+            var keys = other.keys;
+            return typeof keys !== 'function' ? keys : function () { return countedSteps(apply(keys, other, []), another); };
+          } }
+        })]);
+      });
+    },
+    // And Symbol.iterator of an iterator helper of another realm, \`helper\` as the script holds it
+    onHelper: !limited ? null : function (helper) {
+      var items = methodOf('[Symbol.iterator]', 0, function () { return countedSteps(helper, oneList('Iterator')); });
+      apply(addTo, foreignHelperItems, [items]);
+      return items;
+    },
+    // \`apply\` of a function of another realm, \`callee\` as the script holds it
+    onApply: !limited ? null : function (callee) {
+      return methodOf('apply', 2, function (given) { return apply(callee, given[0], argumentList(given[1], 'Function.apply')); });
+    },
+    // What a for...of goes through. It holds one item at a time, so an iterator helper is asked for
+    // them directly, and may have more than a list
+    oneByOne: function (iterable) {
+      if (!limited || !isObject(iterable) || isArray(iterable)) return iterable;
+      var iterate = iterable[iteratorSymbol];
+      if (typeof iterate !== 'function') return iterable;
+      var items = {};
+      items[iteratorSymbol] = { value: function () {
+        return iterate === helperItems || apply(isIn, foreignHelperItems, [iterate]) ? iterable : apply(iterate, iterable, []);
+      } };
+      return objectCreate(null, items);
+    },
+    argumentList: argumentList,
+    checkEntries: checkEntries,
     // What was added to such a list, what a method of the host made of one of its own, and each
     // item an iterator of another realm yields
     charge: charge,
-    chargeText: function (characters) {
-      if (limited) chargeBytes(characters * 2);
-    },
     makes: makes,
-    anotherItem: anotherItem
+    anotherItem: anotherItem,
+    mostSlots: limited ? Math.floor(memoryLimit / BYTES) : MAX_SAFE_INTEGER
   };
 })(${numericLiteral('memoryLimit', memoryLimit)}, ${booleanLiteral('setConstructor', setConstructor)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
 `.trim();

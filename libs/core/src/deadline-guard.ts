@@ -22,8 +22,8 @@
  * no-op, so the transformed code runs unchanged there.
  *
  * Applied AFTER validation, like the computed-key guard, so the static rules see the script as
- * written and never the injected helper. The `__ag_` prefix is reserved: a script cannot declare,
- * shadow or assign `__ag_tick`.
+ * written and never the injected helper. `__ag_tick` is a constant of the program, and a script that
+ * declares the name itself does not run (see ./runtime-names).
  *
  * What this does not bound: a single built-in call that does all its work natively (the memory
  * limits bound those), and a script run with `transform: false`.

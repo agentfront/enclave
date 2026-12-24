@@ -57,6 +57,13 @@ export class MemoryLimitError extends Error {
   }
 }
 
+/**
+ * The largest BigInt a script may hold, in bits (about 315,000 decimal digits). The engine
+ * allows a thousand times that for one value, and its arithmetic on such values runs for
+ * seconds in one step; at this size no single operation takes more than a few hundredths of one.
+ */
+export const MAX_BIGINT_BITS = 2 ** 20;
+
 /** Bytes a new entry of a script's Set or Map is charged: a key and a value or a link. */
 export const COLLECTION_ENTRY_BYTES = 16;
 
@@ -346,10 +353,31 @@ export class MemoryTracker {
 export interface RealmAccounting {
   chargePending: () => void;
   noteRefusal: (count: number) => void;
-  /** Charges slots, for a list that a method of another realm made */
-  charge: (slots: number) => void;
-  /** The same for the characters of a text */
-  chargeText: (characters: number) => void;
+  /** Refuses an item of a list, by how many there are with it, before it is added */
+  anotherItem: (count: number) => void;
+  /** The slots of the longest list the limit holds */
+  mostSlots: number;
+  /**
+   * The realm's own method of a name, for a list, a text, a set, an iterator helper or a function of another
+   * realm; null without a memory limit. See the end of `realmArrayAccountingSource` in ./realm-memory.
+   */
+  onCopy:
+    | ((
+        name: string,
+        arity: number,
+        list: unknown,
+        fill: unknown,
+        fillNext: unknown,
+        handOver?: unknown,
+      ) => (...args: unknown[]) => unknown)
+    | null;
+  onText: ((name: string, arity: number, text: unknown) => (...args: unknown[]) => unknown) | null;
+  onSet: ((name: string, arity: number, set: unknown, method: unknown) => (...args: unknown[]) => unknown) | null;
+  onHelper: ((helper: unknown) => () => unknown) | null;
+  /** The list of arguments that is given to `apply`, within what the limit holds */
+  argumentList: (given: unknown, label: string) => unknown;
+  /** What a `for...of` over a value goes through */
+  oneByOne: (iterable: unknown) => unknown;
 }
 
 function isRealmAccounting(value: unknown): value is RealmAccounting {

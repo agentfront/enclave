@@ -48,3 +48,6 @@ export {
   type ArrayWriteGuardOptions,
   type ArrayWriteGuardResult,
 } from './array-write-guard.transform';
+
+// Operations whose result can be far larger than their operands, handed to the runtime that accounts for memory
+export { transformLargeResults, type LargeResultsTransformResult } from './large-results.transform';

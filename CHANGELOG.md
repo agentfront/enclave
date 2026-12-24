@@ -29,6 +29,8 @@ For detailed changes to individual packages, see their respective changelogs:
 - `@enclave-vm/core`: with a `memoryLimit` and `validate: false`, or the preset `standard` or `permissive`, some array methods are slower in the whole thread once a script has run: see "Memory Tracking" in the configuration docs.
 - `@enclave-vm/core`: both VMs decide by one rule whether a value is the script's, the runtime's or the host's. A callback on a value from `globals` gets the `thisArg` the script passed, and the handler of a tool call gets its arguments as JSON data, with either tool bridge. `libs/core/CHANGELOG.md` lists what a host may notice.
 - `@enclave-vm/ast` and `@enclave-vm/core`: a script can write a `for` loop without braces as the body of an `if`, an `else` or another loop, and in a `case` of a `switch`. It is counted against `maxIterations` like any other loop.
+- `@enclave-vm/core`: with a `memoryLimit`, the VM adapters check what a single step makes before it is made, and a step that is larger than the whole limit fails with `MEMORY_LIMIT_EXCEEDED`: a list spread into a call, the rest of a pattern in a declaration or an assignment statement, a list in a text given to `JSON.parse`, the items given to `Promise.all`, the pairs of `Object.entries`. With the default of 1 MB that is more than 131,072 items, or 43,690 members. A BigInt has at most 1,048,576 bits. "Memory Tracking" in the configuration docs has the list.
+- `@enclave-vm/core`: a value in `globals` may have a name the runtime uses for a function of its own (`set`, `concat`, `times`), in the double VM and in a worker too. A script that declares such a function under its full name (`__safe_concat`, `__ag_tick`) fails with `SECURITY_VIOLATION`.
 
 ## [2.21.0] - 2026-11-24
 
