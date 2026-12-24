@@ -166,9 +166,11 @@ export {
   guardArrayWrites,
   ARRAY_WRITE_SET_FN,
   ARRAY_WRITE_SLOT_FN,
+  // Operations that can make far more than they are given
+  transformLargeResults,
 } from './transforms';
 
-export type { ArrayWriteGuardOptions, ArrayWriteGuardResult } from './transforms';
+export type { ArrayWriteGuardOptions, ArrayWriteGuardResult, LargeResultsTransformResult } from './transforms';
 
 export type {
   StringExtractionConfig,

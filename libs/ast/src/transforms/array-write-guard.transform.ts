@@ -37,6 +37,8 @@
 import * as walk from 'acorn-walk';
 import type * as acorn from 'acorn';
 
+import { bindRuntimeFunctions } from './runtime-bindings';
+
 /** Name of the runtime function `X[K] = V` is rewritten to. Reserved prefix: a script cannot name it. */
 export const ARRAY_WRITE_SET_FN = '__safe_set';
 
@@ -205,28 +207,11 @@ export function guardArrayWrites(ast: acorn.Node, options?: ArrayWriteGuardOptio
   );
 
   // const __ag_arraySet = __safe_set, __ag_arraySlot = __safe_slot;
-  const program = ast as Node;
-  if (guardedCount > 0 && program.type === 'Program' && Array.isArray(program.body)) {
-    const bind = (local: string, runtime: string): Node => ({
-      type: 'VariableDeclarator',
-      id: { type: 'Identifier', name: local },
-      init: { type: 'Identifier', name: runtime },
-    });
-    // After the directive prologue: a statement in front of `'use strict'` would make it an
-    // ordinary expression, and the program would no longer be strict
-    let at = 0;
-    while (
-      at < program.body.length &&
-      program.body[at]?.type === 'ExpressionStatement' &&
-      typeof program.body[at].directive === 'string'
-    ) {
-      at++;
-    }
-    program.body.splice(at, 0, {
-      type: 'VariableDeclaration',
-      kind: 'const',
-      declarations: [bind(LOCAL_SET_FN, ARRAY_WRITE_SET_FN), bind(LOCAL_SLOT_FN, ARRAY_WRITE_SLOT_FN)],
-    });
+  if (guardedCount > 0) {
+    bindRuntimeFunctions(ast, [
+      [LOCAL_SET_FN, ARRAY_WRITE_SET_FN],
+      [LOCAL_SLOT_FN, ARRAY_WRITE_SLOT_FN],
+    ]);
   }
 
   return { guardedCount };

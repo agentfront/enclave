@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`transformLargeResults(ast)`** hands the operations that can make far more than they are given to the runtime: the lists spread into a call, the source of a rest element in a declaration or an assignment statement, and `*`, `**`, `<<`, `>>` where both operands can be a BigInt. `@enclave-vm/core` uses it when `memoryLimit` is set.
+
 ### Fixed
 
 - **`analyzeForReDoS` finds adjacent quantifiers that can match the same character** (`overlapping_quantifiers`, at the level `polynomial`). `^Bearer\s+(.+)$` scored 0, yet `\s+` and `.+` both take a tab: a long run of tabs that fails at the end is split between them in every possible way, and the match takes quadratic time (15.6 s at 200,000 tabs). A pattern is reported where two unbounded quantifiers (`+`, `*`, `{n,}`, lazy or not) follow each other with only optional items between them, or required items that both can match, and their character sets share a character: `\s*.*`, `[^<(]+?\s*`, `(a|b)+.+`, `\w+_\w+`. `\s+\S+`, `[ \t]+(\S.*)`, `\d+-\d+` and `[a-z]+[0-9]+` pass. The character sets are worked out from the pattern (literals, `.`, `\s` `\d` `\w` and their negations, classes with ranges and negation, groups and alternatives). The analysis reads the whole pattern in linear time (a 100,000-character pattern in a few milliseconds), and adds no dependency to `@enclave-vm/ast/redos`.
@@ -19,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The step budget of a computed key.** With the STRICT, SECURE or STANDARD preset used alone, a key that takes many steps to follow reaches the budget earlier and is reported as `STATIC_KEY_UNRESOLVED`: a constant table of about 3,000 entries that is read more than about a thousand times, or a key that is joined in a loop from seven or more different constants. The AgentScript preset, which `Enclave` uses by default, accepts both.
 - **`+=` that is rewritten to a function** (`transformConcatenation`, `guardComputedMemberKeys`): the object and the key of its target are evaluated once, and the key is guarded once, for its read and its write.
+- **Validating a script that reads many keys from a very large table takes longer.** Measured with a table of 60,000 words, a script of 500 KB: 0.2 s of CPU time where the keys are read from the table or a copy, as before, and up to 3 s instead of 0.2 s where they are read from texts and objects that are made of it. The time grows with the script, and the pre-scanner's limit on its size (100 KB with the AgentScript preset) comes first.
+- **A counted loop needs no braces around it.** `transformAgentScript` accepts a `for`, `while` or `do...while` loop that is the whole body of an `if`, an `else` or another loop, one in a `case` of a `switch`, and one with a label. Its counter is declared right before it, in a block of its own where it needs one.
 
 ## [2.21.0] - 2026-11-24
 

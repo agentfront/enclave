@@ -60,6 +60,7 @@ import {
 } from './error-text';
 import type { PatternSource } from './error-text';
 import { Turns } from './turns';
+import { MAX_BIGINT_BITS } from '../memory-tracker';
 
 /**
  * Keys that must never be readable/writable — they bridge to host intrinsics.
@@ -222,13 +223,6 @@ const LONG_SEARCH_TEXT = 64;
 
 /** The most a built-in call that cannot be made in pieces may have to work through in the worst case */
 const MAX_CALL_WORK = 2 ** 33;
-
-/**
- * The largest BigInt a script may hold, in bits (about 315,000 decimal digits). The engine
- * allows a thousand times that for one value, and its arithmetic on such values runs for
- * seconds in one step; at this size no single operation takes more than a few hundredths of one.
- */
-export const MAX_BIGINT_BITS = 2 ** 20;
 
 /** The decimal digits of the largest BigInt, with a sign */
 const MAX_BIGINT_DIGITS = Math.ceil(MAX_BIGINT_BITS * Math.log10(2)) + 1;
