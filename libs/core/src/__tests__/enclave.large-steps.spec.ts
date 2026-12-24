@@ -384,6 +384,15 @@ describe('large steps', () => {
       },
     );
 
+    it('a text spread into a call gives an item for each character', async () => {
+      const result = await run(`return ((...all) => all.length)(...'\\u{1F600}'.repeat(4000));`, {
+        memoryLimit: 1 << 16,
+      });
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toBe(4000);
+    });
+
     it('without a memory limit the answers are the same', async () => {
       const result = await run(
         'const list = [4, 2]; const [a, ...b] = list; return [Math.max(...list, 9), a, b, 3n ** 4n === 81n];',

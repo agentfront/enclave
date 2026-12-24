@@ -185,6 +185,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
   var reflectGet = Reflect.get;
   var ownKeys = Reflect.ownKeys;
   var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var charCodeAt = String.prototype.charCodeAt;
   var getPrototypeOf = Object.getPrototypeOf;
   var ProxyCtor = typeof Proxy === 'function' ? Proxy : undefined;
   var PromiseCtor = typeof Promise === 'function' ? Promise : undefined;
@@ -569,7 +570,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
 
   // An iterator is asked for its items by built-ins, spreads and patterns that make one list of them,
   // and only it knows how many there are: it is given to them as one that counts each item before
-  // it is handed over. The iterator is asked for once, and each step is read once.
+  // it is handed over. The iterator is asked for once, and each step is read once. One item too many
+  // ends the iterator: whoever asks for the items does not close one that throws.
   function countedSteps(iterator, another) {
     if (!isObject(iterator)) throw new TypeErrorCtor('Result of the Symbol.iterator method is not an object');
     var next = iterator.next;
@@ -579,7 +581,15 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         if (!isObject(step)) throw new TypeErrorCtor('Iterator result is not an object');
         if (step.done) return { done: true, value: undefined };
         var value = step.value;
-        another(value);
+        try {
+          another(value);
+        } catch (refusal) {
+          try {
+            var close = iterator.return;
+            if (typeof close === 'function') apply(close, iterator, []);
+          } catch (e) { /* the refusal is the answer */ }
+          throw refusal;
+        }
         return { done: false, value: value };
       } },
       return: { value: function (value) {
@@ -633,6 +643,19 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     return proto === null || (proto === arrayProto && proto[iteratorSymbol] === arrayItems);
   }
 
+  /** Refuses a plain list that is too long after \`before\` others. A text has an item for each character, some of two units. */
+  function checkItems(source, label, before) {
+    var length = source.length;
+    if (typeof source === 'string' && (before + length) * BYTES + pending > memoryLimit) {
+      for (var i = source.length - 1; i > 0; i--) {
+        if ((apply(charCodeAt, source, [i]) & 0xfc00) !== 0xdc00 || (apply(charCodeAt, source, [i - 1]) & 0xfc00) !== 0xd800) continue;
+        length--;
+        i--;
+      }
+    }
+    checkLength(before + length, label);
+  }
+
   /** A source whose items become one list, after \`before\` others: one of a size that was checked, or what counts its items. */
   function collected(source, label, before) {
     if (!limited) return source;
@@ -640,7 +663,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     if (!isPlainList(source)) {
       return countedItems(source, oneList(label, others), function (length) { checkLength(others + length, label); });
     }
-    checkLength(others + source.length, label);
+    checkItems(source, label, others);
     return source;
   }
 
@@ -1042,11 +1065,23 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // Object.entries makes a pair for each member: two slots, and the one that holds the pair
     checkEntries = function (value) {
       if (typeof value === 'string') checkLength(value.length * 3, 'Object.entries');
-      if (!isObject(value) || isScriptProxy(value)) return;
+      if (!isObject(value)) return;
       // (An array can have members beside its items)
       if (!(isArray(value) && value.length * 3 * BYTES > memoryLimit) && ownKeys(value).length * 3 * BYTES <= memoryLimit) return;
       checkLength(apply(keysOf, ObjectCtor, [value]).length * 3, 'Object.entries');
     };
+    function entriesOf(value, label) {
+      var keys = ownKeys(value);
+      var pairs = [];
+      for (var i = 0; i < keys.length; i++) {
+        if (typeof keys[i] !== 'string') continue;
+        var own = getOwnPropertyDescriptor(value, keys[i]);
+        if (own === undefined || !own.enumerable) continue;
+        checkLength((pairs.length + 1) * 3, label);
+        pairs[pairs.length] = [keys[i], value[keys[i]]];
+      }
+      return pairs;
+    }
     var listing = ['keys', 'values', 'entries', 'getOwnPropertyNames'];
     for (var o = 0; o < listing.length; o++) {
       (function (name) {
@@ -1054,7 +1089,11 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         patch(ObjectCtor, name, function (original) {
           return function (value) {
             // (The names of a text include its length)
-            if (name === 'entries') checkEntries(value);
+            if (name === 'entries') {
+              // (What a script's own proxy has is asked for once, so its pairs are made here)
+              if (isScriptProxy(value)) return entriesOf(value, label);
+              checkEntries(value);
+            }
             if (typeof value === 'string') makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), label);
             var list = apply(original, this, arguments);
             if (typeof value !== 'string' && list.length > 0 && standsForText(value, list[0])) makes(list.length, label);
@@ -1839,7 +1878,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
             var plain = isPlainList(items);
             if (plain) {
               try {
-                checkLength(items.length, label);
+                checkItems(items, label, 0);
               } catch (error) {
                 refusal = { error: error };
               }
