@@ -4443,7 +4443,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   ['keys', 'values', 'entries', 'getOwnPropertyNames'].forEach(function(name) {
     var list = Object[name];
     SafeObject[name] = { [name](value) {
-      if (name === 'entries') __ag_realmAccounting.checkEntries(value);
+      var pairs = name === 'entries' ? __ag_realmAccounting.checkEntries(value) : undefined;
+      if (pairs !== undefined) return pairs;
       if (typeof value === 'string' || textObjects.has(value) ||
           (value !== null && typeof value === 'object' && hostIsBoxedPrimitive !== null && hostIsBoxedPrimitive(value))) {
         // (The names of a text include its length)

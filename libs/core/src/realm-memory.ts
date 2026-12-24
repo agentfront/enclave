@@ -84,6 +84,7 @@
  * @packageDocumentation
  */
 
+import { REALM_TICK_FN } from './deadline-guard';
 import { booleanLiteral, numericLiteral } from './enclave-options';
 import { MAX_BIGINT_BITS } from './memory-tracker';
 
@@ -172,7 +173,7 @@ export const GROWING_TEXT_METHODS = [
  */
 export function realmArrayAccountingSource(memoryLimit: number, setConstructor = false): string {
   return `
-(function (memoryLimit, setConstructor, track) {
+(function (memoryLimit, setConstructor, track, tick) {
   'use strict';
   // Everything the patched functions use is taken now: none of it is looked up again on an
   // object a script can write to.
@@ -643,17 +644,21 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     return proto === null || (proto === arrayProto && proto[iteratorSymbol] === arrayItems);
   }
 
-  /** Refuses a plain list that is too long after \`before\` others. A text has an item for each character, some of two units. */
-  function checkItems(source, label, before) {
-    var length = source.length;
-    if (typeof source === 'string' && (before + length) * BYTES + pending > memoryLimit) {
-      for (var i = source.length - 1; i > 0; i--) {
-        if ((apply(charCodeAt, source, [i]) & 0xfc00) !== 0xdc00 || (apply(charCodeAt, source, [i - 1]) & 0xfc00) !== 0xd800) continue;
-        length--;
+  /**
+   * How many items a plain list has. A text has one for each character, some of two units: they are
+   * counted where its units would be too many after \`before\` others.
+   */
+  function itemsOf(source, before) {
+    var items = source.length;
+    if (typeof source !== 'string' || (before + items) * BYTES + pending <= memoryLimit) return items;
+    for (var i = items - 1; i > 0; i--) {
+      if (tick !== null && (i & 4095) === 0) tick();
+      if ((apply(charCodeAt, source, [i]) & 0xfc00) === 0xdc00 && (apply(charCodeAt, source, [i - 1]) & 0xfc00) === 0xd800) {
+        items--;
         i--;
       }
     }
-    checkLength(before + length, label);
+    return items;
   }
 
   /** A source whose items become one list, after \`before\` others: one of a size that was checked, or what counts its items. */
@@ -663,7 +668,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     if (!isPlainList(source)) {
       return countedItems(source, oneList(label, others), function (length) { checkLength(others + length, label); });
     }
-    checkItems(source, label, others);
+    checkLength(others + itemsOf(source, others), label);
     return source;
   }
 
@@ -698,7 +703,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     }
   }
 
-  /** Before Object.entries: see where it is patched */
+  /** Before Object.entries: see where it is patched. Answers with the pairs of a proxy that a script made. */
   var checkEntries = function () {};
 
   // What Symbol.iterator of an iterator helper is, and the functions the membrane answers with for one
@@ -1066,18 +1071,20 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     checkEntries = function (value) {
       if (typeof value === 'string') checkLength(value.length * 3, 'Object.entries');
       if (!isObject(value)) return;
+      // (What a script's own proxy has is asked for once, so its pairs are made here)
+      if (isScriptProxy(value)) return entriesOf(value);
       // (An array can have members beside its items)
       if (!(isArray(value) && value.length * 3 * BYTES > memoryLimit) && ownKeys(value).length * 3 * BYTES <= memoryLimit) return;
       checkLength(apply(keysOf, ObjectCtor, [value]).length * 3, 'Object.entries');
     };
-    function entriesOf(value, label) {
+    function entriesOf(value) {
       var keys = ownKeys(value);
       var pairs = [];
       for (var i = 0; i < keys.length; i++) {
         if (typeof keys[i] !== 'string') continue;
         var own = getOwnPropertyDescriptor(value, keys[i]);
         if (own === undefined || !own.enumerable) continue;
-        checkLength((pairs.length + 1) * 3, label);
+        checkLength((pairs.length + 1) * 3, 'Object.entries');
         pairs[pairs.length] = [keys[i], value[keys[i]]];
       }
       return pairs;
@@ -1089,11 +1096,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         patch(ObjectCtor, name, function (original) {
           return function (value) {
             // (The names of a text include its length)
-            if (name === 'entries') {
-              // (What a script's own proxy has is asked for once, so its pairs are made here)
-              if (isScriptProxy(value)) return entriesOf(value, label);
-              checkEntries(value);
-            }
+            var pairs = name === 'entries' ? checkEntries(value) : undefined;
+            if (pairs !== undefined) return pairs;
             if (typeof value === 'string') makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), label);
             var list = apply(original, this, arguments);
             if (typeof value !== 'string' && list.length > 0 && standsForText(value, list[0])) makes(list.length, label);
@@ -1878,7 +1882,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
             var plain = isPlainList(items);
             if (plain) {
               try {
-                checkItems(items, label, 0);
+                checkLength(itemsOf(items, 0), label);
               } catch (error) {
                 refusal = { error: error };
               }
@@ -2018,7 +2022,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     if (!limited) return source;
     var frame = frames.length > 0 ? frames[frames.length - 1] : null;
     if (typeof source === 'string') {
-      hasItems(frame, source.length, false);
+      hasItems(frame, itemsOf(source, frame ? frame.total : 0), false);
       return source;
     }
     if (isPlainList(source)) {
@@ -2240,6 +2244,6 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     anotherItem: anotherItem,
     mostSlots: limited ? Math.floor(memoryLimit / BYTES) : MAX_SAFE_INTEGER
   };
-})(${numericLiteral('memoryLimit', memoryLimit)}, ${booleanLiteral('setConstructor', setConstructor)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null);
+})(${numericLiteral('memoryLimit', memoryLimit)}, ${booleanLiteral('setConstructor', setConstructor)}, (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null, (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : null);
 `.trim();
 }
