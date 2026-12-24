@@ -460,8 +460,8 @@ export type ToolBridgeMode = 'string' | 'direct';
  * leaking host-realm objects (Errors, Promises, Functions) into the sandbox.
  *
  * SECURITY WARNING: `mode: 'direct'` disables the string bridge and passes
- * objects directly across realms. This is riskier and requires an explicit
- * acknowledgement.
+ * results directly across realms. This is riskier and requires an explicit
+ * acknowledgement. The handler receives the arguments as JSON data in both modes.
  */
 export interface ToolBridgeConfig {
   /**
@@ -1003,6 +1003,9 @@ export interface CreateEnclaveOptions extends EnclaveConfig {
    * - secure: High security with reasonable flexibility
    * - standard: Balanced security for most use cases
    * - permissive: Minimal restrictions for trusted code
+   *
+   * With `standard` or `permissive` and a `memoryLimit` (1 MB by default), some array methods are
+   * slower for every array of the thread once a script has run: see `validate`.
    *
    * @default 'agentscript'
    *

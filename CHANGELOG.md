@@ -27,6 +27,7 @@ For detailed changes to individual packages, see their respective changelogs:
 - `@enclave-vm/broker`: a successful answer with a JSON content type that is not JSON fails the call with `HTTP <status>: the answer is not valid JSON`. A specification that is not JSON has a fixed error text too.
 - `@enclave-vm/client`: a request that is answered with a redirect ends with `SESSION_ERROR`, also one from http to https. Set `baseUrl` to the address the server is reached at.
 - `@enclave-vm/core`: with a `memoryLimit` and `validate: false`, or the preset `standard` or `permissive`, some array methods are slower in the whole thread once a script has run: see "Memory Tracking" in the configuration docs.
+- `@enclave-vm/core`: both VMs decide by one rule whether a value is the script's, the runtime's or the host's. A callback on a value from `globals` gets the `thisArg` the script passed, and the handler of a tool call gets its arguments as JSON data, with either tool bridge. `libs/core/CHANGELOG.md` lists what a host may notice.
 
 ## [2.21.0] - 2026-11-24
 

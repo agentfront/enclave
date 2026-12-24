@@ -459,7 +459,12 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
   });
 
   describe('once the deadline has passed', () => {
-    const later = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 450));
+    // The answer comes after the deadline and within the grace period, which is as long as the timeout and
+    // starts at the deadline. Setting the sandbox up counts toward the timeout: on a slow machine it takes
+    // some hundred milliseconds, and the two runs share the thread.
+    const TIMEOUT = 1200;
+    const later = <T>(value: T): Promise<T> =>
+      new Promise((resolve) => setTimeout(() => resolve(value), TIMEOUT + 100));
 
     it.each([
       [
@@ -475,28 +480,32 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
       ],
       ['a further tool call is refused', `await callTool('slow', {}); return await callTool('slow', {});`, undefined],
       ['a further host function is refused', `await callTool('slow', {}); return report('q4');`, undefined],
-    ])('%s', async (_name, code, value) => {
-      const options = {
-        ...OPTIONS,
-        timeout: 300,
-        allowFunctionsInGlobals: true,
-        globals: { report: () => later([1, 2]) },
-        toolHandler: () => later([1, 2, 3]),
-      };
-      const reference = new Enclave(options);
-      const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
-      try {
-        const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
+    ])(
+      '%s',
+      async (_name, code, value) => {
+        const options = {
+          ...OPTIONS,
+          timeout: TIMEOUT,
+          allowFunctionsInGlobals: true,
+          globals: { report: () => later([1, 2]) },
+          toolHandler: () => later([1, 2, 3]),
+        };
+        const reference = new Enclave(options);
+        const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
+        try {
+          const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
 
-        expect(expected.success).toBe(value !== undefined);
-        expect(expected.value).toEqual(value);
-        expect(outcome(actual)).toEqual(outcome(expected));
-        expect(actual.error?.data).toEqual(expected.error?.data);
-      } finally {
-        reference.dispose();
-        interpreted.dispose();
-      }
-    });
+          expect(expected.success).toBe(value !== undefined);
+          expect(expected.value).toEqual(value);
+          expect(outcome(actual)).toEqual(outcome(expected));
+          expect(actual.error?.data).toEqual(expected.error?.data);
+        } finally {
+          reference.dispose();
+          interpreted.dispose();
+        }
+      },
+      30_000,
+    );
 
     it('a tool call that never ends is given up with the same message, as EXECUTION_TIMEOUT', async () => {
       const options = { ...OPTIONS, timeout: 300, toolHandler: () => new Promise(() => undefined) };

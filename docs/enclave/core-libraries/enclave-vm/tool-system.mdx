@@ -44,6 +44,8 @@ type ToolHandler = (
 
 The script's `callTool` options (below) are applied inside the sandbox and are not passed to the handler.
 
+The handler receives the arguments as JSON data, with either `toolBridge.mode`: a `Date` arrives as its ISO string, an object with a `toJSON()` method as what that returns, and functions are left out of objects and are `null` in arrays.
+
 ## Call Positions and Replay
 
 `call.callIndex` numbers the calls of a run from 0, in the order they reach the host. It is the `callIndex` the review hooks get for the same call, and the script cannot set or change it.
@@ -216,7 +218,7 @@ Every call into a function from `globals` goes through the enclave's gate: it is
 
 Arguments are copied into plain host data before the function runs, the way tool arguments are: it receives null-prototype objects, arrays, primitives and `Date`s, never a live script value, and a call that passes a function or a symbol is refused. The script's `this` is not passed.
 
-Values passed in `globals` are read-only inside the sandbox. A script cannot assign to them, add or delete properties, freeze them, or call a built-in method that changes its receiver (`push`, `sort`, `Map.prototype.set`, ...); an array returned by `map`, `filter` or `slice` is the script's own copy. To let scripts keep state, return it from a tool.
+Values passed in `globals` are read-only inside the sandbox. A script can read them and call the built-in methods that only read them. It cannot assign to them, add or delete properties, freeze them, or call a built-in method that changes its receiver (`push`, `sort`, `Map.prototype.set`, ...). An array returned by `map`, `filter` or `slice` is the script's own copy. To let scripts keep state, return it from a tool.
 
 A regular expression in `globals` can be read (`source`, `flags`) but not run: `test`, `exec` and its use as the pattern of `match`, `matchAll`, `replace`, `search` or `split` throw at every security level. Pass a function that does the matching instead. A custom global cannot be named `Object`.
 

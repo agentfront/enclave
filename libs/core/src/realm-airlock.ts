@@ -16,17 +16,18 @@
  * INNER_REALM_GUARD_SOURCE in ./double-vm/parent-vm-bootstrap): its target is a fresh object of
  * that realm, its traps are functions of that realm, and what those call is the handler built
  * here, which forwards to the secure proxy. The secure proxy keeps deciding what may be read and
- * called. This layer decides two things only: host values are read-only, and what a script
+ * called. This layer decides three things only: host values are read-only, what a script
  * passes into a call goes on, and comes back, as the script holds it (an airlock proxy is never
  * taken off a value on the way in; `call` and `apply` read off a host function are the sandbox
- * realm's own).
+ * realm's own), and an object of the host that a trap throws reaches the script as an error.
  *
  * @packageDocumentation
  */
 
-import { createSecureProxy, isRawHostObject, isSecureProxy, unwrapSecureProxy } from './secure-proxy';
+import { createSecureProxy, isSecureProxy, unwrapGuard, unwrapSecureProxy } from './secure-proxy';
 import {
   HOST_REGEXP_MESSAGE,
+  HOST_VALUE_READ_ONLY_MESSAGE,
   isGrowingBuiltinMethod,
   isMutatingBuiltinMethod,
   isRegExpMatchMethod,
@@ -53,7 +54,7 @@ export interface RealmAirlock {
   /** The secure proxy behind an airlock proxy; any other value as it is */
   toHost<T>(value: T): T;
   /**
-   * Whether an object was made in the sandbox realm: its prototype chain reaches that realm's
+   * Whether an object is known to be of the sandbox realm: its prototype chain reaches that realm's
    * `Object.prototype`. Says no to everything else, and to an object that cannot be asked.
    */
   isRealmValue(value: object): boolean;
@@ -79,8 +80,15 @@ function isReference(value: unknown): value is object {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-/** What a write to a value from `globals` throws, in both VMs. */
-export const HOST_VALUE_READ_ONLY_MESSAGE = 'Values provided by the host are read-only in the sandbox';
+/** The text a thrown object has under a name; undefined for anything else. */
+function textMember(thrown: object, name: string): string | undefined {
+  try {
+    const value: unknown = ReflectGet(thrown, name);
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Create the airlock of one execution.
@@ -162,6 +170,25 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     }
     return false;
   }
+  /**
+   * What a script may catch, by the rule of the double VM: a primitive, an error of the runtime, a value it
+   * holds and one of its realm as they are, also where code of the host threw the guard of one. An error of
+   * the host becomes one of the realm (see {@link RealmMembrane.own}), and any other object a safe error with
+   * its name, message and code.
+   */
+  const thrownToRealm = (raised: unknown): unknown => {
+    const thrown = unwrapGuard(raised);
+    const own = realm.own(thrown);
+    if (own !== thrown || !isReference(thrown) || isSafeError(thrown) || inward.has(thrown) || isRealmValue(thrown)) {
+      return own;
+    }
+    return createSafeError(
+      textMember(thrown, 'message') ?? 'Operation failed',
+      textMember(thrown, 'name') || 'Error',
+      textMember(thrown, 'code'),
+    );
+  };
+
   // What a script gets for test, exec and the methods a string calls on a regular expression of
   // the host: the pattern is not run for the script, at any security level.
   const refusedMatch = realm.wrap((): never => {
@@ -191,16 +218,16 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     } else if (isSafeError(value)) {
       // The host's inert errors: no prototype, frozen, nothing to climb
       return value;
-    } else if (isRawHostObject(value)) {
-      // Should not happen (a secure proxy hands out nothing unwrapped); wrapped rather than trusted
+    } else if (isRealmValue(value)) {
+      // A value of the sandbox realm: the script's own, what the call gate re-created there, a promise of the realm
+      return value;
+    } else {
+      // Everything else is wrapped
       hostProxy = createSecureProxy(value, {
         exposeToSandbox: toRealm,
         ownedBySandbox: isRealmValue,
         heldBySandbox: isAirlockProxy,
       });
-    } else {
-      // A value of the sandbox realm: what the call gate re-created there, a promise of the realm
-      return value;
     }
 
     const callable = typeof hostProxy === 'function';
@@ -218,7 +245,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     // trap withholds must not be had from a property descriptor instead.
     const readValue = (key: string | symbol): unknown => {
       const value: unknown = ReflectGet(hostProxy, key, hostProxy);
-      if (typeof value === 'function') {
+      if (typeof value === 'function' && !isRealmValue(value)) {
         const method = unwrapSecureProxy(value);
         if (isMutatingBuiltinMethod(method)) {
           return refusedMethod;
@@ -232,32 +259,48 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
 
     const handler = {
       get(_shell: object, key: string | symbol): unknown {
-        return readValue(key);
+        try {
+          return readValue(key);
+        } catch (thrown) {
+          throw thrownToRealm(thrown);
+        }
       },
       has(_shell: object, key: string | symbol): boolean {
-        return ReflectHas(hostProxy, key);
+        try {
+          return ReflectHas(hostProxy, key);
+        } catch (thrown) {
+          throw thrownToRealm(thrown);
+        }
       },
       ownKeys(): (string | symbol)[] {
-        return ReflectOwnKeys(hostProxy);
+        try {
+          return ReflectOwnKeys(hostProxy);
+        } catch (thrown) {
+          throw thrownToRealm(thrown);
+        }
       },
       getOwnPropertyDescriptor(_shell: object, key: string | symbol): PropertyDescriptor | undefined {
-        const descriptor = ReflectGetOwnPropertyDescriptor(hostProxy, key);
-        if (!descriptor) {
-          return undefined;
+        try {
+          const descriptor = ReflectGetOwnPropertyDescriptor(hostProxy, key);
+          if (!descriptor) {
+            return undefined;
+          }
+          if (kind === 'array' && key === 'length') {
+            // The one own property an array shell has itself: it must be reported non-configurable
+            return { value: readValue(key), writable: true, enumerable: false, configurable: false };
+          }
+          // Every other property exists on the host object only, so it is reported configurable
+          // (a proxy may not report a property its target lacks as non-configurable), and as plain
+          // read-only data: the value the get trap would return.
+          return {
+            value: readValue(key),
+            writable: false,
+            enumerable: descriptor.enumerable === true,
+            configurable: true,
+          };
+        } catch (thrown) {
+          throw thrownToRealm(thrown);
         }
-        if (kind === 'array' && key === 'length') {
-          // The one own property an array shell has itself: it must be reported non-configurable
-          return { value: descriptor.value, writable: true, enumerable: false, configurable: false };
-        }
-        // Every other property exists on the host object only, so it is reported configurable
-        // (a proxy may not report a property its target lacks as non-configurable), and as plain
-        // read-only data: the value the get trap would return.
-        return {
-          value: readValue(key),
-          writable: false,
-          enumerable: descriptor.enumerable === true,
-          configurable: true,
-        };
       },
       getPrototypeOf(): null {
         return null;
@@ -286,9 +329,17 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         // The receiver is the one value the secure proxy needs as its own: it runs a method on
         // the host object behind it, and passes no other receiver on to host code.
         const receiver = toHost(thisArg);
-        const result: unknown = ReflectApply(hostProxy as (...a: unknown[]) => unknown, receiver, passed);
-        if (grows) chargeResult(result, receiver);
-        return toRealm(result);
+        let made: unknown;
+        let result: unknown;
+        try {
+          made = ReflectApply(hostProxy as (...a: unknown[]) => unknown, receiver, passed);
+          result = toRealm(made);
+        } catch (thrown) {
+          throw thrownToRealm(thrown);
+        }
+        // Not in the block above: the refusal is an error of the realm, with its code and figures
+        if (grows) chargeResult(made, receiver);
+        return result;
       },
       construct(): never {
         throw createSafeError('Host functions cannot be called with new', 'TypeError');
