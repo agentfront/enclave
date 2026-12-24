@@ -5471,6 +5471,7 @@ class StaticEvaluator {
       if (value === undefined || isUndefined(value)) return fallback;
       // (An object is converted by its own methods, and a bigint is a TypeError)
       if (value.kind !== 'primitive' || value.boxed || typeof value.value === 'bigint') return null;
+      this.read(value.value);
       const number = Number(value.value);
       return Number.isNaN(number) ? 0 : Math.trunc(number);
     };

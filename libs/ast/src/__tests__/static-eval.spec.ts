@@ -447,6 +447,15 @@ describe('static evaluation of a property key', () => {
       expect(keyOf(`[].join('${long}')`).names).toEqual(['']);
     });
 
+    it('counts the length of a text that is read as a position', () => {
+      const list = JSON.stringify(Array.from({ length: 200 }, (_unused, index) => index));
+      const converted = (position: string) =>
+        keyOf(`${list}.map(() => ['al', 'pha'].slice('${position}').length).length`);
+
+      expect(converted('1')).toEqual({ names: ['200'], unresolved: false });
+      expect(converted(`${' '.repeat(60_000)}1`).unresolved).toBe(true);
+    });
+
     it('is the same answer however often it is asked', () => {
       const { ast, key } = lastKey(`const o = {}; o[['al', 'pha'].join('')];`);
 
