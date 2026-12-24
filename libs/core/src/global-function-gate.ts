@@ -315,7 +315,7 @@ function isSet(value: object): boolean {
 }
 
 /** The text a `String` object stands for. */
-export function textOf(value: unknown): string | undefined {
+function textOf(value: unknown): string | undefined {
   try {
     return ReflectApply(StringValueOf, value, []) as string;
   } catch {

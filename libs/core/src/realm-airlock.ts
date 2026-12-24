@@ -31,7 +31,6 @@ import {
   growingBuiltinMethod,
   isMutatingBuiltinMethod,
   isRegExpMatchMethod,
-  textOf,
 } from './global-function-gate';
 import type { RealmAccounting } from './memory-tracker';
 import { createSafeError, isSafeError } from './safe-error';
@@ -69,6 +68,8 @@ export interface RealmAirlock {
 const HostFunctionCall = Function.prototype.call;
 const HostFunctionApply = Function.prototype.apply;
 const HostFunctionBind = Function.prototype.bind;
+const HostArrayConcat = Array.prototype.concat;
+const HostArraySlice = Array.prototype.slice;
 const ReflectGet = Reflect.get;
 const ReflectHas = Reflect.has;
 const ReflectOwnKeys = Reflect.ownKeys;
@@ -76,6 +77,7 @@ const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectApply = Reflect.apply;
 const ArrayIsArray = Array.isArray;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
+const HostString = String;
 
 function isReference(value: unknown): value is object {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -107,8 +109,9 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
    * (see growingBuiltinMethod), for a value of the host that the script holds as `held`; undefined
    * for every other method. The items of a list are copied for it, each as the script holds it, and
    * the list it makes is handed over as one of the host, like every list out of a value of the host.
-   * A method of a `String` object is called on a primitive value as well: that is `hostValue` then. A
-   * method of a `Set` runs in the host, through `callable`, with its argument counted.
+   * A method of a `String` object is called on a primitive value as well: that is `hostValue` then, and
+   * an object is asked for its text when the method is called. A method of a `Set` runs in the host,
+   * through `callable`, with its argument counted.
    */
   function realmMethodFor(
     method: unknown,
@@ -122,7 +125,15 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     if (growing === undefined) return undefined;
     const { name, of } = growing;
     const arity = (method as { length: number }).length;
-    if (of === 'text') return accounting.onText?.(name, arity, textOf(value) ?? value);
+    if (of === 'text') {
+      const text = isReference(value)
+        ? realm.wrap(
+            guard(() => HostString(value)),
+            true,
+          )
+        : value;
+      return accounting.onText?.(name, arity, text);
+    }
     if (of === 'set') {
       const call = (other: unknown): unknown =>
         toRealm(ReflectApply(callable as (...a: unknown[]) => unknown, hostValue, [other]));
@@ -133,7 +144,19 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
 
     const { mostSlots, anotherItem } = accounting;
     let collected: unknown[] | undefined;
-    const fill = (copy: unknown[], from: number): void => {
+    // An item as the script holds it, read off the list once
+    const itemAt = (list: unknown[], index: number): unknown => {
+      const own = ReflectGetOwnPropertyDescriptor(list, index);
+      if (own && 'value' in own) {
+        if (!isReference(own.value)) return own.value;
+        if (own.writable || own.configurable) return toRealm(ReflectGet(hostValue as object, index, hostValue));
+      }
+      // What a getter gives, and an item of a frozen list, comes from a copy
+      const single =
+        ReflectGet(list, 'slice') === HostArraySlice ? (hostValue as unknown[]).slice(index, index + 1) : undefined;
+      return toRealm(single ? single[0] : ReflectGet(hostValue as object, index, hostValue));
+    };
+    const fill = (copy: unknown[], from: number, one = false): void => {
       if (of === 'iterator') {
         // The host makes the list, of one item more than the limit holds at most
         collected = (hostValue as { take(most: number): { toArray(): unknown[] } }).take(mostSlots + 1).toArray();
@@ -143,17 +166,22 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       }
       const list = value as unknown[];
       const length = from === 0 ? list.length : copy.length;
-      for (let i = from; i < length; i++) {
+      const end = one ? from + 1 : length;
+      for (let i = from; i < end; i++) {
         if (!(i in list)) continue;
-        const item = list[i];
-        copy[i] = isReference(item) ? toRealm(ReflectGet(hostValue as object, i, hostValue)) : item;
+        copy[i] = itemAt(list, i);
         // (Its callback runs before the next item is read)
         if (name === 'flatMap') break;
       }
       if (copy.length !== length) copy.length = length;
     };
+    // The list goes to the host through the membrane, which stands in front of what the script made. A list
+    // with members of its own in the place of the two methods gives an ordinary one.
+    const isOrdinary = (list: object): boolean =>
+      ReflectGet(list, 'slice') === HostArraySlice && ReflectGet(list, 'concat') === HostArrayConcat;
     const handOver = (made: unknown[]): unknown => {
-      const list = collected ?? (hostValue as unknown[]).slice(0, 0).concat(made);
+      const list =
+        collected ?? (isOrdinary(value as object) ? (hostValue as unknown[]).slice(0, 0) : secured([])).concat(made);
       collected = undefined;
       return toRealm(list);
     };
@@ -263,6 +291,15 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     return isReference(value) ? ((inward.get(value) as T | undefined) ?? value) : value;
   }
 
+  /** A value of the host behind the membrane of this airlock */
+  function secured<T extends object>(value: T): T {
+    return createSecureProxy(value, {
+      exposeToSandbox: toRealm,
+      ownedBySandbox: isRealmValue,
+      heldBySandbox: isAirlockProxy,
+    });
+  }
+
   function toRealm(value: unknown): unknown {
     if (!isReference(value)) {
       return value;
@@ -287,11 +324,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       return value;
     } else {
       // Everything else is wrapped
-      hostProxy = createSecureProxy(value, {
-        exposeToSandbox: toRealm,
-        ownedBySandbox: isRealmValue,
-        heldBySandbox: isAirlockProxy,
-      });
+      hostProxy = secured(value);
     }
 
     const callable = typeof hostProxy === 'function';

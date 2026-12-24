@@ -5355,7 +5355,8 @@ class StaticEvaluator {
 
   /**
    * A method of a list of no known order, or one that is given the elements of one: the elements it
-   * may give, or a list of all of them, whatever it does with their order.
+   * may give, or a list of all of them, whatever it does with their order. `tellsList`: whether its
+   * callback is given the list as well.
    */
   private unorderedMethod(
     array: ArrayValue,
@@ -5363,6 +5364,7 @@ class StaticEvaluator {
     args: Value[],
     node: AnyNode,
     env: Env | undefined,
+    tellsList = true,
   ): Value[] {
     if (TELLING_METHODS.has(name)) return [DYNAMIC];
     if (name === 'valueOf') return [array];
@@ -5379,7 +5381,8 @@ class StaticEvaluator {
       const starts = reducing ? [args[1] ?? DYNAMIC, DYNAMIC] : [undefined];
       for (const item of array.items) {
         for (const start of starts) {
-          const given = start ? [start, item, DYNAMIC, array] : [item, DYNAMIC, array];
+          const given = start ? [start, item, DYNAMIC] : [item, DYNAMIC];
+          if (tellsList) given.push(array);
           const results = this.invoke(callback, given, undefined, node, env);
           if (reducing || name === 'map' || name === 'flatMap') for (const result of results) found.push(result);
           else if (results.some((result) => this.truthiness(result) !== false)) found.push(item);
@@ -5832,7 +5835,7 @@ class StaticEvaluator {
         if (!isCallable(mapper)) return this.giveUp(node, env, true); // a TypeError
         // (Unlike `map`, the mapper is not given the list: a third parameter keeps its default)
         const source = this.arrayOf(items, node);
-        if (source.unordered) return this.unorderedMethod(source, 'map', [mapper], node, env);
+        if (source.unordered) return this.unorderedMethod(source, 'map', [mapper], node, env, false);
         const mapped: Value[] = [];
         for (let index = 0; index < items.length; index++) {
           const result = this.callOnce(mapper, [items[index], primitive(index)], node, env);

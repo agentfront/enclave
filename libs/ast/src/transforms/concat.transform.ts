@@ -89,12 +89,14 @@ export function isAppendKeyName(name: string): boolean {
  * Whether evaluating an assignment target a second time does nothing: a name, or a member of a
  * name, `this` or `super` under a fixed name, a literal key or a name. Anything longer reads a
  * property on its way (`a.b.c`), and that can be a getter; anything else calls or computes.
+ * With `keysOnce` a key in a name is not repeated either: where it holds an object, each use asks
+ * that for its text.
  */
-function isRepeatableTarget(target: Node): boolean {
+function isRepeatableTarget(target: Node, keysOnce: boolean): boolean {
   if (target.type === 'Identifier') return true;
   const { object, property } = target;
   if (object.type !== 'Identifier' && object.type !== 'ThisExpression' && object.type !== 'Super') return false;
-  return !target.computed || property.type === 'Literal' || property.type === 'Identifier';
+  return !target.computed || property.type === 'Literal' || (property.type === 'Identifier' && !keysOnce);
 }
 
 function identifier(name: string): Node {
@@ -236,13 +238,14 @@ function cloneNode(node: any): any {
  *
  * @param ast - The AST to process (mutated in place)
  * @param helpers - The assignment operators to rewrite, each with the name of its runtime function
- * @param applies - Which of these assignments are rewritten: all of them unless given
+ * @param options - `applies`: which of these assignments are rewritten, all of them unless given.
+ *   `keysOnce`: whether a computed key is given to a function also where it is a name
  * @returns The number of assignments rewritten
  */
 export function rewriteCompoundAssignments(
   ast: acorn.Node,
   helpers: ReadonlyMap<string, string>,
-  applies: (assignment: Node) => boolean = () => true,
+  { applies, keysOnce = false }: { applies?: (assignment: Node) => boolean; keysOnce?: boolean } = {},
 ): number {
   let count = 0;
   let surroundings: Surroundings | undefined;
@@ -250,11 +253,11 @@ export function rewriteCompoundAssignments(
   walk.simple(ast as any, {
     AssignmentExpression: (node: Node) => {
       const name = helpers.get(node.operator);
-      if (name === undefined || !applies(node)) return;
+      if (name === undefined || applies?.(node) === false) return;
       const helper = (held: Node, value: Node): Node => callOf(identifier(name), [held, value]);
       let target = node.left;
       while (target.type === 'ParenthesizedExpression') target = target.expression;
-      if (isRepeatableTarget(target)) {
+      if (isRepeatableTarget(target, keysOnce)) {
         node.operator = '=';
         node.right = helper(cloneNode(target), node.right);
       } else {

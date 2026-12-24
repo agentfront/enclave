@@ -17,6 +17,8 @@ const globals = () => ({
   bytes: new Uint8Array([7, 8]),
   colors: new Set(['red', 'blue']),
   title: Object('ab'),
+  fixed: Object.freeze([{ id: 1 }, { id: 2 }]),
+  own: Object.assign([1, [2, 3]], { concat: 'c', slice: 's', note: 'n' }),
 });
 
 /** Scripts whose answer is the one the engine gives for the same text */
@@ -106,6 +108,22 @@ const PROGRAMS: Array<[string, string]> = [
      return [more.length, more[50].id, more[52].id, flat.length, flat[4], nested.flat(), nested.flat(9),
        names.toSpliced(1, 1, 'x', 'y'), names.join(' & '), String(names), nested.join(), names.toLocaleString(), sizes.join('-'),
        rows.map((row) => row.id).join('').length, names.concat([['z']]).length];`,
+  ],
+  [
+    'the items of a list of the host stay the objects they are',
+    `const [first] = rows; const all = rows.concat([]);
+     return [all[0] === first, all[1] === first, rows.flat()[0] === first, rows.toSpliced(1, 1)[0] === first,
+       rows.flatMap((row) => [row === first]).slice(0, 2), nested.concat([])[1] === nested[1]];`,
+  ],
+  [
+    'a frozen list of the host',
+    `return [fixed.concat([{ id: 3 }]).map((item) => item.id), fixed.flatMap((item) => [item.id, 0]), fixed.flat().length,
+       fixed.toSpliced(0, 1)[0].id, fixed.join('+'), String(fixed)];`,
+  ],
+  [
+    'a list of the host with members of its own',
+    `return [own.flat(), own.flatMap((x) => x), own.toSpliced(0, 1), own.join('-'), own.note, own.slice,
+       Object.entries(own).length, Object.keys(own)];`,
   ],
   [
     'iterators of the host',
@@ -212,6 +230,56 @@ describe('large steps', () => {
 
       expect(result.error?.message).toBeUndefined();
       expect(result.value).toEqual([7999, 2000]);
+    });
+
+    it.each<[string, string, unknown, number]>([
+      ['a text with empty lists', `return JSON.parse('[[], [ ], [], [], [], []]');`, [[], [], [], [], [], []], 64],
+      ['the entries of a text', `return Object.entries(title.concat('c')).length;`, 3, 96],
+      [
+        'a set of the host joined with itself',
+        `return [colors.union(colors).size, colors.symmetricDifference(colors).size];`,
+        [2, 0],
+        16,
+      ],
+    ])('what fits is made: %s', async (_name, code, expected, memoryLimit) => {
+      const result = await run(code, { memoryLimit });
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toEqual(expected);
+    });
+
+    it('an object is asked once for the key an assignment has', async () => {
+      const result = await run(
+        `const o = { a: 2n, b: 7 }; let asked = 0; const key = { toString: () => (asked++ ? 'b' : 'a') };
+         o[key] *= 3n; return [String(o.a), o.b, asked];`,
+      );
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toEqual(['6', 7, 1]);
+    });
+
+    it('a String object of the host is asked for its text, and an item of a list of the host is read once', async () => {
+      let reads = 0;
+      const list: unknown[] = [0];
+      const enclave = new Enclave({
+        ...vm,
+        globals: {
+          label: Object.assign(Object('ab'), { toString: () => 'xyz' }),
+          list,
+          begin: () => {
+            Object.defineProperty(list, 0, { get: () => ({ id: ++reads }), enumerable: true, configurable: true });
+          },
+        },
+        allowFunctionsInGlobals: true,
+        timeout: 20000,
+      });
+      const result = await enclave.run(
+        `begin(); return [label.concat('!'), label.repeat(2), label.padEnd(5, '-'), list.concat([])[0].id, list.flat()[0].id];`,
+      );
+      enclave.dispose();
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toEqual(['xyz!', 'xyzxyz', 'xyz--', 1, 2]);
     });
 
     it('without a memory limit the answers are the same', async () => {

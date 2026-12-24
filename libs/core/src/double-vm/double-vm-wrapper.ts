@@ -455,6 +455,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         maxConsoleOutputBytes: config.maxConsoleOutputBytes,
         maxConsoleCalls: config.maxConsoleCalls,
         memoryLimit: config.memoryLimit, // Required for pre-allocation checks in inner VM
+        noItems: [], // An array of the host, for the methods it has
       },
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth

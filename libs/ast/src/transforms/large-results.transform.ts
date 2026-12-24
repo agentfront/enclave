@@ -7,7 +7,7 @@
  * (`@enclave-vm/core`) can hold such a result to its limit only if it sees the operands first. This
  * transform hands them to it:
  *
- * - `f(a, ...b)` becomes `f(a, ...__safe_args(b))`. A call with more to it, `f(...a, ...b)` or
+ * - `f(a, ...b)` becomes `f(a, ...__safe_args(b, 1))`. A call with more to it, `f(...a, ...b)` or
  *   `f(...a, b)`, becomes `f(...__safe_argList(__safe_arrayStart(), [...__safe_spread(a), ...__safe_spread(b)]))`,
  *   so that its sources are counted together.
  * - `const [a, ...rest] = items` becomes `const [a, ...rest] = __safe_restOf(items)`, and so does the
@@ -114,9 +114,10 @@ export function transformLargeResults(ast: acorn.Node): LargeResultsTransformRes
 
   // `a *= b` and the like become `a = a * b`, with the target evaluated once
   for (const [operator, name] of LENGTHENING_OPERATORS) {
-    const count = rewriteCompoundAssignments(ast, new Map([[`${operator}=`, LOCAL_NAMES[name]]]), ({ right }) =>
-      canBeBigInt(right),
-    );
+    const count = rewriteCompoundAssignments(ast, new Map([[`${operator}=`, LOCAL_NAMES[name]]]), {
+      applies: ({ right }) => canBeBigInt(right),
+      keysOnce: true,
+    });
     if (count > 0) used.add(name);
     transformedCount += count;
   }
@@ -127,7 +128,9 @@ export function transformLargeResults(ast: acorn.Node): LargeResultsTransformRes
     if (first < 0) return;
     transformedCount++;
     if (first === args.length - 1) {
-      args[first].argument = handTo('__safe_args', [args[first].argument]);
+      // (With the number of the arguments before it)
+      const before = first === 0 ? [] : [{ type: 'Literal', value: first, raw: String(first) }];
+      args[first].argument = handTo('__safe_args', [args[first].argument, ...before]);
       return;
     }
     // More than one source, or arguments after it: the engine puts them into a list first, and so does this

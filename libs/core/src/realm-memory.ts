@@ -188,6 +188,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
   var getPrototypeOf = Object.getPrototypeOf;
   var ProxyCtor = typeof Proxy === 'function' ? Proxy : undefined;
   var PromiseCtor = typeof Promise === 'function' ? Promise : undefined;
+  var SetCtor = Set;
+  var setHas = SetCtor.prototype.has;
+  var setAdd = SetCtor.prototype.add;
   var BigIntCtor = typeof BigInt === 'function' ? BigInt : undefined;
   var RangeErrorCtor = RangeError;
   var TypeErrorCtor = TypeError;
@@ -575,8 +578,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         var step = apply(next, iterator, []);
         if (!isObject(step)) throw new TypeErrorCtor('Iterator result is not an object');
         if (step.done) return { done: true, value: undefined };
-        another();
-        return { done: false, value: step.value };
+        var value = step.value;
+        another(value);
+        return { done: false, value: value };
       } },
       return: { value: function (value) {
         var close = iterator.return;
@@ -604,9 +608,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     return objectCreate(null, counted);
   }
 
-  /** Counts up to the slots of one list */
-  function oneList(label) {
-    var count = 0;
+  /** Counts up to the slots of one list, which has \`before\` items already */
+  function oneList(label, before) {
+    var count = before || 0;
     return function () { checkLength(++count, label); };
   }
 
@@ -622,11 +626,14 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     return proto === null || (proto === arrayProto && proto[iteratorSymbol] === arrayItems);
   }
 
-  /** A source whose items become one list: one of a size that was checked, or what counts its items. */
-  function collected(source, label) {
+  /** A source whose items become one list, after \`before\` others: one of a size that was checked, or what counts its items. */
+  function collected(source, label, before) {
     if (!limited) return source;
-    if (!isPlainList(source)) return countedItems(source, oneList(label), function (length) { checkLength(length, label); });
-    checkLength(source.length, label);
+    var others = before || 0;
+    if (!isPlainList(source)) {
+      return countedItems(source, oneList(label, others), function (length) { checkLength(others + length, label); });
+    }
+    checkLength(others + source.length, label);
     return source;
   }
 
@@ -685,7 +692,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       var between = name === 'join' && given[0] !== undefined ? toText(given[0]) : ',';
       return ofCopy.joined(copy, 'Array.' + name, between, name !== 'toLocaleString' ? toText : function (item) {
         return toText(item.toLocaleString(given[0], given[1]));
-      }, ofCopy.join, list);
+      }, ofCopy.join, list, fillNext);
     }
     if (name === 'flatMap' && typeof given[0] === 'function') {
       // The callback is handed the list, not the copy. It can change the list, so the next item
@@ -1022,8 +1029,10 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     var keysOf = ObjectCtor.keys;
     // Object.entries makes a pair for each member: two slots, and the one that holds the pair
     checkEntries = function (value) {
+      if (typeof value === 'string') checkLength(value.length * 3, 'Object.entries');
       if (!isObject(value) || isScriptProxy(value)) return;
-      if ((isArray(value) ? value.length : ownKeys(value).length) * 3 * BYTES <= memoryLimit) return;
+      // (An array can have members beside its items)
+      if (!(isArray(value) && value.length * 3 * BYTES > memoryLimit) && ownKeys(value).length * 3 * BYTES <= memoryLimit) return;
       checkLength(apply(keysOf, ObjectCtor, [value]).length * 3, 'Object.entries');
     };
     var listing = ['keys', 'values', 'entries', 'getOwnPropertyNames'];
@@ -1033,8 +1042,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         patch(ObjectCtor, name, function (original) {
           return function (value) {
             // (The names of a text include its length)
+            if (name === 'entries') checkEntries(value);
             if (typeof value === 'string') makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), label);
-            else if (name === 'entries') checkEntries(value);
             var list = apply(original, this, arguments);
             if (typeof value !== 'string' && list.length > 0 && standsForText(value, list[0])) makes(list.length, label);
             return list;
@@ -1315,16 +1324,21 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // join and toLocaleString: each item is converted to its text here, once, the texts are
     // counted as they come, and the built-in joins the texts.
     var joining = [];
-    function textsOf(receiver, length, separatorLength, label, convert, list) {
+    function textsOf(receiver, length, separatorLength, label, convert, readItem) {
       // The list of the texts is an array of that length
-      if (list === undefined) checkLength(length, label);
+      if (readItem === undefined) checkLength(length, label);
       var texts = [];
       var characters = 0;
+      var converted = false;
       for (var i = 0; i < length; i++) {
+        // The text of an object can be made by code that changes the list: from the first one on
+        // each item is copied again when its turn comes
+        if (converted) {
+          receiver[i] = undefined;
+          readItem(receiver, i, true);
+        }
         var item = receiver[i];
-        // The text of an object can be made by code of the script, which can change the list: from
-        // here on the list is read, not the copy
-        if (list !== undefined && isObject(item)) receiver = list;
+        if (readItem !== undefined && isObject(item)) converted = true;
         var text = (item === undefined || item === null) ? '' : convert(item);
         texts[i] = text;
         characters += text.length + (i > 0 ? separatorLength : 0);
@@ -1332,8 +1346,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       }
       return texts;
     }
-    // \`list\` is what \`receiver\` is a copy of, if it is one (see onCopy)
-    function joined(receiver, label, separator, convert, join, list) {
+    // \`list\` is what \`receiver\` is a copy of, if it is one, and \`readItem\` copies an item of it (see onCopy)
+    function joined(receiver, label, separator, convert, join, list, readItem) {
       var array = isArray(receiver);
       var length = array ? receiver.length : toLength(receiver.length);
       var same = list === undefined ? receiver : list;
@@ -1344,7 +1358,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       joining[joining.length] = same;
       var texts;
       try {
-        texts = textsOf(receiver, length, separator.length, label, convert, list);
+        texts = textsOf(receiver, length, separator.length, label, convert, readItem);
       } finally {
         joining.length = joining.length - 1;
       }
@@ -1780,15 +1794,16 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       var inList = [];
       var depth = 0;
       var slots = 0;
+      // Whether a list has begun: it has a first slot if anything but its end follows
+      var begun = false;
       for (var i = 0; i < text.length; i++) {
         var character = text[i];
+        if (character === ' ' || character === '\\n' || character === '\\r' || character === '\\t') continue;
+        if ((begun && character !== ']') || (character === ',' && inList[depth] === true)) checkLength(++slots, 'JSON.parse');
+        begun = character === '[';
         if (character === '"') i = endOfText(text, i);
-        else if (character === '{') inList[++depth] = false;
+        else if (begun || character === '{') inList[++depth] = begun;
         else if (character === ']' || character === '}') depth--;
-        else if (character === '[' || (character === ',' && inList[depth] === true)) {
-          if (character === '[') inList[++depth] = true;
-          checkLength(++slots, 'JSON.parse');
-        }
       }
     }
     patch(JSON, 'parse', function (original) {
@@ -1992,12 +2007,12 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     return array;
   }
 
-  // A call that spreads: f(a, ...b) is compiled to f(a, ...__safe_args(b)), and one with more than one
-  // source, or with arguments after it, to
+  // A call that spreads: f(a, ...b) is compiled to f(a, ...__safe_args(b, 1)), with the number of the
+  // arguments before it, and one with more than one source, or with arguments after it, to
   //   f(...__safe_argList(__safe_arrayStart(), [a, ...__safe_spread(b), ...__safe_spread(c)]))
   // The list of arguments is bounded like any other. It is gone with the call, so it is not charged.
-  function callSpread(source) {
-    return collected(source, 'Argument spread');
+  function callSpread(source, before) {
+    return collected(source, 'Argument spread', before);
   }
   function callList(id, list) {
     closeFrame(id);
@@ -2032,6 +2047,35 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     });
   }
 
+  /**
+   * Counts the set a method makes of \`set\` and of the keys it is told, one after the other. Which of them
+   * the set has already is asked only once their number alone does not fit: then for all so far.
+   */
+  function sizeOfSet(set, isUnion, label) {
+    var size = set.size;
+    var keys = [];
+    var seen = null;
+    function count(key) {
+      if (apply(setHas, seen, [key])) return;
+      apply(setAdd, seen, [key]);
+      if (!set.has(key)) size++;
+      else if (!isUnion) size--;
+    }
+    return function (key) {
+      if (seen === null) {
+        if ((size + keys.length + 1) * BYTES + pending <= memoryLimit) {
+          keys[keys.length] = key;
+          return;
+        }
+        seen = construct(SetCtor, []);
+        for (var i = 0; i < keys.length; i++) count(keys[i]);
+        keys = null;
+      }
+      count(key);
+      checkLength(size, label);
+    };
+  }
+
   /** A method for the membrane to hand out. (Written as a member: like the built-in it stands for it is no constructor) */
   function methodOf(name, arity, run) {
     var method = { method() { return run(arguments); } }.method;
@@ -2054,8 +2098,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // For the membrane, which knows the lists of another realm. With a limit, \`onCopy\` answers for
     // a method that makes a longer list or a text: this realm's method of the name, on a copy of
     // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
-    // is called; for flatMap one item, and \`fillNext\` the next one from an index on. \`handOver\`,
-    // if given, answers with the list the script gets for the one that was made.
+    // is called; for flatMap one item, and \`fillNext\` the next one from an index on, or the one at
+    // that index. \`handOver\`, if given, answers with the list the script gets for the one that was made.
     onCopy: !limited ? null : function (name, arity, list, fill, fillNext, handOver) {
       return methodOf(name, arity, function (given) {
         var copy = [];
@@ -2064,19 +2108,21 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         return handOver && isObject(made) ? handOver(made) : made;
       });
     },
-    // The same for a String object of the host: this realm's method of the name, on its text
+    // The same for a text of the host: this realm's method of the name, on \`text\`, or on what it answers
+    // for a String object
     onText: !limited ? null : function (name, arity, text) {
-      return methodOf(name, arity, function (given) { return apply(ofText[name], text, given); });
+      return methodOf(name, arity, function (given) {
+        return apply(ofText[name], typeof text === 'function' ? text() : text, given);
+      });
     },
     // \`union\` and \`symmetricDifference\` of a Set of the host, \`set\` as the script holds it: \`method\`, given
     // a stand-in for the other set. That is asked for what the method reads (its size, \`has\` and \`keys\`)
-    // when the method reads it, and each of its keys is counted as one more of the set that is made.
+    // when the method reads it, and the set that is made is counted by its keys (see \`sizeOfSet\`).
     onSet: !limited ? null : function (name, arity, set, method) {
       return methodOf(name, arity, function (given) {
         var other = given[0];
         if (!isObject(other)) return apply(method, undefined, [other]);
-        var count = set.size;
-        var another = function () { checkLength(++count, 'Set.' + name); };
+        var another = sizeOfSet(set, name === 'union', 'Set.' + name);
         return apply(method, undefined, [objectCreate(null, {
           size: { get: function () { return other.size; } },
           has: { get: function () {

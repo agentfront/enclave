@@ -1397,6 +1397,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ObjectPrototype = Object.prototype;
   // The host's Object.prototype: hostConfig is an object literal of the host (see ownerOf)
   const hostObjectPrototype = __ag_ReflectGetPrototypeOf(hostConfig);
+  const hostArrayConcat = hostConfig.noItems.concat;
+  const hostArraySlice = hostConfig.noItems.slice;
   const __ag_hasOwnProperty = Object.prototype.hasOwnProperty;
   const __ag_FunctionToString = Function.prototype.toString;
   const __ag_FunctionApply = Function.prototype.apply;
@@ -1708,20 +1710,20 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return accounting.onSet(hostName, value.length, proxy, hostMethod(value, obj));
     }
     if (hostName !== undefined && hasSlot(__ag_StringValueOf, obj)) {
-      return accounting.onText(name, value.length, __ag_ReflectApply(__ag_StringValueOf, obj, []));
+      // (Asked for its text when the method is called, like the host method asks)
+      return accounting.onText(name, value.length,
+        __ag_innerMembrane.wrap(guarded(function() { return __ag_String(obj); }), true));
     }
     var collected = null;
-    var fill = guarded(ofRealm ? function(copy, from) { copyItems(name, obj, copy, from, toScriptValue); } :
+    var fill = guarded(ofRealm ? function(copy, from, one) { copyItems(name, obj, copy, from, one, toScriptValue); } :
       name === 'toArray' ? function(copy) {
         // The host makes the list, of one item more than the limit holds at most
         var items = obj.take(accounting.mostSlots + 1).toArray();
         accounting.anotherItem(items.length);
         copy.length = items.length;
         collected = items;
-      } : function(copy, from) {
-        copyItems(name, obj, copy, from, function(item, index) {
-          return item === null || (typeof item !== 'object' && typeof item !== 'function') ? item : proxy[index];
-        });
+      } : function(copy, from, one) {
+        copyItems(name, obj, copy, from, one, toSandboxValue);
       });
     var handOver = ofRealm ? undefined : guarded(function(made) {
       if (collected !== null) {
@@ -1729,8 +1731,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         collected = null;
         return wrapHostBuiltinResult(made);
       }
-      var none = obj.slice(0, 0);
-      return hostMethod(none.concat, none)(made);
+      return hostMethod(hostArrayConcat, __ag_ReflectApply(hostArraySlice, obj, [0, 0]))(made);
     });
     // The first call checks that stack is left, for the items that follow at the same depth too
     return accounting.onCopy(name, value.length, proxy, __ag_innerMembrane.wrap(fill, true),
@@ -1740,9 +1741,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   /**
    * Puts the items of a list of this realm or of the host (or what an iterator of this realm yields)
    * into 'copy', an array of the script's realm, each as the script may hold it ('asHeld'). For flatMap,
-   * whose callback can change the list, it is the first item at or after 'from'.
+   * whose callback can change the list, it is the first item at or after 'from', and with 'one' the
+   * item at 'from' alone.
    */
-  function copyItems(name, list, copy, from, asHeld) {
+  function copyItems(name, list, copy, from, one, asHeld) {
     if (name === 'toArray') {
       var next = list.next;
       for (var count = 0; ; count++) {
@@ -1756,9 +1758,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       }
     }
     var length = from === 0 ? list.length : copy.length;
-    for (var i = from; i < length; i++) {
+    var end = one ? from + 1 : length;
+    for (var i = from; i < end; i++) {
       if (!(i in list)) continue;
-      copy[i] = asHeld(list[i], i);
+      copy[i] = asHeld(list[i]);
       if (name === 'flatMap') break;
     }
     if (copy.length !== length) copy.length = length;
@@ -4421,12 +4424,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   ['keys', 'values', 'entries', 'getOwnPropertyNames'].forEach(function(name) {
     var list = Object[name];
     SafeObject[name] = { [name](value) {
+      if (name === 'entries') __ag_realmAccounting.checkEntries(value);
       if (typeof value === 'string' || textObjects.has(value) ||
           (value !== null && typeof value === 'object' && hostIsBoxedPrimitive !== null && hostIsBoxedPrimitive(value))) {
         // (The names of a text include its length)
         __ag_realmAccounting.makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), 'Object.' + name);
       }
-      if (name === 'entries') __ag_realmAccounting.checkEntries(value);
       return list(value);
     } }[name];
   });

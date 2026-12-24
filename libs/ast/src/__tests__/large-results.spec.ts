@@ -15,7 +15,8 @@ function transform(code: string): { output: string; bindings: string; count: num
 
 describe('Large Results Transform', () => {
   it.each([
-    ['one list, last', 'f(1, ...b);', 'f(1, ...__ag_args(b));'],
+    ['one list', 'f(...b);', 'f(...__ag_args(b));'],
+    ['one list, last', 'f(x, y, ...b);', 'f(x, y, ...__ag_args(b, 2));'],
     ['a constructor', 'new F(...b);', 'new F(...__ag_args(b));'],
     ['a method', 'o.f(...b);', 'o.f(...__ag_args(b));'],
     ['an optional call', 'o?.f?.(...b);', 'o?.f?.(...__ag_args(b));'],
@@ -60,6 +61,20 @@ describe('Large Results Transform', () => {
   ])('leaves %s as it is', (_name, code) => {
     expect(transform(code)).toEqual({ output: transform(code).output, bindings: '', count: 0 });
     expect(transform(code).output).toBe(generate(parse(code)).trim());
+  });
+
+  it.each([
+    ['a key that is a name is used once', 'o[key] *= b;', '(o, key);'],
+    [
+      'a fixed key is written out',
+      'o.key *= b; o[0] *= b;',
+      'o.key = __ag_times(o.key, b); o[0] = __ag_times(o[0], b);',
+    ],
+  ])('%s', (_name, code, expected) => {
+    const { output } = transform(code);
+
+    expect(output).toContain(expected);
+    expect(output.split('[key]')).toHaveLength(1);
   });
 
   it('binds each runtime function once, after the directives', () => {

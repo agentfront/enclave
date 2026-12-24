@@ -67,6 +67,11 @@ describe('static evaluation of a property key', () => {
       ['a sum', `1 + 2`, ['3']],
       ['a template literal', '`al${"pha"}`', ['alpha']],
       ['a joined array', `['al', 'pha'].join('')`, ['alpha']],
+      [
+        'a list made by Array.from, whose function is given an item and its index',
+        `Array.from(['al'], (item, index, list = 'pha') => item + list + index)[0]`,
+        ['alpha0'],
+      ],
       ['a joined array with a separator', `['al', 'pha'].join('_')`, ['al_pha']],
       ['a join with an argument it ignores', `['al', 'pha'].join('', 0)`, ['alpha']],
       ['an array converted to a string', `['alpha']`, ['alpha']],

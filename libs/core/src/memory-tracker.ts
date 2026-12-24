@@ -371,6 +371,7 @@ export interface RealmAccounting {
         handOver?: unknown,
       ) => (...args: unknown[]) => unknown)
     | null;
+  /** (`text`: the text, or a function that answers with it) */
   onText: ((name: string, arity: number, text: unknown) => (...args: unknown[]) => unknown) | null;
   onSet: ((name: string, arity: number, set: unknown, method: unknown) => (...args: unknown[]) => unknown) | null;
   onHelper: ((helper: unknown) => () => unknown) | null;
