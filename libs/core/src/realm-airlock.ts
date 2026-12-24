@@ -34,6 +34,7 @@ import {
   isRegExpMatchMethod,
 } from './global-function-gate';
 import type { RealmAccounting } from './memory-tracker';
+import { isList } from './object-shell';
 import { createSafeError, isSafeError } from './safe-error';
 
 /** The sandbox realm's half of the membrane: what INNER_REALM_GUARD_SOURCE evaluates to */
@@ -77,7 +78,6 @@ const ReflectHas = Reflect.has;
 const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectApply = Reflect.apply;
-const ArrayIsArray = Array.isArray;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const HostString = String;
 
@@ -348,7 +348,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         return counterpart;
       }
     }
-    const kind = callable ? 'function' : ArrayIsArray(hostProxy) ? 'array' : 'object';
+    const kind = callable ? 'function' : isList(hostProxy) ? 'array' : 'object';
     const method: unknown = callable ? unwrapSecureProxy(hostProxy) : undefined;
 
     // What a script reads for a key. The refusals apply on every read path: a method the get

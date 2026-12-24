@@ -141,6 +141,40 @@ describe('an object behind createSecureProxy', () => {
     ).toEqual([true, 3]);
   });
 
+  /** The name, message and code of what an operation throws */
+  const told = (operate: () => unknown): unknown[] => {
+    try {
+      operate();
+      return [];
+    } catch (error) {
+      const { name, message, code } = error as Error & { code?: unknown };
+      return [name, message, code];
+    }
+  };
+  const failWith = (code: unknown) => (): never => {
+    throw Object.assign(new RangeError('disk full'), { code });
+  };
+
+  it.each(['E_FULL', 28])('gives the name, message and code of an error: %s', (code) => {
+    const fail = failWith(code);
+    const value = createSecureProxy({
+      fail,
+      get late() {
+        return fail();
+      },
+    });
+
+    expect(told(() => value.fail())).toEqual(['RangeError', 'disk full', code]);
+    expect(told(() => value.late)).toEqual(['RangeError', 'disk full', code]);
+  });
+
+  it('gives the name, message and code of an error that onBlocked throws', () => {
+    const fail = failWith('E_FULL');
+    const refusing = createSecureProxy({ a: 1 }, { additionalBlocked: ['a'], onBlocked: fail });
+
+    expect(told(() => refusing.a)).toEqual(['RangeError', 'disk full', 'E_FULL']);
+  });
+
   it('is printed as the host object is', () => {
     class Point {
       x = 1;

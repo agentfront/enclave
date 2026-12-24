@@ -16,7 +16,7 @@
  */
 
 import type { SecureProxyLevelConfig, SecurityLevel } from './types';
-import { createSafeError, isSafeError } from './safe-error';
+import { createSafeError, isSafeError, thrownMember } from './safe-error';
 import {
   builtinMethodHomes,
   hasEngineStack,
@@ -417,7 +417,7 @@ export function createSafeReflect(securityLevel: SecurityLevel): typeof Reflect 
  * An error raised inside a host function (a `TypeError` from a built-in, a `MemoryLimitError` from
  * the tracker) is a host object with a live prototype chain: handing it to a script's `catch` block
  * is the same leak as handing out the function that threw it. Such an error is replaced by a safe
- * error with the same name, message and string `code`.
+ * error with the same name, message and `code` (a text or a number).
  *
  * Only an `Error` of THIS realm is replaced. `instanceof` is false for a value the sandbox created
  * (what a script callback threw travels through unchanged) and for a safe error (it has no
@@ -433,11 +433,11 @@ function launderHostError(error: unknown): unknown {
   if (!isHostError) {
     return error;
   }
-  const hostError = error as Error & { code?: unknown };
+  const hostError = error as Error;
   return createSafeError(
-    String(hostError.message),
-    String(hostError.name || 'Error'),
-    typeof hostError.code === 'string' ? hostError.code : undefined,
+    String(thrownMember(hostError, 'message') ?? 'Operation failed'),
+    String(thrownMember(hostError, 'name') || 'Error'),
+    thrownMember(hostError, 'code'),
   );
 }
 
@@ -1341,13 +1341,7 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
     // What any trap throws, without the hooks (see createAnsweringHandler): a host error as a safe error, and an object
     // that is not an Error wrapped like a returned one.
     const thrownToSandbox = (thrown: unknown): unknown => {
-      let laundered: unknown;
-      try {
-        laundered = launderHostError(thrown);
-      } catch {
-        // An error that throws when it is asked for its name or message
-        laundered = createSafeError('Operation failed');
-      }
+      const laundered = launderHostError(thrown);
       if (!isProxyable(laundered) || isSafeError(laundered) || proxySet.has(laundered)) {
         return laundered;
       }

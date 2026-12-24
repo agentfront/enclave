@@ -23,7 +23,7 @@ const ReflectSetPrototypeOf = Reflect.setPrototypeOf;
 const ObjectCreate = Object.create;
 
 /** Whether a value is an array for the language. A revoked Proxy, which it cannot tell about, is none. */
-function isList(value: object): boolean {
+export function isList(value: object): boolean {
   try {
     return ArrayIsArray(value);
   } catch {
