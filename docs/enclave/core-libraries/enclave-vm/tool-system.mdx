@@ -44,7 +44,7 @@ type ToolHandler = (
 
 The script's `callTool` options (below) are applied inside the sandbox and are not passed to the handler.
 
-The handler receives the arguments as JSON data, with either `toolBridge.mode`: a `Date` arrives as its ISO string, an object with a `toJSON()` method as what that returns, and functions are left out.
+The handler receives the arguments as JSON data, with either `toolBridge.mode`: a `Date` arrives as its ISO string, an object with a `toJSON()` method as what that returns, and functions are left out of objects and are `null` in arrays.
 
 ## Call Positions and Replay
 

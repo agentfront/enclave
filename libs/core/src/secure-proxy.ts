@@ -961,6 +961,22 @@ function regExpStatefulFlag(value: object): boolean | undefined {
   }
 }
 
+/**
+ * Whether a property is still what a guard describes after a definition: writable, and configurable but for the
+ * `length` of an array (`fixed`). A field that a definition leaves out keeps its value on a property that is there,
+ * and is false on a new one or on an accessor that becomes data.
+ */
+function staysAsDescribed(
+  definition: PropertyDescriptor,
+  current: PropertyDescriptor | undefined,
+  fixed: boolean,
+): boolean {
+  const keepsKind = current !== undefined && ('value' in current || !('value' in definition));
+  const writable = 'writable' in definition ? definition.writable === true : keepsKind;
+  const configurable = 'configurable' in definition ? definition.configurable === true : current !== undefined;
+  return writable && (configurable || fixed);
+}
+
 function isStringObject(value: object): boolean {
   try {
     ReflectApply(StringValueOf, value, []);
@@ -1214,12 +1230,22 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       const { original } = recordOf(this);
       return askSandbox(ReflectSet, original, property, toSandbox(stored), original);
     },
-    defineProperty(_shell, property, descriptor) {
+    defineProperty(shell, property, descriptor) {
       if ('get' in descriptor || 'set' in descriptor) return false;
       const { original } = recordOf(this);
-      return askSandbox(ReflectSet, original, property, toSandbox(descriptor.value), original);
+      const current = askSandbox(ReflectGetOwnPropertyDescriptor, original, property);
+      const fixed = property === 'length' && Array.isArray(shell);
+      if (!staysAsDescribed(descriptor, current, fixed)) return false;
+      const defined = ObjectCreate(null) as PropertyDescriptor;
+      if ('value' in descriptor) defined.value = toSandbox(descriptor.value);
+      if ('writable' in descriptor) defined.writable = descriptor.writable;
+      if ('enumerable' in descriptor) defined.enumerable = descriptor.enumerable;
+      if ('configurable' in descriptor) defined.configurable = descriptor.configurable;
+      return askSandbox(ReflectDefineProperty, original, property, defined);
     },
     deleteProperty: () => false,
+    // The shell stays extensible: on any other the engine would refuse what the traps answer.
+    preventExtensions: () => false,
     apply(_shell, receiver: unknown, args: unknown[]) {
       const { original, holder, settles } = recordOf(this);
       const passed = args.map((arg) =>

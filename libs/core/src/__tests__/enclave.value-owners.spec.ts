@@ -274,6 +274,98 @@ describe.each(VMS)('whose value something is, in the %s', (_name, backend) => {
   });
 });
 
+describe.each(VMS)('an object of the script that code of the host works with, in the %s', (_name, backend) => {
+  /** Runs `work` on `mine` in the `toLocaleString` of an element of a global list, and answers what the script has then */
+  async function after(mine: string, work: (given: object) => void): Promise<unknown> {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const rows: unknown[] = [];
+    const row = { toLocaleString: (given: object) => (work(given), 'text') };
+    const enclave = new Enclave({
+      ...backend,
+      timeout: 10_000,
+      globals: { rows, fill: () => rows.push(row) },
+      allowFunctionsInGlobals: true,
+    });
+    try {
+      const result = await enclave.run(
+        `fill(); const mine = ${mine}; rows.toLocaleString(mine);
+         return { x: String(mine.x), y: String(mine.y), length: String(mine.length), keys: Object.keys(mine) };`,
+        async () => null,
+      );
+      if (!result.success) throw new Error(result.error?.message ?? 'script failed');
+      return result.value;
+    } finally {
+      enclave.dispose();
+      warn.mockRestore();
+    }
+  }
+
+  const described = { writable: true, enumerable: true, configurable: true };
+  const list = { x: 'undefined', y: 'undefined' };
+
+  it.each<[string, string, PropertyDescriptor, PropertyDescriptor, object]>([
+    ['its enumerability', 'x', { enumerable: false }, { value: 1, enumerable: false }, { x: '1', keys: [] }],
+    ['its value', 'x', { value: 2 }, { value: 2 }, { x: '2', keys: ['x'] }],
+    [
+      'a new property that is not enumerable',
+      'y',
+      { value: 2, writable: true, configurable: true },
+      { value: 2, enumerable: false },
+      { x: '1', y: '2', keys: ['x'] },
+    ],
+  ])('has %s as it was defined', async (_what, property, definition, expected, script) => {
+    let seen: unknown;
+    const own = await after('{ x: 1 }', (given) => {
+      Object.defineProperty(given, property, definition);
+      seen = Object.getOwnPropertyDescriptor(given, property);
+    });
+
+    expect(seen).toEqual({ ...described, ...expected });
+    expect(own).toEqual({ y: 'undefined', length: 'undefined', ...script });
+  });
+
+  it.each<[string, string, PropertyDescriptor]>([
+    ['not configurable', 'x', { value: 2, configurable: false }],
+    ['not writable', 'x', { value: 2, writable: false }],
+    ['an accessor', 'x', { get: () => 2 }],
+    ['new, without being configurable', 'y', { value: 2, writable: true }],
+    ['new, without being writable', 'y', { value: 2, configurable: true }],
+  ])('is as it was where the property would be %s', async (_what, property, definition) => {
+    let answer: unknown;
+    const own = await after('{ x: 1 }', (given) => {
+      answer = Reflect.defineProperty(given, property, definition);
+    });
+
+    expect(answer).toBe(false);
+    expect(own).toEqual({ x: '1', y: 'undefined', length: 'undefined', keys: ['x'] });
+  });
+
+  it.each<[string, PropertyDescriptor, object]>([
+    ['its value', { value: 1 }, { ...list, length: '1', keys: ['0'] }],
+    [
+      'all its fields',
+      { value: 1, writable: true, enumerable: false, configurable: false },
+      { length: '1', keys: ['0'] },
+    ],
+  ])('has the length of a list, defined with %s', async (_what, definition, script) => {
+    const own = await after('[1, 2]', (given) => {
+      Object.defineProperty(given, 'length', definition);
+    });
+
+    expect(own).toEqual({ ...list, ...script });
+  });
+
+  it('is read and listed after code of the host tried to freeze it', async () => {
+    let answers: unknown;
+    const own = await after('{ x: 1 }', (given) => {
+      answers = [Reflect.preventExtensions(given), Object.keys(given), Object.isExtensible(given)];
+    });
+
+    expect(answers).toEqual([false, ['x'], true]);
+    expect(own).toEqual({ x: '1', y: 'undefined', length: 'undefined', keys: ['x'] });
+  });
+});
+
 describe.each(VMS)('a function of another realm of the host, in the %s', (_name, backend) => {
   it('can be called when the object it is on was read as a property descriptor', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);

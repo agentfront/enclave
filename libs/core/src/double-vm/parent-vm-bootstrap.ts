@@ -2057,14 +2057,39 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         if ('get' in descriptor || 'set' in descriptor) {
           return false;
         }
-        return askForHost(__ag_ReflectSet, [value, property, toSandboxValue(descriptor.value), value]);
+        var current = askForHost(__ag_ReflectGetOwnPropertyDescriptor, [value, property]);
+        if (!staysAsDescribed(descriptor, current, isArray && property === 'length')) {
+          return false;
+        }
+        var defined = __ag_objectCreate(null);
+        if ('value' in descriptor) defined.value = toSandboxValue(descriptor.value);
+        if ('writable' in descriptor) defined.writable = descriptor.writable;
+        if ('enumerable' in descriptor) defined.enumerable = descriptor.enumerable;
+        if ('configurable' in descriptor) defined.configurable = descriptor.configurable;
+        return askForHost(__ag_ReflectDefineProperty, [value, property, defined]);
       },
       deleteProperty: function() {
+        return false;
+      },
+      // The shell stays extensible: on any other the engine would refuse what the traps answer.
+      preventExtensions: function() {
         return false;
       }
     });
     guardedHostArguments.set(guard, value);
     return guard;
+  }
+
+  /**
+   * Whether a property is still what a guard describes after a definition: writable, and configurable
+   * but for the length of an array ('fixed'). A field that a definition leaves out keeps its value on a
+   * property that is there, and is false on a new one or on an accessor that becomes data.
+   */
+  function staysAsDescribed(definition, current, fixed) {
+    var keepsKind = current !== undefined && ('value' in current || !('value' in definition));
+    var writable = 'writable' in definition ? definition.writable === true : keepsKind;
+    var configurable = 'configurable' in definition ? definition.configurable === true : current !== undefined;
+    return writable && (configurable || fixed);
   }
 
   function readForHost(holder, property) {

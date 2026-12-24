@@ -80,6 +80,27 @@ describe('the object a function behind createSecureProxy is called on', () => {
   });
 });
 
+describe('an argument of a function behind createSecureProxy with an ownership hook', () => {
+  it('has the properties the function defines on it', () => {
+    const prototype = {};
+    const label = createSecureProxy(
+      (item: object) => {
+        Object.defineProperty(item, 'x', { enumerable: false, configurable: true });
+        Object.defineProperty(item, 'y', { value: 2, writable: true, enumerable: true, configurable: true });
+      },
+      { ownedBySandbox: (value) => Object.getPrototypeOf(value) === prototype },
+    );
+    const mine = Object.assign(Object.create(prototype) as object, { x: 1 });
+
+    label(mine);
+
+    expect(Object.getOwnPropertyDescriptors(mine)).toEqual({
+      x: { value: 1, writable: true, enumerable: false, configurable: true },
+      y: { value: 2, writable: true, enumerable: true, configurable: true },
+    });
+  });
+});
+
 describe('a write through createSecureProxy', () => {
   const makeHost = () => ({ count: 1, nested: { label: 'nested' } });
 
