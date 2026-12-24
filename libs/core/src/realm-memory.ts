@@ -2213,7 +2213,11 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     },
     // \`apply\` of a function of another realm, \`callee\` as the script holds it
     onApply: !limited ? null : function (callee) {
-      return methodOf('apply', 2, function (given) { return apply(callee, given[0], argumentList(given[1], 'Function.apply')); });
+      return methodOf('apply', 2, function (given) {
+        // (Without a list: no arguments. Reflect.apply asks for one.)
+        var list = given[1] === undefined || given[1] === null ? [] : given[1];
+        return apply(callee, given[0], argumentList(list, 'Function.apply'));
+      });
     },
     // What a for...of goes through. It holds one item at a time, so an iterator helper is asked for
     // them directly, and may have more than a list

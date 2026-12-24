@@ -384,6 +384,23 @@ describe('large steps', () => {
       },
     );
 
+    it.each([0, 1 << 20])(
+      'apply without a list calls with no arguments, with a memoryLimit of %d',
+      async (memoryLimit) => {
+        const count = (...all: unknown[]) => all.length;
+        const enclave = new Enclave({ ...vm, memoryLimit, allowFunctionsInGlobals: true, globals: { count } });
+        try {
+          const result = await enclave.run(
+            'const own = (...all) => all.length; return [count.apply(null), count.apply(null, null), own.apply(null), Math.max.apply(Math), count.apply(null, [1, 2])];',
+          );
+          expect(result.error?.message).toBeUndefined();
+          expect(result.value).toEqual([0, 0, 0, -Infinity, 2]);
+        } finally {
+          enclave.dispose();
+        }
+      },
+    );
+
     it('a text spread into a call gives an item for each character', async () => {
       const result = await run(`return ((...all) => all.length)(...'\\u{1F600}'.repeat(4000));`, {
         memoryLimit: 1 << 16,
