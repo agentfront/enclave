@@ -63,6 +63,44 @@ describe('a function behind createSecureProxy', () => {
   });
 });
 
+describe('the object a function behind createSecureProxy is called on', () => {
+  it('is the one the function was read from, whatever realm they are of', () => {
+    class Counter {
+      #count = 0;
+      add(): number {
+        this.#count += 1;
+        return this.#count;
+      }
+    }
+    const table = runInOwnRealm(`new Map([['a', 1]])`, {}) as Map<string, number>;
+    const host = createSecureProxy({ counter: new Counter(), make: () => new Counter(), table });
+
+    expect([host.counter.add(), host.counter.add(), host.make().add()]).toEqual([1, 2, 1]);
+    expect([host.table.get('a'), host.table.size]).toEqual([1, 1]);
+  });
+});
+
+describe('an argument of a function behind createSecureProxy with an ownership hook', () => {
+  it('has the properties the function defines on it', () => {
+    const prototype = {};
+    const label = createSecureProxy(
+      (item: object) => {
+        Object.defineProperty(item, 'x', { enumerable: false, configurable: true });
+        Object.defineProperty(item, 'y', { value: 2, writable: true, enumerable: true, configurable: true });
+      },
+      { ownedBySandbox: (value) => Object.getPrototypeOf(value) === prototype },
+    );
+    const mine = Object.assign(Object.create(prototype) as object, { x: 1 });
+
+    label(mine);
+
+    expect(Object.getOwnPropertyDescriptors(mine)).toEqual({
+      x: { value: 1, writable: true, enumerable: false, configurable: true },
+      y: { value: 2, writable: true, enumerable: true, configurable: true },
+    });
+  });
+});
+
 describe('a write through createSecureProxy', () => {
   const makeHost = () => ({ count: 1, nested: { label: 'nested' } });
 

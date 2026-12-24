@@ -925,12 +925,7 @@ export class VmAdapter implements SandboxAdapter {
 
       // Every call into a host function passed in `globals` goes through this gate
       // (abort check, maxGlobalFunctionCalls, result sanitization, safe errors).
-      const globalFunctionGate = createGlobalFunctionGate(
-        executionContext,
-        realmBridge,
-        unwrapHostValue,
-        airlock.isRealmValue,
-      );
+      const globalFunctionGate = createGlobalFunctionGate(executionContext, realmBridge, unwrapHostValue);
 
       // The host side of the runtime: only the direct-mode tool call function and the value
       // globals. The sandbox realm has intrinsics of its own; it is given none of the host's.

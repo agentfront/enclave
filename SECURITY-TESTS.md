@@ -33,9 +33,9 @@ What stays in this repository are the functional suites, which hold no attempt: 
 
 ### CI
 
-CI runs the security tests for every push to this repository, which includes the branches of its pull requests (job "Security tests" in `.github/workflows/push.yml`). The job checks the submodule out at the commit this repository pins, with the secret `SECURITY_TESTS_TOKEN`, a token that can only read that repository. Pushes from forks and from Dependabot do not have the secret and do not run the job; without the secret the job fails rather than skipping.
+CI runs the security tests for every push to this repository, which includes the branches of its pull requests (the jobs "Security tests" and "Security tests (Node.js 26)" in `.github/workflows/push.yml`). The first runs all of them with the Node.js version in `.nvmrc`, the second runs `specs/core` on Node.js 26. Each checks the submodule out at the commit this repository pins, with the secret `SECURITY_TESTS_TOKEN`, a token that can only read that repository. Pushes from forks and from Dependabot do not have the secret and do not run the jobs; without the secret a job fails rather than skipping.
 
-The logs of that CI are public, so the job runs the tests with `--summary` (`scripts/security-tests.mjs`): every part runs as a child process whose output is discarded, and what is printed is a count per part. No test name, no script, no value and no path reaches the log, and the job uploads no report. A failure is reproduced locally with `yarn test:security`. The other jobs (Test, Browser E2E) do not check the submodule out, so their logs and reports hold the public suites only.
+The logs of that CI are public, so both jobs run the tests with `--summary` (`scripts/security-tests.mjs`): every part runs as a child process whose output is discarded, and what is printed is a count per part. No test name, no script, no value and no path reaches the log, and the jobs upload no report. A failure is reproduced locally with `yarn test:security`. The other jobs (Test, Browser E2E) do not check the submodule out, so their logs and reports hold the public suites only.
 
 `yarn test-script` puts a random canary in the host's environment and snapshots the host's built-in prototypes around every case. A case that leaks the canary or changes the host is reported as `BYPASS` whatever it expected (exit code 3).
 
