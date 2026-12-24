@@ -622,7 +622,14 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
   function isPlainList(source) {
     if (typeof source === 'string') return true;
     if (!ownArray(source) || apply(hasOwn, source, [iteratorSymbol])) return false;
-    var proto = getPrototypeOf(source);
+    var proto = null;
+    try {
+      proto = getPrototypeOf(source);
+    } catch (error) {
+      // The engine does not take that answer for a frozen list, whose items are counted like those of a class
+      if (!(error instanceof TypeErrorCtor)) throw error;
+      return false;
+    }
     return proto === null || (proto === arrayProto && proto[iteratorSymbol] === arrayItems);
   }
 
@@ -704,6 +711,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         return made;
       }, given[1]]);
     }
+    if (name === 'flat') return ofCopy.flattened(copy, given[0], fillNext);
     return apply(ofCopy[name], copy, given);
   }
 
@@ -814,8 +822,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // length once, so what is counted is what the result is made of. The pass walks the nesting
     // with a list of its own, so the depth of the nesting is not the depth of a call stack, and
     // it stops at the limit: by the slots counted so far, and by the arrays entered (an array
-    // of empty arrays has nothing to count and everything to visit).
-    function flatten(root, rootLength, levels, target, plain, own) {
+    // of empty arrays has nothing to count and everything to visit). \`fillInside\`, given for a copy
+    // of a list of another realm (see onCopy), copies an array inside it, when the pass enters it.
+    function flatten(root, rootLength, levels, target, plain, own, fillInside) {
       var budget = memoryLimit / BYTES;
       var slots = rootLength;
       var entered = 0;
@@ -846,7 +855,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
             refuse('Array.flat', (slots > entered ? slots : entered) * BYTES);
           }
           top++;
-          sources[top] = item;
+          var inside = [];
+          sources[top] = fillInside !== undefined && fillInside(inside, 0, false, item) ? inside : item;
           lengths[top] = length;
           depths[top] = depths[top - 1] - 1;
           next[top] = 0;
@@ -862,19 +872,21 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       }
       return count;
     }
+    function flattened(receiver, depth, fillInside) {
+      var length = toLength(receiver.length);
+      var levels = depth === undefined ? 1 : toInteger(depth);
+      if (levels < 0) levels = 0;
+      var ofKind = emptyOfKind(receiver);
+      var target = ofKind === null ? [] : ofKind;
+      var own = isArray(receiver) ? length : 0;
+      var count = flatten(receiver, length, levels, target, ofKind === null, own, fillInside);
+      charge(count - own);
+      return target;
+    }
     patch(arrayProto, 'flat', function (original) {
       return function flat(depth) {
         var receiver = toObject(this);
-        if (receiver === null) return apply(original, this, arguments);
-        var length = toLength(receiver.length);
-        var levels = depth === undefined ? 1 : toInteger(depth);
-        if (levels < 0) levels = 0;
-        var ofKind = emptyOfKind(receiver);
-        var target = ofKind === null ? [] : ofKind;
-        var own = isArray(receiver) ? length : 0;
-        var count = flatten(receiver, length, levels, target, ofKind === null, own);
-        charge(count - own);
-        return target;
+        return receiver === null ? apply(original, this, arguments) : flattened(receiver, depth);
       };
     });
     // flatMap: what the callback hands back is counted as it comes
@@ -1380,7 +1392,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
 
     ofCopy.join = joinBefore;
     ofCopy.joined = joined;
-    var longer = ['concat', 'flat', 'flatMap', 'toSpliced'];
+    ofCopy.flattened = flattened;
+    var longer = ['concat', 'flatMap', 'toSpliced'];
     for (var g = 0; g < longer.length; g++) ofCopy[longer[g]] = arrayProto[longer[g]];
 
     // repeat, padStart, padEnd: the receiver and the count are converted here, once
@@ -2105,7 +2118,8 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     // a method that makes a longer list or a text: this realm's method of the name, on a copy of
     // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
     // is called; for flatMap one item, and \`fillNext\` the next one from an index on; for a text the items
-    // up to the first object, and \`fillNext\` the one at an index. \`handOver\`, if given, answers with the
+    // up to the first object, and \`fillNext\` the one at an index; for flat \`fillNext\` copies a list inside
+    // the list, given as the script holds it, or answers false. \`handOver\`, if given, answers with the
     // list the script gets for the one that was made.
     onCopy: !limited ? null : function (name, arity, list, fill, fillNext, handOver) {
       return methodOf(name, arity, function (given) {

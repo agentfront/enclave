@@ -329,6 +329,37 @@ describe('large steps', () => {
       ]);
     });
 
+    it('frozen data gives the same answers as other data', async () => {
+      const freeze = <T>(value: T): T => {
+        if (typeof value === 'object' && value !== null) Object.values(value).forEach(freeze);
+        return Object.freeze(value);
+      };
+      const make = () => [
+        [{ id: 1 }, [{ id: 2 }, [3, 4]]],
+        [5, 6],
+      ];
+      const code = `const ids = (list) => list.map((x) => (Array.isArray(x) ? x.length : (x.id ?? x)));
+        const [first, ...others] = numbers; const count = (...all) => all.length;
+        return [ids(rows.flat()), ids(rows.flat(2)), ids(rows.flat(Infinity)), rows.flat(0).length,
+          rows.flat()[1] === rows.flat()[1], [...numbers].length, count(0, ...numbers), others.length,
+          Math.max(...numbers), [...numbers, 9], numbers.concat(numbers).length, String(numbers)];`;
+
+      const answers: unknown[] = [];
+      for (const globals of [
+        { rows: make(), numbers: [3, 1] },
+        { rows: freeze(make()), numbers: freeze([3, 1]) },
+      ]) {
+        const enclave = new Enclave({ ...vm, globals, timeout: 20000 });
+        const result = await enclave.run(code);
+        enclave.dispose();
+        expect(result.error?.message).toBeUndefined();
+        answers.push(result.value);
+      }
+
+      const expected = [[1, 2, 5, 6], [1, 2, 2, 5, 6], [1, 2, 3, 4, 5, 6], 2, true, 2, 3, 1, 3, [3, 1, 9], 4, '3,1'];
+      expect(answers).toEqual([expected, expected]);
+    });
+
     it('without a memory limit the answers are the same', async () => {
       const result = await run(
         'const list = [4, 2]; const [a, ...b] = list; return [Math.max(...list, 9), a, b, 3n ** 4n === 81n];',

@@ -146,36 +146,40 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
     const { mostSlots, anotherItem } = accounting;
     let collected: unknown[] | undefined;
     // An item as the script holds it, read off the list once and through the membrane, like the script reads it
-    const itemAt = (list: unknown[], index: number): unknown => {
+    const itemAt = (list: unknown[], index: number, secure: unknown[]): unknown => {
       const own = ReflectGetOwnPropertyDescriptor(list, index);
       if (own && !own.writable && !own.configurable && isReference(own.value)) {
         // (An object in a frozen list cannot be read behind a proxy of the list: a method of the list answers with it)
-        if (ReflectGet(list, 'at') === HostArrayAt) return toRealm((hostValue as unknown[]).at(index));
+        if (ReflectGet(list, 'at') === HostArrayAt) return toRealm(secure.at(index));
         if (ReflectGet(list, 'slice') === HostArraySlice) {
-          return toRealm((hostValue as unknown[]).slice(index, index + 1)[0]);
+          return toRealm(secure.slice(index, index + 1)[0]);
         }
       }
-      return toRealm(ReflectGet(hostValue as object, index, hostValue));
+      return toRealm(ReflectGet(secure, index, secure));
     };
     const makesText = name === 'join' || name === 'toString' || name === 'toLocaleString';
-    const fill = (copy: unknown[], from: number, one = false): void => {
+    // (`inside`: a list inside the list, as the script holds it, to copy in the place of the list)
+    const fill = (copy: unknown[], from: number, one = false, inside?: object): boolean => {
       if (of === 'iterator') {
         // The host makes the list, of one item more than the limit holds at most
         collected = (hostValue as { take(most: number): { toArray(): unknown[] } }).take(mostSlots + 1).toArray();
         anotherItem(collected.length);
         copy.length = collected.length;
-        return;
+        return true;
       }
-      const list = value as unknown[];
+      const secure = (inside ? inward.get(inside) : hostValue) as unknown[] | undefined;
+      if (!secure) return false;
+      const list = unwrapSecureProxy(secure);
       const length = from === 0 ? list.length : copy.length;
       const end = one ? from + 1 : length;
       for (let i = from; i < end; i++) {
         if (!(i in list)) continue;
-        copy[i] = itemAt(list, i);
+        copy[i] = itemAt(list, i, secure);
         // (Its callback, or the text of an object, is asked for before the next item is read)
         if (name === 'flatMap' || (makesText && isReference(copy[i]))) break;
       }
       if (copy.length !== length) copy.length = length;
+      return true;
     };
     // The list goes to the host through the membrane, which stands in front of what the script made. A list
     // with members of its own in the place of the two methods gives an ordinary one.

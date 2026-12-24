@@ -1689,6 +1689,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const iteratorHelperPrototype = typeof Iterator === 'function' && typeof Iterator.prototype.map === 'function'
     ? __ag_ReflectGetPrototypeOf([].values().map(function() {})) : null;
 
+  // The lists inside a list that 'flat' copied, each with what hands over its items, by the form in which the script holds it
+  const listsInside = new WeakMap();
+
   /**
    * The inner realm's own method in place of 'value', a method that can make far more than 'obj', the
    * value of this realm or of the host it was read off, which the script holds as 'proxy'. Null for
@@ -1715,15 +1718,17 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         __ag_innerMembrane.wrap(guarded(function() { return __ag_String(obj); }), true));
     }
     var collected = null;
-    var fill = guarded(ofRealm ? function(copy, from, one) { copyItems(name, obj, copy, from, one, toScriptValue); } :
+    var fill = guarded(ofRealm ? function(copy, from, one, inside) {
+      return copyItems(name, obj, copy, from, one, toScriptValue, inside);
+    } :
       name === 'toArray' ? function(copy) {
         // The host makes the list, of one item more than the limit holds at most
         var items = obj.take(accounting.mostSlots + 1).toArray();
         accounting.anotherItem(items.length);
         copy.length = items.length;
         collected = items;
-      } : function(copy, from, one) {
-        copyItems(name, obj, copy, from, one, toSandboxValue);
+      } : function(copy, from, one, inside) {
+        return copyItems(name, obj, copy, from, one, toSandboxValue, inside);
       });
     var handOver = ofRealm ? undefined : guarded(function(made) {
       if (collected !== null) {
@@ -1743,8 +1748,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * into 'copy', an array of the script's realm, each as the script may hold it ('asHeld'). For flatMap,
    * whose callback can change the list, it is the first item at or after 'from', for a method that makes
    * a text the items up to the first object, whose text can, and with 'one' the item at 'from' alone.
+   * For flat, 'inside' can be a list inside the first one, as the script holds it, which is copied in the
+   * place of 'list', its items handed over like that one was. The answer is false if it is not one of those.
    */
-  function copyItems(name, list, copy, from, one, asHeld) {
+  function copyItems(name, list, copy, from, one, asHeld, inside) {
+    if (inside !== undefined) {
+      var held = listsInside.get(inside);
+      if (held === undefined) return false;
+      list = held.list;
+      asHeld = held.asHeld;
+    }
     if (name === 'toArray') {
       var next = list.next;
       for (var count = 0; ; count++) {
@@ -1762,11 +1775,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var makesText = name === 'join' || name === 'toString' || name === 'toLocaleString';
     for (var i = from; i < end; i++) {
       if (!(i in list)) continue;
-      var item = asHeld(list[i]);
+      var value = list[i];
+      var item = asHeld(value);
       copy[i] = item;
+      if (name === 'flat' && item !== value && __ag_ArrayIsArray(value)) listsInside.set(item, { list: value, asHeld: asHeld });
       if (name === 'flatMap' || (makesText && item !== null && (typeof item === 'object' || typeof item === 'function'))) break;
     }
     if (copy.length !== length) copy.length = length;
+    return true;
   }
 
   /** A function of this realm that answers with a fixed text (see hostFunctionText). */
