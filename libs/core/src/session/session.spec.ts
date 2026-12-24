@@ -1,9 +1,22 @@
 import { EventType, generateCallId } from '@enclave-vm/types';
 import type { StreamEvent, CallId } from '@enclave-vm/types';
-import { Session, createSession } from './session';
+import { Session, createSession as createLibrarySession } from './session';
 import { SessionEmitter, createSessionEmitter } from './session-emitter';
 import { SessionStateMachine, createSessionStateMachine } from './session-state-machine';
 import type { ToolResult } from '../session-types';
+
+/** The sessions of a test: one that runs has a heartbeat timer until it ends, and Jest waits for that timer */
+const sessions: Session[] = [];
+
+function createSession(options?: Parameters<typeof createLibrarySession>[0]): Session {
+  const session = createLibrarySession(options);
+  sessions.push(session);
+  return session;
+}
+
+afterEach(async () => {
+  await Promise.all(sessions.splice(0).map((session) => session.cancel()));
+});
 
 describe('Session Module', () => {
   describe('SessionStateMachine', () => {
