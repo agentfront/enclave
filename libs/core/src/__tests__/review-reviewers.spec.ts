@@ -288,7 +288,8 @@ describe('reviewers', () => {
       enclave.dispose();
       runner.dispose();
     }
-  });
+    // Most of the time goes into loading the two built entries, which takes seconds on a slow machine
+  }, 60_000);
 
   it('sends the key over https only, or over http to a loopback host', () => {
     for (const baseUrl of [

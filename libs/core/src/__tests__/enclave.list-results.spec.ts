@@ -399,6 +399,36 @@ describe.each(VMS)('lists in a script, $name', ({ doubleVm }) => {
     });
   });
 
+  it('the objects that Object() makes of a text or a number, and Object.create() of an object', async () => {
+    const value = await valueOf(
+      `const made = [Object('a-b'), Object(5), Object(Object('a')), Object('a-b').split('-'), Object.create({ id: 1 })];
+       const seen = [];
+       const back = made.map((value) => {
+         const note = function () { seen.push(this === value); };
+         value.note = note;
+         value.note();
+         return value.note === note;
+       });
+       const text = Object('a-b');
+       return {
+         seen,
+         back,
+         instances: [text instanceof String, Object(5) instanceof Number],
+         json: JSON.stringify({ text, number: Object(5) }),
+         used: [text + 'c', Object(5) + 1, Object(text) === text],
+       };`,
+      { doubleVm, preset: 'standard' },
+    );
+
+    expect(value).toEqual({
+      seen: [true, true, true, true, true],
+      back: [true, true, true, true, true],
+      instances: [true, true],
+      json: '{"text":"a-b","number":5}',
+      used: ['a-bc', 6, true],
+    });
+  });
+
   it.each([
     ['slice', 'list.slice()'],
     ['map', 'list.map((item) => item)'],
