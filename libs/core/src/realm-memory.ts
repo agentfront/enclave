@@ -1827,18 +1827,27 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
 
     // Promise.all and the functions like it keep something for every item of their source, which is one
     // list like the arguments of a call. They answer every failure with a promise that is rejected, so
-    // the source is read when they read it: its Symbol.iterator once, and what that answers is theirs to
-    // judge.
+    // the source is read, or refused, when they read it: its Symbol.iterator once, and what that answers is
+    // theirs to judge.
     var together = PromiseCtor === undefined ? [] : ['all', 'allSettled', 'any', 'race'];
     for (var w = 0; w < together.length; w++) {
       (function (name) {
         var label = 'Promise.' + name;
         patch(PromiseCtor, name, function (original) {
           return { method(items) {
-            if (isPlainList(items)) checkLength(items.length, label);
-            else if (isObject(items)) {
+            var refusal = null;
+            var plain = isPlainList(items);
+            if (plain) {
+              try {
+                checkLength(items.length, label);
+              } catch (error) {
+                refusal = { error: error };
+              }
+            }
+            if (refusal !== null || (!plain && isObject(items))) {
               var counted = {};
               counted[iteratorSymbol] = { get: function () {
+                if (refusal !== null) throw refusal.error;
                 var iterate = items[iteratorSymbol];
                 if (typeof iterate !== 'function') return iterate;
                 return function () { return countedSteps(apply(iterate, items, []), oneList(label)); };
