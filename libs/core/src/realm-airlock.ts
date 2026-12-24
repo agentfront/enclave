@@ -445,8 +445,13 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         // the host object behind it, and passes no other receiver on to host code.
         const receiver = toHost(thisArg);
         if (receiver !== thisArg || !isReference(thisArg)) {
-          // Not in the block below: what it throws is an error of the realm already
-          const own = realmMethodFor(method, receiver, thisArg, hostProxy);
+          let own: ((...args: unknown[]) => unknown) | undefined;
+          try {
+            own = realmMethodFor(method, receiver, thisArg, hostProxy);
+          } catch (thrown) {
+            throw thrownToRealm(thrown);
+          }
+          // Not in a block: what it throws is an error of the realm already
           if (own !== undefined) return ReflectApply(own, undefined, passed);
         }
         try {
