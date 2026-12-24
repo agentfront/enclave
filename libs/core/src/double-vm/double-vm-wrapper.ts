@@ -29,7 +29,7 @@ import { createConsoleSink } from '../console-handler';
 import { hasHostStackReserve } from '../stack-reserve';
 import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
-import { guardSandboxRejections } from '../sandbox-rejections';
+import { chainedByScript, guardSandboxRejections } from '../sandbox-rejections';
 import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   createHostGlobalFunctionInvoker,
@@ -389,6 +389,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
     // names the ones that can make far more than they are called on (see growingBuiltinMethod).
     Object.defineProperty(parentContext, '__host_isBuiltinMethod__', {
       value: (fn: unknown, receiver: unknown) => growingBuiltinMethod(fn, receiver)?.name ?? isBuiltinMethod(fn),
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // What such a method made, on its way to the script
+    Object.defineProperty(parentContext, '__host_chainedByScript__', {
+      value: chainedByScript,
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
     });

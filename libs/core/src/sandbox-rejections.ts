@@ -22,6 +22,8 @@
  *   promise is not a promise of the engine at all: a promise library reports the rejections of
  *   its own promise type by emitting the event itself, and Node.js never does that for a script.
  *
+ * A promise that a script chains on one of the host is the script's too, whatever its realm: see {@link chainedByScript}.
+ *
  * A reason is never read, formatted or passed on here. Formatting one with `util.inspect`, as a
  * log line or Node's printer for an uncaught error would, calls a method the value can supply
  * (`nodejs.util.inspect.custom`) with the host's own `inspect` function as an argument. (The
@@ -46,9 +48,14 @@ import { types } from './value-brands';
 
 // Captured at load: the wrapper runs long after scripts have run, and must not depend on
 // anything that could have been replaced in the meantime.
+const HostPromise = Promise;
 const HostPromisePrototype: object = Promise.prototype;
+const PromiseThen = Promise.prototype.then;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ReflectApply = Reflect.apply;
+const ReflectDefineProperty = Reflect.defineProperty;
+const ReflectDeleteProperty = Reflect.deleteProperty;
+const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const isEnginePromise: (value: unknown) => boolean = types.isPromise;
 
 /** How far up a prototype chain a promise is followed before it is taken for a foreign one */
@@ -91,6 +98,46 @@ export function isHostPromise(promise: unknown): boolean {
  */
 function isSandboxPromise(value: unknown): boolean {
   return isEnginePromise(value) && !isHostPromise(value);
+}
+
+/** The methods of a promise of the host that make another promise */
+const CHAINING_METHODS: ReadonlySet<unknown> = new Set([
+  PromiseThen,
+  Promise.prototype.catch,
+  Promise.prototype.finally,
+]);
+
+const ignoreRejection = (): void => undefined;
+
+/**
+ * Takes what a built-in method of the host made for a script, and hands it on.
+ *
+ * A promise that a script chains on one of the host (with `then`, `catch` or `finally`) is of the host realm, but it is
+ * the script's: like the rejections of its other promises, those of this one are not the application's to handle. The
+ * promise it is chained on is left as it is.
+ *
+ * @param method The method that was called
+ * @param made What it returned
+ */
+export function chainedByScript<T>(method: unknown, made: T): T {
+  if (!CHAINING_METHODS.has(method) || !isEnginePromise(made)) {
+    return made;
+  }
+  const promise = made as object;
+  // `then` makes its own promise with the constructor it finds: for a class of the host, the plain one here
+  const lent =
+    ObjectGetPrototypeOf(promise) !== HostPromisePrototype &&
+    !ReflectGetOwnPropertyDescriptor(promise, 'constructor') &&
+    ReflectDefineProperty(promise, 'constructor', { value: HostPromise, configurable: true });
+  try {
+    ReflectApply(PromiseThen, promise, [undefined, ignoreRejection]);
+  } catch {
+    // The class of the host makes no other promise: there is nothing more to do for this one
+  }
+  if (lent) {
+    ReflectDeleteProperty(promise, 'constructor');
+  }
+  return made;
 }
 
 type Emit = (this: unknown, event: string | symbol, ...args: unknown[]) => boolean;

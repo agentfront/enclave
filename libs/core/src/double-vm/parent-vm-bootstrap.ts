@@ -1361,6 +1361,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostMemoryTrack = typeof __host_memory_track__ === 'function' ? __host_memory_track__ : function(){};
     const hostInvokeGlobal = typeof __host_invokeGlobal__ === 'function' ? __host_invokeGlobal__ : null;
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
+    const hostChainedByScript = typeof __host_chainedByScript__ === 'function' ? __host_chainedByScript__ : function(method, made) { return made; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
     // Fail closed without the classifier: every host function read off a host value is refused.
@@ -1392,6 +1393,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_memory_track__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_chainedByScript__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_hasEngineStack__; } catch (e) { /* ignore */ }
@@ -3086,7 +3088,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         }
         // A built-in method of host data: script callbacks receive wrapped host values, and the
         // result is wrapped (an array is copied into this realm first).
-        return wrapHostBuiltinResult(__ag_ReflectApply(obj, undefined, guardCallbacksForHost(args)));
+        return wrapHostBuiltinResult(
+          hostChainedByScript(forwardedMethods.get(obj), __ag_ReflectApply(obj, undefined, guardCallbacksForHost(args)))
+        );
       },
       // Constructing a HOST function would hand back a raw host instance without passing the
       // gate, so it is refused. Realm-owned values keep NO construct trap (undefined here means
