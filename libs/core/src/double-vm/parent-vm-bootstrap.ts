@@ -15,6 +15,7 @@ import type { NormalizedToolNamespace } from '@enclave-vm/ast';
 import type { SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import type { SecurityLevel } from '../types';
 import {
+  GROWING_LIST_METHODS,
   HOST_VALUE_READ_ONLY_MESSAGE,
   HOST_REGEXP_MESSAGE,
   NOT_PROVIDED_MESSAGE,
@@ -1676,7 +1677,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   ]);
   const growingMethods = new WeakMap([
     [__ag_ReflectGetPrototypeOf(__ag_ReflectGetPrototypeOf([].values())), ['toArray']],
-    [Array.prototype, ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString']]
+    [Array.prototype, ${JSON.stringify(GROWING_LIST_METHODS)}]
   ].flatMap(([prototype, names]) =>
     names.filter((name) => typeof prototype[name] === 'function').map((name) => [prototype[name], name])));
 

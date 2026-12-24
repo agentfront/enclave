@@ -232,7 +232,15 @@ export interface GrowingBuiltinMethod {
 }
 
 /** The methods of a list that make a longer list or a text. */
-export const GROWING_LIST_METHODS = ['concat', 'flat', 'flatMap', 'toSpliced', 'join', 'toString', 'toLocaleString'];
+export const GROWING_LIST_METHODS = [
+  'concat',
+  'flat',
+  'flatMap',
+  'toSpliced',
+  'join',
+  'toString',
+  'toLocaleString',
+] as const;
 
 /**
  * The built-in methods that make a longer list or a text (of a list, of a `String` object, `toArray`
