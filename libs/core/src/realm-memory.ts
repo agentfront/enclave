@@ -593,9 +593,9 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         }
         return { done: false, value: value };
       } },
-      return: { value: function (value) {
+      return: { value: function () {
         var close = iterator.return;
-        return typeof close === 'function' ? apply(close, iterator, [value]) : { done: true, value: value };
+        return typeof close === 'function' ? apply(close, iterator, arguments) : { done: true, value: arguments[0] };
       } }
     });
   }
@@ -703,7 +703,7 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
     }
   }
 
-  /** Before Object.entries: see where it is patched. Answers with the pairs of a proxy that a script made. */
+  /** Before Object.entries: see where it is patched. Answers with the pairs where it makes them itself. */
   var checkEntries = function () {};
 
   // What Symbol.iterator of an iterator helper is, and the functions the membrane answers with for one
@@ -1076,6 +1076,10 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
       // (An array can have members beside its items)
       if (!(isArray(value) && value.length * 3 * BYTES > memoryLimit) && ownKeys(value).length * 3 * BYTES <= memoryLimit) return;
       checkLength(apply(keysOf, ObjectCtor, [value]).length * 3, 'Object.entries');
+      // (The value of one member can change which of the next ones are listed: counted as they come)
+      var pairs = entriesOf(value);
+      if (pairs.length > 0 && standsForText(value, pairs[0])) makes(pairs.length, 'Object.entries');
+      return pairs;
     };
     function entriesOf(value) {
       var keys = ownKeys(value);
@@ -1879,13 +1883,13 @@ export function realmArrayAccountingSource(memoryLimit: number, setConstructor =
         patch(PromiseCtor, name, function (original) {
           return { method(items) {
             var refusal = null;
-            var plain = isPlainList(items);
-            if (plain) {
-              try {
-                checkLength(itemsOf(items, 0), label);
-              } catch (error) {
-                refusal = { error: error };
-              }
+            var plain = false;
+            try {
+              plain = isPlainList(items);
+              if (plain) checkLength(itemsOf(items, 0), label);
+            } catch (error) {
+              // (What can't be asked whether it is a list fails when its Symbol.iterator is read)
+              if (plain) refusal = { error: error };
             }
             if (refusal !== null || (!plain && isObject(items))) {
               var counted = {};

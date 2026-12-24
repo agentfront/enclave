@@ -402,12 +402,12 @@ describe('large steps', () => {
     );
 
     it('a text spread into a call gives an item for each character', async () => {
-      const result = await run(`return ((...all) => all.length)(...'\\u{1F600}'.repeat(4000));`, {
+      const result = await run(`return ((...all) => all.length)(...'\\u{1F600}'.repeat(4500));`, {
         memoryLimit: 1 << 16,
       });
 
       expect(result.error?.message).toBeUndefined();
-      expect(result.value).toBe(4000);
+      expect(result.value).toBe(4500);
     });
 
     it('without a memory limit the answers are the same', async () => {
