@@ -11,8 +11,8 @@ import type { CallToolOptions, ExecutionContext, SecureProxyLevelConfig } from '
 import type { GlobalFunctionCallGate } from './global-function-gate';
 import { sanitizeValue } from './value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from './bounded-json';
-import { createSafeError, createSafeTypeError } from './safe-error';
-import { CallRefusedError } from './refused-call';
+import { createSafeError, createSafeTypeError, thrownMember } from './safe-error';
+import { isCallRefused } from './refused-call';
 import { ReferenceSidecar } from './sidecar/reference-sidecar';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { ReferenceConfig, isReferenceId } from './sidecar/reference-config';
@@ -300,14 +300,13 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
 
       return throwOnError ? value : plainResult({ success: true, data: value });
     } catch (error: unknown) {
-      if (error instanceof CallRefusedError) throw createSafeError(error.message);
+      if (isCallRefused(error)) throw createSafeError(error.message);
       // SECURITY: Re-throw with safe error to prevent prototype chain escape attacks
       // This is critical - the original error from the tool handler could expose
       // the host Function constructor via error.constructor.constructor
-      const err = error as Error;
-      const message = `Tool call failed: ${toolName} - ${err.message || 'Unknown error'}`;
+      const message = `Tool call failed: ${toolName} - ${thrownMember(error, 'message') || 'Unknown error'}`;
+      const code = thrownMember(error, 'code');
       if (!throwOnError) {
-        const code = (error as { code?: unknown } | null)?.code;
         return plainResult({
           success: false,
           error: plainResult({
@@ -318,7 +317,6 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
           }),
         });
       }
-      const code = (error as { code?: unknown } | null)?.code;
       throw createSafeError(message, 'Error', typeof code === 'string' ? code : undefined);
     }
   }

@@ -18,11 +18,11 @@ const safeErrors = new WeakSet<object>();
 
 /**
  * A member of something that code of the host threw, for a message about it: a text or a number, read once. Undefined
- * for a member of any other type, which is not converted, and for one that throws when it is read.
+ * for a member of any other type, which is not converted, for one that throws when it is read, and for a primitive.
  */
-export function thrownMember(thrown: object, member: 'name' | 'message' | 'code'): string | number | undefined {
+export function thrownMember(thrown: unknown, member: 'name' | 'message' | 'code'): string | number | undefined {
   try {
-    const value: unknown = ReflectGet(thrown, member);
+    const value: unknown = ReflectGet(thrown as object, member);
     return typeof value === 'string' || typeof value === 'number' ? value : undefined;
   } catch {
     return undefined;

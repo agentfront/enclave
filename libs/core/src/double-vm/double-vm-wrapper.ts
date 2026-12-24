@@ -14,7 +14,7 @@ import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel }
 import { sanitizeValue, checkSerializedSize } from '../value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from '../bounded-json';
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
-import { createSafeError } from '../safe-error';
+import { createSafeError, thrownMember } from '../safe-error';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
 import {
   MemoryTracker,
@@ -46,7 +46,7 @@ import {
 import type { DoubleVmConfig, SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import { generateParentVmBootstrap } from './parent-vm-bootstrap';
 import { serializePatterns, DEFAULT_SUSPICIOUS_PATTERNS } from './suspicious-patterns';
-import { CallRefusedError, refusedCallOf } from '../refused-call';
+import { isCallRefused, refusedCallOf } from '../refused-call';
 
 /**
  * The errors the direct tool path raises itself for a result it refuses, with the code a script
@@ -713,20 +713,19 @@ export class DoubleVmWrapper implements SandboxAdapter {
         return outgoing;
       } catch (error: unknown) {
         if (handlerCompleted) executionContext.onToolBridgeFailure?.();
-        if (error instanceof CallRefusedError) throw createSafeError(error.message);
+        if (isCallRefused(error)) throw createSafeError(error.message);
         // SECURITY: Use createSafeError to prevent prototype chain escape attacks
         // This is critical - the original error from the tool handler could expose
         // the host Function constructor via error.constructor.constructor
-        const err = error as Error;
         // A result refused here keeps its own code and text, as through the string bridge.
         const refused = resultRefusals.get(error as object);
         if (refused) {
-          throw createSafeError(err.message, 'Error', refused);
+          throw createSafeError((error as Error).message, 'Error', refused);
         }
         // The code marks a failure of the tool itself (not a refusal by the enclave), which a
         // script's `callTool(..., { throwOnError: false })` receives as a result object.
         throw createSafeError(
-          `Tool call failed: ${toolName} - ${err.message || 'Unknown error'}`,
+          `Tool call failed: ${toolName} - ${thrownMember(error, 'message') || 'Unknown error'}`,
           'Error',
           'TOOL_CALL_FAILED',
         );
