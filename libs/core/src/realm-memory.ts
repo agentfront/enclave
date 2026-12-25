@@ -223,7 +223,11 @@ export const REALM_ACCOUNTING_SOURCE = `
   var speciesSymbol = Symbol.species;
   var spreadableSymbol = Symbol.isConcatSpreadable;
   var asyncIteratorSymbol = Symbol.asyncIterator;
-  var iteratorProto = getPrototypeOf(getPrototypeOf([][iteratorSymbol]()));
+  var arrayIteratorProto = getPrototypeOf([][iteratorSymbol]());
+  var arrayNext = arrayIteratorProto.next;
+  var textIteratorProto = getPrototypeOf(''[iteratorSymbol]());
+  var textNext = textIteratorProto.next;
+  var iteratorProto = getPrototypeOf(arrayIteratorProto);
   var MAX_SAFE_INTEGER = 9007199254740991;
   var track = typeof __host_memory_track__ === 'function' ? __host_memory_track__ : null;
   var tick = typeof ${REALM_TICK_FN} === 'function' ? ${REALM_TICK_FN} : null;
@@ -715,7 +719,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     if (typeof iterate !== 'function') {
       throw new TypeErrorCtor((isObject(source) ? typeof source : StringCtor(source)) + ' is not iterable');
     }
-    var hasItsItems = iterate === arrayItems && ownArray(source);
+    var hasItsItems = iterate === arrayItems && ownArray(source) && stepsAsBuilt(arrayIteratorProto, arrayNext);
     if (hasItsItems) known(source.length);
     var counted = {};
     counted[iteratorSymbol] = { value: function () {
@@ -723,6 +727,15 @@ export const REALM_ACCOUNTING_SOURCE = `
       return hasItsItems ? iterator : countedSteps(iterator, another);
     } };
     return objectCreate(null, counted);
+  }
+
+  /**
+   * Whether an iterator has the step it was built with: the length of a list or a text then says how many items there are
+   * at most.
+   */
+  function stepsAsBuilt(iterator, next) {
+    var held = getOwnPropertyDescriptor(iterator, 'next');
+    return held !== undefined && held.value === next;
   }
 
   /** Counts up to the slots of one list, which has \`before\` items already */
@@ -737,7 +750,12 @@ export const REALM_ACCOUNTING_SOURCE = `
    * prototype.) Its size is known before it is spread.
    */
   function isPlainList(source) {
-    if (typeof source === 'string') return true;
+    if (typeof source === 'string') return stepsAsBuilt(textIteratorProto, textNext);
+    return hasArrayItems(source) && stepsAsBuilt(arrayIteratorProto, arrayNext);
+  }
+
+  /** An array that has its Symbol.iterator from Array.prototype */
+  function hasArrayItems(source) {
     if (!ownArray(source) || apply(hasOwn, source, [iteratorSymbol])) return false;
     var proto = null;
     try {
@@ -2012,7 +2030,7 @@ export const REALM_ACCOUNTING_SOURCE = `
             var plain = false;
             try {
               // (The engine reads \`resolve\` before the list: a getter there, or another class, can be code of the script)
-              plain = isPlainList(items) && (typeof items === 'string' || (this === PromiseCtor && holdsValue(PromiseCtor, 'resolve')));
+              plain = isPlainList(items) && this === PromiseCtor && holdsValue(PromiseCtor, 'resolve');
               if (plain) {
                 var length = itemsOf(items, 0);
                 checkLength(length, label);
@@ -2022,12 +2040,15 @@ export const REALM_ACCOUNTING_SOURCE = `
               // (What can't be asked whether it is a list fails when its Symbol.iterator is read)
               if (plain) refusal = { error: error };
             }
-            if (refusal !== null || (!plain && isObject(items))) {
+            if (refusal !== null || (!plain && items !== null && items !== undefined)) {
               var counted = {};
               counted[iteratorSymbol] = { get: function () {
                 if (refusal !== null) throw refusal.error;
                 var iterate = items[iteratorSymbol];
-                if (typeof iterate !== 'function') return iterate;
+                if (typeof iterate !== 'function') {
+                  if (isObject(items)) return iterate;
+                  throw new TypeErrorCtor(labelOf(items) + ' is not iterable (cannot read property Symbol(Symbol.iterator))');
+                }
                 return function () {
                   var another = oneList(label);
                   return countedSteps(apply(iterate, items, []), function () {
@@ -2243,6 +2264,7 @@ export const REALM_ACCOUNTING_SOURCE = `
       var bufferSize = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
       var Bytes = getPrototypeOf(Uint8Array);
       var viewSize = getOwnPropertyDescriptor(Bytes.prototype, 'byteLength').get;
+      var bytesItems = Bytes.prototype[iteratorSymbol];
       function isBuffer(value) {
         try {
           return apply(bufferSize, value, []) >= 0;
@@ -2255,7 +2277,31 @@ export const REALM_ACCOUNTING_SOURCE = `
       }
       /** What a list is made of: something that says itself how much it is becomes a list first */
       function known(source) {
-        return !isObject(source) || ownArray(source) || isView(source) || isBuffer(source) ? source : apply(listOf, ArrayCtor, [source]);
+        return !isObject(source) || isPlainList(source) || isBytes(source) || isBuffer(source) ? source : listed(source);
+      }
+      function listed(source) {
+        // (Read by its length, the number that was counted)
+        return defineProperty(apply(listOf, ArrayCtor, [source]), iteratorSymbol, { value: undefined });
+      }
+      function isBytes(value) {
+        try {
+          return isView(value) && apply(viewSize, value, []) >= 0;
+        } catch (e) {
+          return false;
+        }
+      }
+      /** The same for \`from\`, which iterates whatever has an iterator: texts and lists of bytes too */
+      function iterated(source) {
+        if (source === null || source === undefined || isPlainList(source) || yieldsItsBytes(source)) return source;
+        return listed(source);
+      }
+      function yieldsItsBytes(source) {
+        if (!isBytes(source)) return false;
+        for (var holder = source; holder !== null && !isScriptProxy(holder); holder = getPrototypeOf(holder)) {
+          var held = getOwnPropertyDescriptor(holder, iteratorSymbol);
+          if (held !== undefined) return held.value === bytesItems && stepsAsBuilt(arrayIteratorProto, arrayNext);
+        }
+        return false;
       }
       ObjectCtor.getOwnPropertyNames(globalThis).forEach(function (name) {
         var Ctor = globalThis[name];
@@ -2283,7 +2329,11 @@ export const REALM_ACCOUNTING_SOURCE = `
         standsFor(Ctor, traps, globalThis);
       });
       patch(Bytes, 'from', function (original) {
-        return { from(source, mapper, self) { return apply(original, this, [known(source), mapper, self]); } }.from;
+        return { from(source, mapper, self) {
+          // (A mapper that is no function is refused before the source is read)
+          var items = mapper === undefined || typeof mapper === 'function' ? iterated(source) : source;
+          return apply(original, this, [items, mapper, self]);
+        } }.from;
       });
       // Their text: each item is converted once, and the text is checked as it grows
       var itemsIn = getOwnPropertyDescriptor(Bytes.prototype, 'length').get;
@@ -2514,12 +2564,9 @@ export const REALM_ACCOUNTING_SOURCE = `
   function spread(source) {
     if (!limited) return source;
     var frame = frames.length > 0 ? frames[frames.length - 1] : null;
-    if (typeof source === 'string') {
-      hasItems(frame, itemsOf(source, frame ? frame.total : 0), false);
-      return source;
-    }
     if (isPlainList(source)) {
-      hasItems(frame, source.length, true);
+      if (typeof source === 'string') hasItems(frame, itemsOf(source, frame ? frame.total : 0), false);
+      else hasItems(frame, source.length, true);
       return source;
     }
     // Anything else that is iterated yields as many items as it likes: it is spread through an
@@ -2653,7 +2700,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     var another = shape.rest ? oneList('Rest element') : null;
     if (another !== null) {
       hand(PRICE.list);
-      if (iterate === arrayItems && ownArray(source)) {
+      if (iterate === arrayItems && ownArray(source) && stepsAsBuilt(arrayIteratorProto, arrayNext)) {
         checkLength(source.length, 'Rest element');
         hand(source.length * BYTES);
         another = null;
@@ -2799,7 +2846,7 @@ export const REALM_ACCOUNTING_SOURCE = `
 
   /** What \`exec\` answered with, where it is the match of a pattern that \`exec\` did not count itself */
   function matched(result) {
-    if (!limited || execMeasured || result === null || !isPlainList(result) || !apply(hasOwn, result, ['index'])) return result;
+    if (!limited || execMeasured || result === null || !hasArrayItems(result) || !apply(hasOwn, result, ['index'])) return result;
     return handMatch(result);
   }
 
