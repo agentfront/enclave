@@ -26,13 +26,13 @@ import * as walk from 'acorn-walk';
 
 /**
  * How many times `memoryLimit` the second total may reach. The code, the message and the tests read it from here. The
- * number, and what follows from it (64 MB with the default, a limit of 64 KB for `LEAST`, about 4,000 items and 2,800
+ * number, and what follows from it (128 MB with the default, a limit of 32 KB for `LEAST`, about 5,700 items and 4,000
  * keys for a copy in every step), is written out in: README.md ("What `memoryLimit` Counts"), CHANGELOG.md and
  * src/types.ts (`memoryLimit`) of this package, CHANGELOG.md of the repository, and docs/enclave
  * (core-libraries/enclave-vm/configuration, libraries/enclave, concepts/security-model, guides/security-hardening,
  * troubleshooting/faq and common-errors).
  */
-export const HANDED_OVER_FACTOR = 64;
+export const HANDED_OVER_FACTOR = 128;
 
 /** What the second total may reach at least: with a small limit a short program makes more than that many times it. */
 const LEAST = 4 * 1024 * 1024;
