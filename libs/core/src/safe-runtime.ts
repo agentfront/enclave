@@ -11,8 +11,9 @@ import type { CallToolOptions, ExecutionContext, SecureProxyLevelConfig } from '
 import type { GlobalFunctionCallGate } from './global-function-gate';
 import { sanitizeValue } from './value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from './bounded-json';
-import { createSafeError, createSafeTypeError } from './safe-error';
-import { CallRefusedError } from './refused-call';
+import { createSafeError, createSafeTypeError, thrownMember } from './safe-error';
+import { isCallRefused } from './refused-call';
+import { heldByScript } from './sandbox-rejections';
 import { ReferenceSidecar } from './sidecar/reference-sidecar';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { ReferenceConfig, isReferenceId } from './sidecar/reference-config';
@@ -131,8 +132,18 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
    * - Resolves reference IDs before calling tool
    * - Lifts large results back to sidecar
    * - Delegates to user-provided tool handler
+   *
+   * The promise is the script's: a failure that nobody awaits stays with the script.
    */
-  async function __safe_callTool(
+  function __safe_callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    options?: CallToolOptions,
+  ): Promise<unknown> {
+    return heldByScript(callToolForScript(toolName, args, options));
+  }
+
+  async function callToolForScript(
     toolName: string,
     args: Record<string, unknown>,
     options?: CallToolOptions,
@@ -300,14 +311,13 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
 
       return throwOnError ? value : plainResult({ success: true, data: value });
     } catch (error: unknown) {
-      if (error instanceof CallRefusedError) throw createSafeError(error.message);
+      if (isCallRefused(error)) throw createSafeError(error.message);
       // SECURITY: Re-throw with safe error to prevent prototype chain escape attacks
       // This is critical - the original error from the tool handler could expose
       // the host Function constructor via error.constructor.constructor
-      const err = error as Error;
-      const message = `Tool call failed: ${toolName} - ${err.message || 'Unknown error'}`;
+      const message = `Tool call failed: ${toolName} - ${thrownMember(error, 'message') || 'Unknown error'}`;
+      const code = thrownMember(error, 'code');
       if (!throwOnError) {
-        const code = (error as { code?: unknown } | null)?.code;
         return plainResult({
           success: false,
           error: plainResult({
@@ -318,7 +328,6 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
           }),
         });
       }
-      const code = (error as { code?: unknown } | null)?.code;
       throw createSafeError(message, 'Error', typeof code === 'string' ? code : undefined);
     }
   }
@@ -572,8 +581,17 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
    * @param fns - Array of async functions to execute in parallel
    * @param options - Optional configuration { maxConcurrency?: number }
    * @returns Array of results in the same order as inputs
+   *
+   * The promise is the script's, like that of a tool call.
    */
-  async function __safe_parallel<T>(fns: Array<() => Promise<T>>, options?: { maxConcurrency?: number }): Promise<T[]> {
+  function __safe_parallel<T>(fns: Array<() => Promise<T>>, options?: { maxConcurrency?: number }): Promise<T[]> {
+    return heldByScript(runParallelForScript(fns, options));
+  }
+
+  async function runParallelForScript<T>(
+    fns: Array<() => Promise<T>>,
+    options?: { maxConcurrency?: number },
+  ): Promise<T[]> {
     // Check if aborted
     // SECURITY: Use createSafeError to prevent prototype chain escape attacks
     if (context.aborted) {

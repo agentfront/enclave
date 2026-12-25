@@ -345,8 +345,8 @@ export const STACK_RESERVE_ARGUMENTS = 8192;
 /**
  * Source of an expression evaluated in a pristine sandbox realm (the inner realm of the double
  * VM, the one realm of the single VM). Its value is that realm's half of the membrane:
- * `makeProxy(target, parentHandler)`, `wrap(fn, needsReserve)`, `own(value)` (what a script may
- * be handed in place of a thrown value or a rejection reason) and `shell(kind)`.
+ * `makeProxy(target, parentHandler, onShell)`, `wrap(fn, needsReserve)`, `own(value)` (what a
+ * script may be handed in place of a thrown value or a rejection reason) and `shell(kind)`.
  *
  * Why the membrane needs a half in the script's realm: an error is created in the realm of the
  * function that is running when it is raised, and a stack overflow is raised at the ENTRY of the
@@ -387,6 +387,14 @@ export const INNER_REALM_GUARD_SOURCE = `
   var RealmTypeError = TypeError;
   var freeze = Object.freeze;
   var defineProperty = Object.defineProperty;
+  var reflectDefineProperty = Reflect.defineProperty;
+  var reflectDeleteProperty = Reflect.deleteProperty;
+  var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+  var reflectIsExtensible = Reflect.isExtensible;
+  var reflectOwnKeys = Reflect.ownKeys;
+  var reflectPreventExtensions = Reflect.preventExtensions;
+  var reflectSetPrototypeOf = Reflect.setPrototypeOf;
+  var isArray = Array.isArray;
 
   var pad = [];
   for (var i = 0; i < ${STACK_RESERVE_ARGUMENTS}; i++) pad[i] = 0;
@@ -456,18 +464,64 @@ export const INNER_REALM_GUARD_SOURCE = `
     has: trap('has', Reflect.has, false),
     deleteProperty: trap('deleteProperty', Reflect.deleteProperty, false),
     defineProperty: trap('defineProperty', Reflect.defineProperty, false),
-    getOwnPropertyDescriptor: trap('getOwnPropertyDescriptor', Reflect.getOwnPropertyDescriptor, false),
-    ownKeys: trap('ownKeys', Reflect.ownKeys, false),
+    getOwnPropertyDescriptor: trap('getOwnPropertyDescriptor', reflectGetOwnPropertyDescriptor, false),
+    ownKeys: trap('ownKeys', reflectOwnKeys, false),
     getPrototypeOf: trap('getPrototypeOf', reflectGetPrototypeOf, false),
     setPrototypeOf: trap('setPrototypeOf', Reflect.setPrototypeOf, false),
-    isExtensible: trap('isExtensible', Reflect.isExtensible, false),
-    preventExtensions: trap('preventExtensions', Reflect.preventExtensions, false),
+    isExtensible: trap('isExtensible', reflectIsExtensible, false),
+    preventExtensions: trap('preventExtensions', reflectPreventExtensions, false),
     apply: trap('apply', apply, true),
     construct: trap('construct', Reflect.construct, true)
   });
 
-  function makeProxy(target, parentHandler) {
-    return new ProxyCtor(target, { __proto__: traps, p: parentHandler });
+  // The traps of a proxy on a shell, whose handler answers for an object that is not the target. The
+  // language has some answers agree with the target, so the shell takes on what they say: a property
+  // that is not configurable, and the keys and the missing prototype of an object that takes no new
+  // properties. (The length of an array is there already, and agrees while it is writable.)
+  var placeholder = freeze({ __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true });
+  var shellTraps = freeze({
+    __proto__: traps,
+    has: function (shell, key) {
+      var answer = apply(traps.has, this, arguments);
+      if (!answer) reflectDeleteProperty(shell, key);
+      return answer;
+    },
+    getOwnPropertyDescriptor: function (shell, key) {
+      var described = apply(traps.getOwnPropertyDescriptor, this, arguments);
+      if (!described) reflectDeleteProperty(shell, key);
+      else if (!described.configurable && !(described.writable && key === 'length' && isArray(shell))) {
+        reflectDefineProperty(shell, key, described);
+      }
+      return described;
+    },
+    ownKeys: function (shell) {
+      var keys = apply(traps.ownKeys, this, arguments);
+      if (!reflectIsExtensible(shell)) {
+        var listed = { __proto__: null };
+        for (var i = 0; i < keys.length; i++) listed[keys[i]] = true;
+        var held = reflectOwnKeys(shell);
+        for (var h = 0; h < held.length; h++) {
+          if (!listed[held[h]]) reflectDeleteProperty(shell, held[h]);
+        }
+      }
+      return keys;
+    },
+    isExtensible: function (shell) {
+      var answer = apply(traps.isExtensible, this, arguments);
+      if (!answer && reflectIsExtensible(shell)) {
+        var keys = apply(traps.ownKeys, this, [shell]);
+        for (var i = 0; i < keys.length; i++) {
+          if (!reflectGetOwnPropertyDescriptor(shell, keys[i])) reflectDefineProperty(shell, keys[i], placeholder);
+        }
+        reflectSetPrototypeOf(shell, null);
+        reflectPreventExtensions(shell);
+      }
+      return answer;
+    }
+  });
+
+  function makeProxy(target, parentHandler, onShell) {
+    return new ProxyCtor(target, { __proto__: onShell ? shellTraps : traps, p: parentHandler });
   }
 
   // A fresh object of this realm to put a proxy on: an arrow function (callable, no 'prototype',
@@ -1307,6 +1361,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostMemoryTrack = typeof __host_memory_track__ === 'function' ? __host_memory_track__ : function(){};
     const hostInvokeGlobal = typeof __host_invokeGlobal__ === 'function' ? __host_invokeGlobal__ : null;
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
+    const hostChainedByScript = typeof __host_chainedByScript__ === 'function' ? __host_chainedByScript__ : function(method, made) { return made; };
+    const hostReadByScript = typeof __host_readByScript__ === 'function' ? __host_readByScript__ : function(holder, property, value) { return value; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
     // Fail closed without the classifier: every host function read off a host value is refused.
@@ -1338,6 +1394,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_memory_track__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_chainedByScript__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_readByScript__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_hasEngineStack__; } catch (e) { /* ignore */ }
@@ -1397,6 +1455,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const __ag_ReflectHas = Reflect.has;
   const __ag_ReflectDeleteProperty = Reflect.deleteProperty;
   const __ag_ReflectGetPrototypeOf = Reflect.getPrototypeOf;
+  const __ag_ReflectIsExtensible = Reflect.isExtensible;
   const __ag_Array = Array;
   const __ag_ArrayIsArray = Array.isArray;
   const __ag_Object = Object;
@@ -2167,6 +2226,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return method;
   }
 
+  /** Whether a value is an array for the language. A revoked Proxy, which it cannot tell about, is none. */
+  function isList(value) {
+    try {
+      return __ag_ArrayIsArray(value);
+    } catch (e) {
+      return false;
+    }
+  }
+
   /** Whether a property key is an array index ('0' to '4294967294' in canonical form). */
   function isArrayIndexKey(property) {
     if (typeof property !== 'string') {
@@ -2559,6 +2627,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var shelled = typeof obj === 'function' && !realmOwnedCallables.has(obj);
     var constructible = shelled && shelledConstructors.has(obj);
     var proxyTarget = !shelled ? obj : (constructible ? newConstructorShell() : newCallableShell());
+    // An object of the host is proxied over an object of the inner realm as well, which takes on what
+    // the language wants a target to have (see shellTraps in INNER_REALM_GUARD_SOURCE).
+    var onShell = host && typeof obj === 'object';
+    if (onShell) proxyTarget = __ag_innerMembrane.shell(isList(obj) ? 'array' : 'object');
 
     // Whether obj is neither the host's nor the script's own: a value of THIS realm (an array a
     // built-in made, a tool result, a promise of this realm, a forwarder), or one whose owner is
@@ -2674,7 +2746,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           // On a host-owned value the exact reference cannot be handed over: it would cross
           // the barrier unwrapped and its prototype chain reaches the host Function
           // constructor. Primitives stay safe to report, so only object/function values are
-          // refused, and throwing satisfies the invariant that wrapping would break.
+          // refused. (The proxy of a host value stands on a shell, which would let it be wrapped:
+          // the single VM cannot, and a script gets the same answer in both.)
           if (host && exactIsReference) {
             throw createSafeError(
               "Security violation: Access to '" + propName + "' is blocked. " +
@@ -2743,6 +2816,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         // Recursively proxy nested objects to maintain security barrier
         // This prevents attacks like: process.env.__proto__.constructor
         if (value !== null && typeof value === 'object') {
+          if (host) hostReadByScript(obj, property, value);
           return createSecureProxy(value, depth + 1, host);
         }
 
@@ -2817,6 +2891,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       preventExtensions: host ? function() {
         return refuseHostWrite('Freezing or sealing the value');
       } : (shelled ? function() { return false; } : undefined),
+      isExtensible: onShell ? function() {
+        return __ag_ReflectIsExtensible(obj);
+      } : undefined,
       getOwnPropertyDescriptor: function(_target, property) {
         var propName = String(property);
         var descriptor = __ag_ReflectGetOwnPropertyDescriptor(obj, property);
@@ -2838,11 +2915,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
           return relaxed;
         };
 
-        // Mirror the get trap's host-owned pinned-value refusal: a non-configurable, non-writable
-        // data property must be reported with its exact value (proxy invariant), so on a HOST-owned
-        // value an object/function would cross the barrier unwrapped via descriptor.value and its
-        // prototype chain reaches the host Function constructor. Deny the read instead (throwing
-        // satisfies the invariant); primitives stay safe to report.
+        // Mirror the get trap's refusal of an object or a function pinned on a HOST-owned value:
+        // reported with its exact value it would cross the barrier unwrapped via descriptor.value,
+        // and its prototype chain reaches the host Function constructor. Primitives stay safe to
+        // report.
         if (host && descriptor && !descriptor.configurable && descriptor.writable === false && 'value' in descriptor) {
           var exactValue = descriptor.value;
           if (exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function')) {
@@ -3015,7 +3091,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         }
         // A built-in method of host data: script callbacks receive wrapped host values, and the
         // result is wrapped (an array is copied into this realm first).
-        return wrapHostBuiltinResult(__ag_ReflectApply(obj, undefined, guardCallbacksForHost(args)));
+        return wrapHostBuiltinResult(
+          hostChainedByScript(forwardedMethods.get(obj), __ag_ReflectApply(obj, undefined, guardCallbacksForHost(args)))
+        );
       },
       // Constructing a HOST function would hand back a raw host instance without passing the
       // gate, so it is refused. Realm-owned values keep NO construct trap (undefined here means
@@ -3042,7 +3120,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
     // The handler the engine calls is an inner-realm object (see INNER_REALM_GUARD_SOURCE);
     // 'handler' above is what its traps call.
-    var proxy = __ag_innerMembrane.makeProxy(proxyTarget, handler);
+    var proxy = __ag_innerMembrane.makeProxy(proxyTarget, handler, onShell);
     membraneProxies.add(proxy);
 
     cache.set(obj, proxy);

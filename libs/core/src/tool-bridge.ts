@@ -3,7 +3,8 @@ import { inCallOrder, type BridgeReply, type ReplyOutcome } from './tool-call-or
 import { sanitizeValue } from './value-sanitizer';
 import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-resolver';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin } from './bounded-json';
-import { CallRefusedError } from './refused-call';
+import { isCallRefused } from './refused-call';
+import { thrownMember } from './safe-error';
 
 const TOOL_BRIDGE_PROTOCOL_VERSION = 1 as const;
 
@@ -71,9 +72,9 @@ function toErrorPayload(
   };
 
   if (error && typeof error === 'object') {
-    const maybeName = (error as { name?: unknown }).name;
-    const maybeMessage = (error as { message?: unknown }).message;
-    const maybeCode = (error as { code?: unknown }).code;
+    const maybeName = thrownMember(error, 'name');
+    const maybeMessage = thrownMember(error, 'message');
+    const maybeCode = thrownMember(error, 'code');
 
     if (typeof maybeName === 'string' && maybeName) safe.name = maybeName;
     if (typeof maybeMessage === 'string' && maybeMessage) safe.message = maybeMessage;
@@ -598,7 +599,7 @@ function createUnorderedToolBridge(
       try {
         result = await toolHandler(tool, resolvedArgs);
       } catch (error: unknown) {
-        if (error instanceof CallRefusedError) {
+        if (isCallRefused(error)) {
           return encodeToolBridgeFailure(error.name, error.message, error.replyCode, maxPayloadBytes);
         }
         const safeError = toErrorPayload(error, 'ToolError', `Tool call failed: ${tool}`, 'TOOL_CALL_FAILED');

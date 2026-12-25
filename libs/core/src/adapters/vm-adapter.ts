@@ -55,6 +55,7 @@ import { CONSOLE_FACTORY_SOURCE, createConsoleSink, type ConsoleHandler, type Co
 import {
   SANDBOX_CONSOLE_FACTORY_SOURCE,
   createHostConsoleWriter,
+  thrownByHostConsole,
   type InstallSandboxConsole,
 } from '../sandbox-console';
 
@@ -639,6 +640,8 @@ function createSafeConsole(
       checks.consoleCallStarts();
       try {
         method(output);
+      } catch (thrown) {
+        throw thrownByHostConsole(thrown);
       } finally {
         // (Also when the console of the host throws: it has had the thread all the same)
         checks.consoleCallReturned();
