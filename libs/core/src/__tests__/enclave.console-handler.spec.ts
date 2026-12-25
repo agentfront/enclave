@@ -598,3 +598,31 @@ describe('createConsoleSink', () => {
     expect(handled).toEqual(['throwing', 'returning']);
   });
 });
+
+describe.each(ADAPTERS.slice(0, 2))('the console of the application (%s)', (_name, adapterOptions) => {
+  it.each(['log', 'info', 'warn', 'error'] as const)(
+    'an error that console.%s throws reaches the script with its name and message, and the script goes on',
+    async (method) => {
+      const thrown: unknown[] = [new RangeError('disk full'), { name: 'WriteError', message: 'closed' }, 'no space'];
+      const spy = spyOnHostConsole();
+      const enclave = new Enclave({ ...adapterOptions, securityLevel: 'PERMISSIVE' });
+      try {
+        jest.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+          // (The enclave writes warnings of its own)
+          if (args[0] === 'a line') throw thrown.shift();
+        });
+        const result = await enclave.run(`
+          const told = [];
+          for (let i = 0; i < 3; i++) {
+            try { console.${method}('a line'); } catch (e) { told.push(typeof e === 'string' ? e : [e.name, e.message]); }
+          }
+          return told;
+        `);
+        expect(result.value).toEqual([['RangeError', 'disk full'], ['WriteError', 'closed'], 'no space']);
+      } finally {
+        enclave.dispose();
+        spy.restore();
+      }
+    },
+  );
+});

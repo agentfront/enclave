@@ -9,6 +9,7 @@
  * @packageDocumentation
  */
 
+import { thrownMember } from './safe-error';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
 
 /** The host's console methods behind a sandbox console, by level. */
@@ -67,8 +68,20 @@ export const SANDBOX_CONSOLE_FACTORY_SOURCE = `
 `.trim();
 
 /**
+ * What a method of the host's console threw, as the method hands it to {@link createHostConsoleWriter}: an error with
+ * the name and message of the object, or the primitive as it is.
+ */
+export function thrownByHostConsole(thrown: unknown): unknown {
+  if (thrown === null || (typeof thrown !== 'object' && typeof thrown !== 'function')) return thrown;
+  const error = new Error(String(thrownMember(thrown, 'message') ?? 'Operation failed'));
+  error.name = String(thrownMember(thrown, 'name') || 'Error');
+  return error;
+}
+
+/**
  * The host end of a sandbox console over `methods`: runs the method for a level and reports an error the host throws
- * as `name\nmessage`. A value the script threw while its arguments were formatted is rethrown as it is.
+ * (see {@link thrownByHostConsole}) as `name\nmessage`. A value the script threw while its arguments were formatted is
+ * rethrown as it is.
  */
 export function createHostConsoleWriter(methods: HostConsoleMethods): HostConsoleWriter {
   return (level, ...args) => {

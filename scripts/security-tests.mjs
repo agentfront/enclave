@@ -20,7 +20,8 @@
  * --summary is for logs that are public, such as the CI of this repository. Nothing a test prints
  * reaches the output: every part runs as a child process whose output is discarded, and reports
  * through a result file (Jest, Playwright) or through one line of a fixed shape (the case suite).
- * What is printed is a count per part. No name, no script, no value, no path.
+ * What is printed is a count per part, and for each failed Jest spec a short hash of its name, which
+ * a maintainer can look up in the submodule. No name, no script, no value, no path.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -80,6 +81,22 @@ function resultFile(name) {
   const file = path.join(scratch, name);
   rmSync(file, { force: true });
   return file;
+}
+
+/** How many hashes of failed specs a summary prints at most. */
+const MAX_FAILED_HASHES = 20;
+
+/**
+ * The failed specs of a Jest result, each as the first 12 digits of the SHA-256 of its full name. A
+ * file that could not be loaded has no spec, so its path in the submodule stands for it.
+ */
+function failedHashes(json) {
+  const names = (json.testResults ?? []).flatMap(({ name, status, assertionResults = [] }) => {
+    const failed = assertionResults.filter((spec) => spec.status === 'failed').map((spec) => spec.fullName);
+    const file = path.relative(submodule, name).split(path.sep).join('/');
+    return failed.length > 0 || status !== 'failed' ? failed : [file];
+  });
+  return names.map((name) => createHash('sha256').update(name).digest('hex').slice(0, 12));
 }
 
 const HOW_TO_REPRODUCE =
@@ -160,6 +177,11 @@ function runSpecs(libraries) {
             `; ${json.numTotalTests} tests: ${json.numPassedTests} passed, ${json.numFailedTests} failed, ` +
             `${json.numPendingTests + (json.numTodoTests ?? 0)} skipped`,
         );
+        const hashes = failedHashes(json);
+        if (hashes.length > 0) {
+          const more = hashes.length > MAX_FAILED_HASHES ? `, and ${hashes.length - MAX_FAILED_HASHES} more` : '';
+          say(`${label}: failed, by the hash of the name: ${hashes.slice(0, MAX_FAILED_HASHES).join(', ')}${more}`);
+        }
       }
       if (failedSuites > 0 || json.numFailedTests > 0) exitCode = 1;
       // A run in which no test passed has checked nothing, whatever its exit code.

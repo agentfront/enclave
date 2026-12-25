@@ -37,6 +37,15 @@ export class CallRefusedError extends Error {
   }
 }
 
+/** Whether what a tool call ended with is a {@link CallRefusedError}: a thrown value that cannot be asked is not one. */
+export function isCallRefused(error: unknown): error is CallRefusedError {
+  try {
+    return error instanceof CallRefusedError;
+  } catch {
+    return false;
+  }
+}
+
 export function refusedCallOf(code: unknown, toolName?: unknown, pattern?: unknown): RefusedCall | undefined {
   if (!REFUSED_CALL_CODES.has(code)) return undefined;
   return {

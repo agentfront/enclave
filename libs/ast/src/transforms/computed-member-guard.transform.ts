@@ -17,6 +17,7 @@
  *   program that declares it (`ReservedPrefixRule`, or `@enclave-vm/core` with every preset).
  * - The guard returns the ALREADY-COERCED string, so the subsequent property read cannot
  *   re-coerce a crafted `toString`/`Symbol.toPrimitive` to a different (dangerous) value (TOCTOU).
+ *   A number stays one, for an index of a list needs no text, unless a refused name is the text of a number.
  * - The blocked-key set and throw-vs-undefined behaviour MIRROR the runtime membrane for the
  *   active security level (constructor only when `blockConstructor`, undefined instead of throw
  *   when `throwOnBlocked` is false), so the guard never contradicts the configured policy.
@@ -93,12 +94,16 @@ function buildGuardHelperSource(blockedKeys: string[], throwOnBlocked: boolean):
   // `__ag_reportViolation__` exists only at STRICT/SECURE. Reporting through it makes a refused
   // access FAIL-CLOSED (the run fails even if user code catches the throw). `typeof` on an
   // undeclared global is safe (no ReferenceError), matching the code-generation detector.
+  // A number is handed on as it is, unless a refused key is the text of one
+  const handedOn = blockedKeys.some((key) => String(Number(key)) === key)
+    ? `typeof __k === 'symbol'`
+    : `typeof __k === 'symbol' || typeof __k === 'number'`;
   return `
 const ${GUARD_COERCE_INTRINSIC} = String;
 const ${GUARD_REPORT_INTRINSIC} = (typeof __ag_reportViolation__ === 'function') ? __ag_reportViolation__ : null;
 const ${GUARD_KEY_FN} = (__k) => {
-  if (typeof __k === 'symbol') return __k;
-  const __s = ${GUARD_COERCE_INTRINSIC}(__k);
+  if (${handedOn}) return __k;
+  const __s = typeof __k === 'string' ? __k : ${GUARD_COERCE_INTRINSIC}(__k);
   if (${condition}) {
     ${onBlocked}
   }

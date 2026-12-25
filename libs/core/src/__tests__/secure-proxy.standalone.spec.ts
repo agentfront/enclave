@@ -1,5 +1,6 @@
 // createSecureProxy and createSafeReflect on their own: functions stand on a separate realm, and no host value changes.
 
+import { inspect } from 'node:util';
 import * as vm from 'node:vm';
 import { createSafeReflect, createSecureProxy } from '../secure-proxy';
 
@@ -60,6 +61,128 @@ describe('a function behind createSecureProxy', () => {
     expect(Object.getOwnPropertyDescriptor(fn, 'length')?.value).toBe(0);
     expect(Object.isExtensible(fn)).toBe(true);
     expect(fn()).toBe(1);
+  });
+});
+
+describe('an object behind createSecureProxy', () => {
+  /** What each question is answered with, or 'an error' */
+  const answers = (...questions: Array<() => unknown>): unknown[] =>
+    questions.map((ask) => {
+      try {
+        return ask();
+      } catch {
+        return 'an error';
+      }
+    });
+
+  const forms: Array<[string, () => object]> = [
+    ['an open object', () => ({ b: 1, a: 'x' })],
+    ['a frozen object', () => Object.freeze({ b: 1, a: 'x' })],
+    ['a sealed object', () => Object.seal({ b: 1, a: 'x' })],
+    ['a non-extensible object', () => Object.preventExtensions({ b: 1, a: 'x' })],
+    ['a list', () => [3, 'x']],
+    ['a frozen list', () => Object.freeze([3, 'x'])],
+  ];
+
+  it.each(forms)('has the keys, values and state of the host object: %s', (_form, create) => {
+    const seen = (value: object) =>
+      answers(
+        () => Reflect.ownKeys(value),
+        () => Object.entries(value),
+        () => Object.getOwnPropertyDescriptors(value),
+        () => ['a', 'b', '0', 'length', 'missing'].map((key) => key in value),
+        () => [Object.isExtensible(value), Object.isSealed(value), Object.isFrozen(value), Array.isArray(value)],
+        () => ({ ...value }),
+      );
+    const value = createSecureProxy(create());
+
+    expect(seen(value)).toEqual(seen(create()));
+    // And again, after its state has been asked for
+    expect(seen(value)).toEqual(seen(create()));
+  });
+
+  it.each(forms)('has no prototype, and a for...in loop visits its own keys: %s', (_form, create) => {
+    const value = createSecureProxy(create());
+    const visited = () => {
+      const keys: string[] = [];
+      for (const key in value) keys.push(key);
+      return keys;
+    };
+
+    expect(
+      answers(
+        () => Object.getPrototypeOf(value),
+        () => value instanceof Object,
+        () => value instanceof Array,
+        visited,
+      ),
+    ).toEqual([null, false, false, Object.keys(create())]);
+  });
+
+  it('follows the host object after its state has been asked for', () => {
+    const target: Record<string, unknown> = Object.preventExtensions({ a: 1, b: 2 });
+    const value = createSecureProxy(target);
+
+    expect(Object.isFrozen(value)).toBe(false);
+    delete target['a'];
+    target['b'] = 3;
+    expect(
+      answers(
+        () => Object.entries(value),
+        () => 'a' in value,
+      ),
+    ).toEqual([[['b', 3]], false]);
+    Object.freeze(target);
+    expect(
+      answers(
+        () => Object.isFrozen(value),
+        () => value['b'],
+      ),
+    ).toEqual([true, 3]);
+  });
+
+  /** The name, message and code of what an operation throws */
+  const told = (operate: () => unknown): unknown[] => {
+    try {
+      operate();
+      return [];
+    } catch (error) {
+      const { name, message, code } = error as Error & { code?: unknown };
+      return [name, message, code];
+    }
+  };
+  const failWith = (code: unknown) => (): never => {
+    throw Object.assign(new RangeError('disk full'), { code });
+  };
+
+  it.each(['E_FULL', 28])('gives the name, message and code of an error: %s', (code) => {
+    const fail = failWith(code);
+    const value = createSecureProxy({
+      fail,
+      get late() {
+        return fail();
+      },
+    });
+
+    expect(told(() => value.fail())).toEqual(['RangeError', 'disk full', code]);
+    expect(told(() => value.late)).toEqual(['RangeError', 'disk full', code]);
+  });
+
+  it('gives the name, message and code of an error that onBlocked throws', () => {
+    const fail = failWith('E_FULL');
+    const refusing = createSecureProxy({ a: 1 }, { additionalBlocked: ['a'], onBlocked: fail });
+
+    expect(told(() => refusing.a)).toEqual(['RangeError', 'disk full', 'E_FULL']);
+  });
+
+  it('is printed as the host object is', () => {
+    class Point {
+      x = 1;
+    }
+    for (const value of [{ a: { b: 1 } }, [1, { a: 1 }], new Point(), new Map([['a', 1]]), new Date(0)]) {
+      expect(inspect(createSecureProxy(value))).toBe(inspect(value));
+      expect(inspect({ list: [createSecureProxy(value)] })).toBe(inspect({ list: [value] }));
+    }
   });
 });
 
@@ -301,6 +424,39 @@ describe('a built-in method called through createSecureProxy on a host value', (
 
     expect(() => createSecureProxy(buffer).grow(16)).toThrow(/read-only/);
     expect(buffer.byteLength).toBe(8);
+  });
+});
+
+describe('a promise behind createSecureProxy', () => {
+  it('leaves what the application chains on it to the application, handled or not', async () => {
+    // (The listeners of Node.js itself: Jest gives a test a stand-in `process`)
+    const nodeProcess = vm.runInThisContext('process') as NodeJS.Process;
+    const listeners = nodeProcess.listeners('unhandledRejection');
+    const reported: unknown[] = [];
+    const listener = (reason: unknown): void => void reported.push((reason as Error).message);
+    const api = createSecureProxy({ load: async () => ({ id: 7 }), ready: Promise.resolve(true) });
+    const fail = (message: string) => () => {
+      throw new Error(message);
+    };
+
+    nodeProcess.removeAllListeners('unhandledRejection');
+    nodeProcess.on('unhandledRejection', listener);
+    try {
+      void api.load().then(fail('after load'));
+      void api.ready.finally(fail('after ready'));
+      expect(
+        await api
+          .load()
+          .then(fail('handled'))
+          .catch((error: Error) => error.message),
+      ).toBe('handled');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      nodeProcess.off('unhandledRejection', listener);
+      for (const other of listeners) nodeProcess.on('unhandledRejection', other);
+    }
+
+    expect(reported.sort()).toEqual(['after load', 'after ready']);
   });
 });
 

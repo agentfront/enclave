@@ -216,7 +216,7 @@ const result = await enclave.run(code);
 
 Every call into a function from `globals` goes through the enclave's gate: it is refused after an abort, counts toward `maxGlobalFunctionCalls` (default 10 × `maxToolCalls`), shares the double VM's rate limit with tool calls, and returns a sanitized, plain-data copy of the result (functions and symbols are refused). Errors it throws reach the script without the host stack, and `new` is refused. The `worker_threads` adapter does not pass functions into the sandbox.
 
-Arguments are copied into plain host data before the function runs, the way tool arguments are: it receives null-prototype objects, arrays, primitives and `Date`s, never a live script value, and a call that passes a function or a symbol is refused. The script's `this` is not passed.
+Arguments are copied into plain host data before the function runs, the way tool arguments are: it receives null-prototype objects, arrays, primitives and `Date`s, never a live script value, and a call that passes a function or a symbol is refused. A built-in method can hand one on, wrapped like the values of the script: `catch` and `finally` of a promise whose `then` is your own function, and with `memoryLimit: 0` also `toLocaleString` of a list whose items have their own. The script's `this` is not passed.
 
 Values passed in `globals` are read-only inside the sandbox. A script can read them and call the built-in methods that only read them. It cannot assign to them, add or delete properties, freeze them, or call a built-in method that changes its receiver (`push`, `sort`, `Map.prototype.set`, ...). An array returned by `map`, `filter` or `slice` is the script's own copy. To let scripts keep state, return it from a tool.
 

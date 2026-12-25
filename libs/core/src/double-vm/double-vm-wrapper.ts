@@ -14,7 +14,7 @@ import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel }
 import { sanitizeValue, checkSerializedSize } from '../value-sanitizer';
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin, utf8Length } from '../bounded-json';
 import { getBlockedPropertiesForLevel, buildBlockedPropertiesFromConfig } from '../secure-proxy';
-import { createSafeError } from '../safe-error';
+import { createSafeError, thrownMember } from '../safe-error';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
 import {
   MemoryTracker,
@@ -22,6 +22,8 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  describeFailure,
+  memoryLimitFailure,
 } from '../memory-tracker';
 import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
@@ -29,8 +31,8 @@ import { createConsoleSink } from '../console-handler';
 import { hasHostStackReserve } from '../stack-reserve';
 import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
-import { guardSandboxRejections } from '../sandbox-rejections';
-import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { chainedByScript, guardSandboxRejections, readByScript } from '../sandbox-rejections';
+import { THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   createHostGlobalFunctionInvoker,
   hasEngineStack,
@@ -42,11 +44,12 @@ import {
   isRegExpMatchMethod,
   isSourceCompiler,
   resolveMaxGlobalFunctionCalls,
+  sizeOfBuiltinResult,
 } from '../global-function-gate';
 import type { DoubleVmConfig, SerializableParentValidationConfig, SerializableSuspiciousPattern } from './types';
 import { generateParentVmBootstrap } from './parent-vm-bootstrap';
 import { serializePatterns, DEFAULT_SUSPICIOUS_PATTERNS } from './suspicious-patterns';
-import { CallRefusedError, refusedCallOf } from '../refused-call';
+import { isCallRefused, refusedCallOf } from '../refused-call';
 
 /**
  * The errors the direct tool path raises itself for a result it refuses, with the code a script
@@ -119,6 +122,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
 
     // Start tracking before execution
     memoryTracker?.start();
+    if (memoryTracker) executionContext.askMemory = () => memoryTracker.askHandedOver();
 
     try {
       // Create parent VM context with memory tracker
@@ -128,9 +132,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
         (type: string) => {
           if (!policyViolation.type) policyViolation.type = String(type);
         },
-        (accounting: unknown) => {
+        (accounting: unknown, payNoted: () => void) => {
           realmAccounting = accounting;
-          connectRealmAccounting(memoryTracker, accounting);
+          connectRealmAccounting(memoryTracker, accounting, payNoted);
         },
       );
       this.parentContext = parentContext;
@@ -147,13 +151,18 @@ export class DoubleVmWrapper implements SandboxAdapter {
       // Parent VM timeout = inner VM timeout + buffer
       const parentTimeout = config.timeout + this.config.parentTimeoutBuffer;
 
-      const resultPromise = script.runInContext(parentContext, {
-        timeout: executionContext.withoutVmTimeout ? undefined : parentTimeout,
-        breakOnSigint: true,
-      });
+      const start = (): unknown =>
+        script.runInContext(parentContext, {
+          timeout: executionContext.withoutVmTimeout ? undefined : parentTimeout,
+          breakOnSigint: true,
+        });
 
-      // Wait for result
-      const value = await resultPromise;
+      // Wait for result. (A refusal of the second total ends the run where it happens: nothing of the host starts after it)
+      const value = await (memoryTracker
+        ? memoryTracker.untilHandedOver(start, () => {
+            executionContext.aborted = true;
+          })
+        : start());
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
@@ -172,12 +181,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       if (endRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: endRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(endRefusal),
           stats,
         };
       }
@@ -208,13 +212,17 @@ export class DoubleVmWrapper implements SandboxAdapter {
         const sizeCheck = checkSerializedSize(value, maxSerializedBytes, { mapsAsEntries: true });
 
         if (!sizeCheck.ok) {
+          // Measuring reads the result too: a getter that was refused then is what the run fails with
+          const refusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
           return {
             success: false,
-            error: {
-              name: 'MemoryLimitError',
-              message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
-              code: 'SERIALIZATION_LIMIT_EXCEEDED',
-            },
+            error: refusal
+              ? memoryLimitFailure(refusal)
+              : {
+                  name: 'MemoryLimitError',
+                  message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
+                  code: 'SERIALIZATION_LIMIT_EXCEEDED',
+                },
             stats,
           };
         }
@@ -235,12 +243,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       if (readRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: readRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(readRefusal),
           stats,
         };
       }
@@ -250,8 +253,10 @@ export class DoubleVmWrapper implements SandboxAdapter {
         value: sanitizedValue as T,
         stats,
       };
-    } catch (error: unknown) {
-      chargeAtEnd(memoryTracker, realmAccounting);
+    } catch (failure: unknown) {
+      // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
+      // value itself, which may be any object of the sandbox.
+      const { error, thrown, isMemoryLimit } = describeFailure(failure, memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -264,17 +269,10 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
       }
 
-      // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
-      // value itself, which may be any object of the sandbox.
-      const thrown = describeThrown(error);
-
       // The memory limit: the host's own error, or the payload that stands for it inside the
       // sandbox. A payload only counts where the tracker did refuse an allocation: a script can
       // throw an object that says the same about itself. The figures are the tracker's.
-      if (
-        error instanceof MemoryLimitError ||
-        (memoryTracker?.hasExceededLimit() === true && isMemoryLimitPayload(error))
-      ) {
+      if (isMemoryLimit) {
         return {
           success: false,
           error: {
@@ -332,7 +330,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     executionContext: ExecutionContext,
     memoryTracker: MemoryTracker | undefined,
     reportViolation: (type: string) => void,
-    receiveRealmAccounting: (accounting: unknown) => void,
+    receiveRealmAccounting: (accounting: unknown, payNoted: () => void) => void,
   ): vm.Context {
     const { stats, config } = executionContext;
 
@@ -393,6 +391,20 @@ export class DoubleVmWrapper implements SandboxAdapter {
       configurable: true, // Allow deletion after capture for defense-in-depth
     });
 
+    // What such a method made, on its way to the script
+    Object.defineProperty(parentContext, '__host_chainedByScript__', {
+      value: chainedByScript,
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // What a script read from an object of the host, on its way to the script
+    Object.defineProperty(parentContext, '__host_readByScript__', {
+      value: readByScript,
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
     // The host's functions that compile source text: the parent VM hands out a refusal in their place.
     Object.defineProperty(parentContext, '__host_compilesSource__', {
       value: (fn: unknown) => isSourceCompiler(fn),
@@ -427,6 +439,13 @@ export class DoubleVmWrapper implements SandboxAdapter {
       configurable: true, // Allow deletion after capture for defense-in-depth
     });
 
+    // What a built-in method made of a list, a text or a collection (see ../handed-over)
+    Object.defineProperty(parentContext, '__host_sizeOfBuiltinResult__', {
+      value: sizeOfBuiltinResult,
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
     // Inject mutable stats reference so parent can update counts
     Object.defineProperty(parentContext, '__host_stats__', {
       value: stats,
@@ -456,6 +475,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         maxConsoleCalls: config.maxConsoleCalls,
         memoryLimit: config.memoryLimit, // Required for pre-allocation checks in inner VM
         noItems: [], // An array of the host, for the methods it has
+        noEntries: [new Map(), new Set(), new Uint8Array()], // And others with items
       },
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
@@ -506,8 +526,10 @@ export class DoubleVmWrapper implements SandboxAdapter {
     // This is called by innerConcat to track string allocation memory
     if (memoryTracker) {
       Object.defineProperty(parentContext, '__host_memory_track__', {
-        value: (bytes: number) => {
+        // (`handedOver`: the second total is over its limit, see ../handed-over)
+        value: (bytes: number, handedOver?: boolean) => {
           try {
+            if (handedOver === true) memoryTracker.refuseHandedOver();
             memoryTracker.track(bytes);
           } catch (err: unknown) {
             // SECURITY: Never throw host Error instances into the sandbox realm.
@@ -706,20 +728,19 @@ export class DoubleVmWrapper implements SandboxAdapter {
         return outgoing;
       } catch (error: unknown) {
         if (handlerCompleted) executionContext.onToolBridgeFailure?.();
-        if (error instanceof CallRefusedError) throw createSafeError(error.message);
+        if (isCallRefused(error)) throw createSafeError(error.message);
         // SECURITY: Use createSafeError to prevent prototype chain escape attacks
         // This is critical - the original error from the tool handler could expose
         // the host Function constructor via error.constructor.constructor
-        const err = error as Error;
         // A result refused here keeps its own code and text, as through the string bridge.
         const refused = resultRefusals.get(error as object);
         if (refused) {
-          throw createSafeError(err.message, 'Error', refused);
+          throw createSafeError((error as Error).message, 'Error', refused);
         }
         // The code marks a failure of the tool itself (not a refusal by the enclave), which a
         // script's `callTool(..., { throwOnError: false })` receives as a result object.
         throw createSafeError(
-          `Tool call failed: ${toolName} - ${err.message || 'Unknown error'}`,
+          `Tool call failed: ${toolName} - ${thrownMember(error, 'message') || 'Unknown error'}`,
           'Error',
           'TOOL_CALL_FAILED',
         );

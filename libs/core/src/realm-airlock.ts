@@ -32,8 +32,12 @@ import {
   growingBuiltinMethod,
   isMutatingBuiltinMethod,
   isRegExpMatchMethod,
+  isBuiltinMethod,
+  sizeOfBuiltinResult,
 } from './global-function-gate';
+import { PRICES } from './handed-over';
 import type { RealmAccounting } from './memory-tracker';
+import { isList } from './object-shell';
 import { createSafeError, isSafeError } from './safe-error';
 
 /** The sandbox realm's half of the membrane: what INNER_REALM_GUARD_SOURCE evaluates to */
@@ -77,9 +81,14 @@ const ReflectHas = Reflect.has;
 const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectApply = Reflect.apply;
-const ArrayIsArray = Array.isArray;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const HostString = String;
+/** The methods that go through the items of a list, a Map, a Set or a list of bytes */
+const HOST_ITERATORS: ReadonlyMap<unknown, string> = new Map<unknown, string>(
+  [[], new Map(), new Set(), new Uint8Array()].flatMap((items) =>
+    (['values', 'keys', 'entries'] as const).map((name): [unknown, string] => [items[name], name]),
+  ),
+);
 
 function isReference(value: unknown): value is object {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -340,6 +349,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       hostProxy = secured(value);
     }
 
+    accounting?.hand(PRICES.airlock);
     const callable = typeof hostProxy === 'function';
     if (callable) {
       const counterpart = realmCounterparts.get(unwrapSecureProxy(hostProxy));
@@ -348,8 +358,25 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         return counterpart;
       }
     }
-    const kind = callable ? 'function' : ArrayIsArray(hostProxy) ? 'array' : 'object';
+    const kind = callable ? 'function' : isList(hostProxy) ? 'array' : 'object';
     const method: unknown = callable ? unwrapSecureProxy(hostProxy) : undefined;
+
+    // The iterator of a list, a Map, a Set or a list of bytes (see `steps` in ./realm-memory)
+    const stepsOf = (method: unknown) => (): unknown => {
+      const iterator = ReflectApply(method as () => Iterator<unknown>, hostProxy, []);
+      const pairs = HOST_ITERATORS.get(unwrapSecureProxy(method as object)) === 'entries';
+      return realm.wrap(
+        guard((held: unknown[]): boolean => {
+          const step = iterator.next();
+          if (step.done) return false;
+          const item = step.value;
+          held[0] = toRealm(pairs ? (item as unknown[])[0] : item);
+          if (pairs) held[1] = toRealm((item as unknown[])[1]);
+          return true;
+        }),
+        false,
+      );
+    };
 
     // What a script reads for a key. The refusals apply on every read path: a method the get
     // trap withholds must not be had from a property descriptor instead.
@@ -357,6 +384,10 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
       const value: unknown = ReflectGet(hostProxy, key, hostProxy);
       if (typeof value === 'function' && !isRealmValue(value)) {
         const method = unwrapSecureProxy(value);
+        // The realm's own iterator: one of the host would hand over each item in an object that needs two proxies
+        const ofItems = HOST_ITERATORS.get(method);
+        if (ofItems !== undefined && accounting)
+          return accounting.steps(ofItems, realm.wrap(guard(stepsOf(value)), true));
         // The items of an iterator helper: known to a for...of by the function it reads
         if (key === Symbol.iterator && !callable) {
           const items = realmMethodFor(method, hostProxy, outward.get(hostProxy));
@@ -445,12 +476,22 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         // the host object behind it, and passes no other receiver on to host code.
         const receiver = toHost(thisArg);
         if (receiver !== thisArg || !isReference(thisArg)) {
-          // Not in the block below: what it throws is an error of the realm already
-          const own = realmMethodFor(method, receiver, thisArg, hostProxy);
+          let own: ((...args: unknown[]) => unknown) | undefined;
+          try {
+            own = realmMethodFor(method, receiver, thisArg, hostProxy);
+          } catch (thrown) {
+            throw thrownToRealm(thrown);
+          }
+          // Not in a block: what it throws is an error of the realm already
           if (own !== undefined) return ReflectApply(own, undefined, passed);
         }
         try {
-          return toRealm(ReflectApply(hostProxy as (...a: unknown[]) => unknown, receiver, passed));
+          const made: unknown = ReflectApply(hostProxy as (...a: unknown[]) => unknown, receiver, passed);
+          // (What a function from `globals` answers with is data of the host)
+          if (accounting && isBuiltinMethod(method)) {
+            accounting.hand(sizeOfBuiltinResult(method, isReference(made) ? unwrapSecureProxy(made) : made));
+          }
+          return toRealm(made);
         } catch (thrown) {
           throw thrownToRealm(thrown);
         }
