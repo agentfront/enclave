@@ -10,6 +10,7 @@
 
 import { handedOverLimit } from './handed-over';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
+import { describeThrown, isMemoryLimitPayload, type ThrownDescription } from './thrown-value';
 
 /**
  * Configuration for memory tracking
@@ -490,6 +491,25 @@ export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unkn
   const refusal = tracker.getHandedOverRefusal();
   if (refusal !== undefined) return refusal;
   return !refusedBefore && tracker.hasExceededLimit() ? tracker.getRefusal() : undefined;
+}
+
+/**
+ * What ended a failed run, and whether that is the memory limit. What the script threw is read first, as its getters are
+ * code of the script: a refusal of the second total ends the run also when it was one of them that was refused, or when
+ * the script caught it and then threw another error.
+ */
+export function describeFailure(
+  failure: unknown,
+  tracker: MemoryTracker | undefined,
+  accounting: unknown,
+): { error: unknown; thrown: ThrownDescription; isMemoryLimit: boolean } {
+  const thrown = describeThrown(failure);
+  const saysMemoryLimit = tracker !== undefined && isMemoryLimitPayload(failure);
+  chargeAtEnd(tracker, accounting);
+  const refusal = tracker?.getHandedOverRefusal();
+  if (refusal !== undefined) return { error: refusal, thrown: describeThrown(refusal), isMemoryLimit: true };
+  const isMemoryLimit = failure instanceof MemoryLimitError || (saysMemoryLimit && tracker.hasExceededLimit());
+  return { error: failure, thrown, isMemoryLimit };
 }
 
 /**

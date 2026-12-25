@@ -73,7 +73,7 @@ import { REFERENCE_CONFIGS, ReferenceConfig } from './sidecar';
 import { ScoringGate, ScoringGateResult } from './scoring';
 import { resolveMaxGlobalFunctionCalls } from './global-function-gate';
 import { sanitizeStackTrace } from './stack-trace';
-import { injectDeadlineChecks } from './deadline-guard';
+import { injectDeadlineChecks, PROGRAM_COSTS } from './deadline-guard';
 import { measureHandedOver, namesBigInts } from './handed-over.transform';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
@@ -358,6 +358,11 @@ export class Enclave {
       // custom global of that name would either replace it or make every run fail at setup.
       if (Object.hasOwn(options.globals, 'Object')) {
         throw new TypeError('A custom global cannot be named "Object": the sandbox provides its own Object');
+      }
+      // A program with a memory limit has a counter of its own under this name (see ./deadline-guard): a script that
+      // names such a global would get that, and not the value of the host.
+      if (Object.hasOwn(options.globals, PROGRAM_COSTS)) {
+        throw new TypeError(`A custom global cannot be named "${PROGRAM_COSTS}": it is a name of the runtime`);
       }
     }
 

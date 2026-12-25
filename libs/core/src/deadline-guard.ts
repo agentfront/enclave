@@ -46,7 +46,7 @@
 import * as walk from 'acorn-walk';
 import type * as acorn from 'acorn';
 import { readStatementMarker } from '@enclave-vm/ast';
-import { FREE_MEMBERS, FixedCosts, PRICES, eachNode, namesOf, readsOfArguments, variablesOf } from './handed-over';
+import { FREE_MEMBERS, FixedCosts, PRICES, namesOf, readsOfArguments, variablesOf } from './handed-over';
 
 /** Name of the injected local that holds the realm's tick function. */
 export const TICK_FN = '__ag_tick';
@@ -55,7 +55,7 @@ export const TICK_FN = '__ag_tick';
 export const REALM_TICK_FN = '__safe_tick';
 
 /** Name of the injected local, and of the global of the realm, whose `spent` the checks look at (see ./handed-over). */
-const COSTS = '__ag_costs';
+export const PROGRAM_COSTS = '__ag_costs';
 const REALM_COSTS = '__safe_costs';
 
 /**
@@ -161,7 +161,7 @@ function spend(bytes: number): any {
     operator: '+=',
     left: {
       type: 'MemberExpression',
-      object: { type: 'Identifier', name: COSTS },
+      object: { type: 'Identifier', name: PROGRAM_COSTS },
       property: { type: 'Identifier', name: 'spent' },
       computed: false,
       optional: false,
@@ -195,8 +195,8 @@ function costOf(bytes: number, lists: readonly string[] = []): any {
   );
 }
 
-/** Insert the check into a block, after any directive prologue (`'use strict'`). */
-function prependToBlock(block: any, cost?: any): void {
+/** Insert a statement into a block, after any directive prologue (`'use strict'`). */
+function prependToBlock(block: any, statement: any): void {
   let index = 0;
   while (
     index < block.body.length &&
@@ -205,7 +205,7 @@ function prependToBlock(block: any, cost?: any): void {
   ) {
     index++;
   }
-  block.body.splice(index, 0, tickStatement(cost));
+  block.body.splice(index, 0, statement);
 }
 
 /** `(first, expression)`; without `first` the check: `(__ag_tick(), expression)`. */
@@ -223,14 +223,16 @@ function namedByField({ key, value, computed }: any): any {
       argument: { type: 'Literal', value: 0, raw: '0' },
     };
   if (computed || value.id || !/^(Arrow)?Function|^Class/.test(value.type)) return value;
-  const name =
-    key.type === 'PrivateIdentifier' ? { type: 'Literal', value: `#${key.name}`, raw: `'#${key.name}'` } : key;
+  // (`__proto__: value` in an object literal sets the prototype, and `['__proto__']: value` makes a member of that name)
+  const isPrototype = isNamedPrototype(key);
+  const written = isPrototype ? '__proto__' : key.type === 'PrivateIdentifier' ? `#${key.name}` : undefined;
+  const name = written === undefined ? key : { type: 'Literal', value: written, raw: `'${written}'` };
   return {
     type: 'MemberExpression',
     object: {
       type: 'ObjectExpression',
       properties: [
-        { type: 'Property', key: name, value, kind: 'init', computed: false, method: false, shorthand: false },
+        { type: 'Property', key: name, value, kind: 'init', computed: isPrototype, method: false, shorthand: false },
       ],
     },
     property: name,
@@ -239,44 +241,30 @@ function namedByField({ key, value, computed }: any): any {
   };
 }
 
+function isNamedPrototype(key: any): boolean {
+  return key.type !== 'PrivateIdentifier' && (key.name ?? key.value) === '__proto__';
+}
+
 /**
  * Whether the value of a field, or of a parameter, is a function or a class that only has its name where it is written
- * directly, so that nothing can stand before it: the name comes from a computed key, which is evaluated once for all
- * objects, or it is `__proto__`, which in an object literal sets the prototype (see `namedByField`).
+ * directly, so that nothing can stand before it: a computed key is evaluated once for all objects. (With a class that
+ * `namedByField` names `__proto__`, by such a key, the engine puts that name over a static member `name`)
  */
 function isNamedInPlace({ key, value, computed }: any): boolean {
-  const byKey = computed || (key.name ?? key.value) === '__proto__';
-  return byKey && !!value && !value.id && /^(Arrow)?Function|^Class/.test(value.type);
+  if (!value || value.id) return false;
+  return isClass(value) ? computed || isNamedPrototype(key) : computed && /^(Arrow)?Function/.test(value.type);
 }
 
-/** `#name;` in a class: a field that no code sees. */
-function privateField(name: string): any {
-  return {
-    type: 'PropertyDefinition',
-    static: false,
-    computed: false,
-    key: { type: 'PrivateIdentifier', name },
-    value: null,
-  };
+function isClass(node: any): boolean {
+  return /^Class/.test(node.type);
 }
 
-/** A private name the program has not: one of the class itself, or of a class around it that a method reads. */
-function unusedPrivateName(program: any): string {
-  const used = new Set<string>();
-  eachNode(program, (node) => {
-    if (node.type === 'PrivateIdentifier') used.add(node.name);
-  });
-  let name = COSTS;
-  while (used.has(name)) name += '_';
-  return name;
-}
-
-/** Put the check in front of what a class evaluates first: what it extends, its first computed key, or its static part. */
-function guardClass(node: any): void {
+/** Put the check, or `first`, in front of what a class evaluates first: what it extends, its first computed key, or its static part. */
+function guardClass(node: any, first: any = tickStatement().expression): void {
   const keyed = node.body.body.find((member: any) => member.computed);
-  if (node.superClass) node.superClass = precede(node.superClass);
-  else if (keyed) keyed.key = precede(keyed.key);
-  else node.body.body.unshift({ type: 'StaticBlock', body: [tickStatement()] });
+  if (node.superClass) node.superClass = precede(node.superClass, first);
+  else if (keyed) keyed.key = precede(keyed.key, first);
+  else node.body.body.unshift({ type: 'StaticBlock', body: [{ type: 'ExpressionStatement', expression: first }] });
 }
 
 /** Whether an expression is a plain value that is no object. */
@@ -366,11 +354,23 @@ function guardParameter(pattern: any): void {
   }
 }
 
-function guardField(field: any): boolean {
+/** Put the check, or `first`, in front of what a field evaluates, which is not a function that is named in place. */
+function guardField(field: any, first?: any): boolean {
   if (!field) return false;
-  if (isNamedInPlace(field)) guardClass(field.value);
-  else field.value = precede(namedByField(field));
+  if (isNamedInPlace(field)) guardClass(field.value, first);
+  else field.value = precede(namedByField(field), first);
   return true;
+}
+
+/** Put `first` at the start of the constructor of a class, which gets the one it would have if it has none. */
+function guardConstructor({ superClass, body }: any, first: any, parse: (source: string) => acorn.Node): void {
+  let own = body.body.find((member: any) => member.kind === 'constructor');
+  if (!own) {
+    const source = superClass ? 'extends null { constructor() { super(...arguments); } }' : '{ constructor() {} }';
+    own = (parse(`(class ${source});`) as any).body[0].expression.body.body[0];
+    body.body.push(own);
+  }
+  prependToBlock(own.value.body, { type: 'ExpressionStatement', expression: first });
 }
 
 /** What a call of the function makes by its syntax, and by the lists of arguments it asks for. */
@@ -395,7 +395,7 @@ function guardFunction(node: any, cost?: any): boolean {
   if (!node.body) return false;
   for (const parameter of node.params ?? []) guardParameter(parameter);
   if (node.body.type === 'BlockStatement') {
-    prependToBlock(node.body, cost);
+    prependToBlock(node.body, tickStatement(cost));
     return true;
   }
   // Arrow function with an expression body: `x => expr` becomes `x => { __ag_tick(); return expr; }`.
@@ -424,7 +424,7 @@ function guardLoop(node: any, cost?: any): boolean {
 function helperSource(withCosts: boolean): string {
   const tick = `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
   if (!withCosts) return tick;
-  return `${tick} const ${COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0 };`;
+  return `${tick} const ${PROGRAM_COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0 };`;
 }
 
 /**
@@ -462,20 +462,22 @@ export function injectDeadlineChecks(
   // (The walk is from the inside out: the functions and loops inside of a body have their checks when it is measured)
   const onFunction = (node: any): void => count(guardFunction(node, costs && costOfCall(node, costs)));
   const onLoop = (node: any): void => count(guardLoop(node, costs && costOfPass(node, costs)));
-  const noteFields = (body: any[]): void => {
+  const noteFields = (node: any): void => {
     if (!costs) return;
-    // What a field holds is made for each object of the class, which has room for some. The first pays for the rest
-    const fields = body.filter((node: any) => node.type === 'PropertyDefinition' && !node.static);
-    const paying = fields.filter((field: any) => !isNamedInPlace(field));
-    const others = fields.filter(isNamedInPlace).map(({ value }: any) => value);
+    // What a field holds is made for each object of the class, which has room for some. The first pays for the rest. The
+    // constructor pays where all are functions that are named in place, and where some of those come before the first
+    // that can pay: an object the base answers with can refuse one of them, and then no later field is evaluated
+    const fields = node.body.body.filter((member: any) => member.type === 'PropertyDefinition' && !member.static);
+    const paying = fields.filter((field: any) => !isNamedInPlace(field) || isClass(field.value));
+    const others = fields.filter((field: any) => !paying.includes(field)).map(({ value }: any) => value);
     let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(others);
-    if (bytes > 0 && paying.length === 0) {
-      paying.push(privateField(unusedPrivateName(ast)));
-      body.push(paying[0]);
+    if (bytes > 0 && (paying.length === 0 || (node.superClass && paying[0] !== fields[0]))) {
+      guardConstructor(node, spend(bytes), parse);
+      bytes = 0;
     }
     for (const field of paying) {
       bytes += costs.of(field.value);
-      if (bytes > 0) field.value = precede(namedByField(field), spend(bytes));
+      if (bytes > 0) guardField(field, spend(bytes));
       bytes = 0;
     }
   };
@@ -488,13 +490,13 @@ export function injectDeadlineChecks(
     ForOfStatement: onLoop,
     WhileStatement: onLoop,
     DoWhileStatement: onLoop,
-    ClassBody: ({ body }: any) => {
+    Class: (node: any) => {
       const [field, ofClass] = [false, true].map((isStatic) =>
-        body.find((node: any) => {
-          return node.type === 'PropertyDefinition' && node.static === isStatic && !isPlainValue(node.value);
+        node.body.body.find((member: any) => {
+          return member.type === 'PropertyDefinition' && member.static === isStatic && !isPlainValue(member.value);
         }),
       );
-      noteFields(body);
+      noteFields(node);
       count(guardField(field));
       count(guardField(ofClass));
     },

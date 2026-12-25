@@ -45,6 +45,15 @@ const PROGRAMS: Array<[string, string]> = [
      return out;`,
   ],
   [
+    'functions and classes in the fields of a class, also of one whose base gives the same object each time',
+    `const same = {}; const k = 'named'; class Same { constructor() { return same; } } class Sum { constructor(a, b) { this.sum = a + b; } }
+     class A extends Same { __proto__ = () => 1; } class B extends Same { [k] = () => 2; } class C extends Sum { [k] = async () => 3; } class D { [k] = () => 4; constructor() { this.held = Object.keys(this); } }
+     class E extends Sum { [k + 's'] = class { static own = this.name; }; __proto__ = class extends Sum {}; } class F { __proto__ = () => 5; [k] = () => 6; } const out = [A, B, C, D, E, F].map((c) => [c.name, c.length]);
+     for (const make of [() => new A(), () => new B(), () => new C(1, 2), () => new D(), () => new E(3, 4), () => new F()]) {
+       make(); const made = make(); out.push([made === same, Object.keys(made), Object.values(made).map((value) => (typeof value === 'function' ? [value.name, value.own, value.length] : value))]); }
+     return out;`,
+  ],
+  [
     'a source that is read by a pattern with a rest element',
     `const log = []; const list = (name, items) => ({ [Object.getOwnPropertySymbols(Object.getPrototypeOf([])).find((s) => s.description === 'Symbol.iterator')]() { return { next() { log.push(name); return { done: items.length === 0, value: items.shift() }; }, return() { log.push(name + ' ends'); return {}; } }; } });
      const source = { get b() { log.push('b'); return list('list', [1, 2, 3]); }, get a() { log.push('a'); return { get c() { log.push('c'); return 4; }, d: 5 }; }, e: 6 };

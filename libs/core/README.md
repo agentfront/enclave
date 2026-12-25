@@ -546,7 +546,7 @@ The suspicious-sequence detectors only look at tool calls, so expose tools with 
 
 Values passed in `globals` are **read-only** inside the sandbox. They are the host's own objects, shared by every execution of the enclave, so a script cannot assign to them, add or delete properties, freeze them, or call a built-in method that changes its receiver (`push`, `sort`, `Map.prototype.set`, `Date.prototype.setTime`, ...): the attempt throws at every security level, in both VMs. Reading works as before, and an array returned by a built-in method (`map`, `filter`, `slice`, ...) is the script's own copy, which it can sort or extend. To let scripts keep state, return it from a tool instead.
 
-A custom global cannot be named `Object`: the sandbox provides its own. The constructor throws.
+A custom global cannot be named `Object`, because the sandbox provides its own, or `__ag_costs`, a name of the runtime. The constructor throws.
 
 <details>
 <summary>What the constructor accepts in <code>globals</code>, and further details</summary>

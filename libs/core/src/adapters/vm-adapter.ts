@@ -27,6 +27,7 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  describeFailure,
   type RealmAccounting,
 } from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
@@ -46,7 +47,7 @@ import { JsonTooLargeError, stringifyWithin, textWithin, utf8LengthWithin } from
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
-import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   INNER_REALM_GUARD_SOURCE,
   INNER_REALM_SYMBOL_REGISTRY_SOURCE,
@@ -1874,12 +1875,9 @@ export class VmAdapter implements SandboxAdapter {
         stats,
       };
     } catch (failure: unknown) {
-      chargeAtEnd(memoryTracker, realmAccounting);
-      // (A refusal of the second total ends the run, also when the script caught it and then threw another error)
-      const error = memoryTracker?.getHandedOverRefusal() ?? failure;
       // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
       // value itself, which may be any object of the sandbox.
-      const thrown = describeThrown(error);
+      const { error, thrown, isMemoryLimit } = describeFailure(failure, memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1895,9 +1893,6 @@ export class VmAdapter implements SandboxAdapter {
       // would otherwise have reached the sandbox realm. The safe error only counts where the
       // tracker did refuse an allocation: a script can throw an object that says the same about
       // itself. The figures are the tracker's.
-      const isMemoryLimit =
-        error instanceof MemoryLimitError ||
-        (memoryTracker?.hasExceededLimit() === true && isMemoryLimitPayload(error));
       if (isMemoryLimit) {
         const snapshot = memoryTracker?.getSnapshot();
         return {

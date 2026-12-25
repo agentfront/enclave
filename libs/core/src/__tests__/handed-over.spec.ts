@@ -206,9 +206,29 @@ describe('the costs of a deadline check', () => {
       `x = class { [k] = () => { __ag_tick(); return 1; }; [l] = (__ag_costs.spent += ${PRICES.function}, 2); };`,
     ],
     [
-      'the same, with no other field: by one that no code sees',
-      'x = class { [k] = () => 1; #__ag_costs() {} };',
-      `x = class { [k] = () => { __ag_tick(); return 1; }; #__ag_costs() { __ag_tick(); } #__ag_costs_ = (__ag_costs.spent += ${PRICES.function}, void 0); };`,
+      'the same, with no other field: by the constructor',
+      'x = class { [k] = () => 1; constructor() { g(); } };',
+      `x = class { [k] = () => { __ag_tick(); return 1; }; constructor() { __ag_costs.spent += ${PRICES.function}; __ag_tick(); g(); } };`,
+    ],
+    [
+      'the same, with no constructor either: by the one the class has without it',
+      'x = class { [k] = () => 1; };',
+      `x = class { [k] = () => { __ag_tick(); return 1; }; constructor() { __ag_costs.spent += ${PRICES.function}; } };`,
+    ],
+    [
+      'the same, in a class that extends another one',
+      'x = class extends g { [k] = () => 1; };',
+      `x = class extends g { [k] = () => { __ag_tick(); return 1; }; constructor() { __ag_costs.spent += ${PRICES.function}; super(...arguments); } };`,
+    ],
+    [
+      'a field whose class gets its name from a computed key, in that class',
+      'x = class { [k] = class { [l]() {} }; };',
+      `x = class { [k] = class { [(__ag_tick(), (__ag_costs.spent += ${PRICES.class + PRICES.function}, l))]() { __ag_tick(); } }; };`,
+    ],
+    [
+      'a function in a field named `__proto__`, with that name',
+      'x = class { __proto__ = () => 1; };',
+      `x = class { __proto__ = (__ag_costs.spent += ${PRICES.function}, ({ ['__proto__']: () => { __ag_tick(); return 1; } })['__proto__']); };`,
     ],
     [
       'the default of a parameter, with the name its function has',

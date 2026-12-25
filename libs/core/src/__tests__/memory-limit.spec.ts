@@ -11,6 +11,7 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  describeFailure,
   estimateStringSize,
   estimateArraySize,
 } from '../memory-tracker';
@@ -268,6 +269,82 @@ describe('MemoryTracker', () => {
       });
     });
 
+    describe('what ended a failed run', () => {
+      const started = () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1024 * 1024 });
+        tracker.start();
+        return tracker;
+      };
+      const caught = (step: () => void) => {
+        try {
+          step();
+        } catch {
+          // The script goes on
+        }
+      };
+
+      it('is what the script threw', () => {
+        const failure = new TypeError('mine');
+        const thrown = { name: 'TypeError', message: 'mine' };
+        for (const tracker of [undefined, started()]) {
+          expect(describeFailure(failure, tracker, undefined)).toMatchObject({
+            error: failure,
+            thrown,
+            isMemoryLimit: false,
+          });
+        }
+      });
+
+      it('is the memory limit where the tracker refused, and the script says so', () => {
+        const payload = { name: 'MemoryLimitError', message: 'mine', code: 'MEMORY_LIMIT_EXCEEDED' };
+        const tracker = started();
+        expect(describeFailure(payload, undefined, undefined).isMemoryLimit).toBe(false);
+        expect(describeFailure(payload, tracker, undefined).isMemoryLimit).toBe(false);
+        caught(() => tracker.track(2 * 1024 * 1024));
+        expect(describeFailure(payload, tracker, undefined)).toMatchObject({ error: payload, isMemoryLimit: true });
+        expect(describeFailure(new Error('mine'), tracker, undefined).isMemoryLimit).toBe(false);
+      });
+
+      it.each(['name', 'message', 'code', 'stack'])(
+        'is the refusal of the second total where a getter of `%s` passed it, also one that catches it',
+        (member) => {
+          for (const catches of [false, true]) {
+            const tracker = started();
+            const read = () => {
+              if (catches) caught(() => tracker.refuseHandedOver());
+              else tracker.refuseHandedOver();
+              return 'mine';
+            };
+            const failure = Object.defineProperty({ name: 'Mine', message: 'mine' }, member, { get: read });
+
+            const { error, thrown, isMemoryLimit } = describeFailure(failure, tracker, undefined);
+
+            expect(error).toBe(tracker.getHandedOverRefusal());
+            expect(error).toBeInstanceOf(MemoryLimitError);
+            expect(thrown).toMatchObject({ name: 'MemoryLimitError', message: (error as Error).message });
+            expect(isMemoryLimit).toBe(true);
+          }
+        },
+      );
+
+      it('is that refusal too where what is noted while the error is read passes the total', () => {
+        const tracker = started();
+        let noted = false;
+        tracker.onAsk(() => {
+          if (noted) tracker.refuseHandedOver();
+        });
+        const failure = {
+          get message() {
+            noted = true;
+            return 'mine';
+          },
+        };
+        const realm = { chargePending: () => undefined, noteRefusal: () => undefined };
+
+        expect(describeFailure(failure, tracker, realm).error).toBeInstanceOf(MemoryLimitError);
+      });
+    });
+
     it('should not throw when limit is 0 (unlimited)', () => {
       const tracker = new MemoryTracker({ memoryLimit: 0 });
       tracker.start();
@@ -480,6 +557,31 @@ describe('Memory Limit in Enclave', () => {
       expect((result.error?.data as { usedBytes: number }).usedBytes).toBeGreaterThan(1 * 1024 * 1024);
       expect((result.error?.data as { limitBytes: number }).limitBytes).toBe(1 * 1024 * 1024);
     });
+
+    it.each([true, false])(
+      'is what a run ends with that was refused a name before (double VM: %s)',
+      async (enabled) => {
+        const refusedName = `const key = ['const', 'ructor'].join(''); try { [][key]; } catch (error) { }`;
+        const run = async (code: string) => {
+          const enclave = new Enclave({
+            memoryLimit: 1024 * 1024,
+            securityLevel: 'STRICT',
+            validate: false,
+            doubleVm: { enabled },
+          });
+          try {
+            return (await enclave.run(`${refusedName} ${code}`)).error?.code;
+          } finally {
+            enclave.dispose();
+          }
+        };
+
+        expect(await run('return 1;')).toBe('SECURITY_VIOLATION');
+        expect(await run(`let s = 'text'; for (let i = 0; i < 25; i++) { s = s + s; } return s.length;`)).toBe(
+          'MEMORY_LIMIT_EXCEEDED',
+        );
+      },
+    );
   });
 });
 

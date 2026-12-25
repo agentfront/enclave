@@ -22,6 +22,7 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  describeFailure,
 } from '../memory-tracker';
 import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
@@ -30,7 +31,7 @@ import { hasHostStackReserve } from '../stack-reserve';
 import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
 import { chainedByScript, guardSandboxRejections, readByScript } from '../sandbox-rejections';
-import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   createHostGlobalFunctionInvoker,
   hasEngineStack,
@@ -258,9 +259,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats,
       };
     } catch (failure: unknown) {
-      chargeAtEnd(memoryTracker, realmAccounting);
-      // (A refusal of the second total ends the run, also when the script caught it and then threw another error)
-      const error = memoryTracker?.getHandedOverRefusal() ?? failure;
+      // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
+      // value itself, which may be any object of the sandbox.
+      const { error, thrown, isMemoryLimit } = describeFailure(failure, memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -273,17 +274,10 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
       }
 
-      // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
-      // value itself, which may be any object of the sandbox.
-      const thrown = describeThrown(error);
-
       // The memory limit: the host's own error, or the payload that stands for it inside the
       // sandbox. A payload only counts where the tracker did refuse an allocation: a script can
       // throw an object that says the same about itself. The figures are the tracker's.
-      if (
-        error instanceof MemoryLimitError ||
-        (memoryTracker?.hasExceededLimit() === true && isMemoryLimitPayload(error))
-      ) {
+      if (isMemoryLimit) {
         return {
           success: false,
           error: {
