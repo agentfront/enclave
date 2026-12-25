@@ -8,6 +8,9 @@ import { functionReviewer, providerReviewer, type ReviewerRequest } from '../rev
 import type { PreReviewInput, ReviewOptions } from '../review/types';
 import type { ExecutionResult, ToolHandler } from '../types';
 
+// Several of these tests build the sandboxes of all three paths: on a busy machine that alone takes seconds
+jest.setTimeout(60_000);
+
 const API_KEY = 'sk-test-key-6b1e0c';
 const POLICY = 'Scripts may read invoices. Sending email needs a person.';
 const TOOLS = [{ name: 'list_invoices', description: 'Lists invoices by status' }];
@@ -288,8 +291,7 @@ describe('reviewers', () => {
       enclave.dispose();
       runner.dispose();
     }
-    // Most of the time goes into loading the two built entries, which takes seconds on a slow machine
-  }, 60_000);
+  });
 
   it('sends the key over https only, or over http to a loopback host', () => {
     for (const baseUrl of [

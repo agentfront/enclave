@@ -2,7 +2,8 @@
  * Execution Deadline: a script that only waits
  *
  * `timeout` stops a script that keeps the thread: `vm`'s own watchdog covers its synchronous
- * start, the cooperative check (./deadline-guard) everything it runs after its first `await`.
+ * start, except where the script can call the application there, and the cooperative check
+ * (./deadline-guard) all of it.
  * Neither stops a script that is simply WAITING. Nothing runs, so nothing looks at the clock:
  *
  * ```js

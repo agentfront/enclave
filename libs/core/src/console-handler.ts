@@ -151,7 +151,7 @@ export const UTF8_LENGTH_SOURCE = `
  * Evaluated in a sandbox realm, returns `install(write, maxCalls, maxBytes)`, which builds the
  * script's console there: a frozen, null-prototype object whose realm-local methods format their
  * arguments, enforce the limits with realm errors, then call `write(level, line)` and discard its
- * result and errors.
+ * result and errors. (A string it throws is passed on: the deadline has passed, the line is not written.)
  */
 export const CONSOLE_FACTORY_SOURCE = `
 (function () {
@@ -166,6 +166,8 @@ export const CONSOLE_FACTORY_SOURCE = `
   var stringValueOf = ''.constructor.prototype.valueOf;
   var numberValueOf = (0).constructor.prototype.valueOf;
   var charCodeAt = ''.constructor.prototype.charCodeAt;
+  // The deadline check of the realm (see ./deadline-guard), where there is one
+  var tick = typeof __safe_tick === 'function' ? __safe_tick : null;
 
   // Whether a value has the internal slot that a built-in's valueOf reads.
   function hasSlot(valueOf, value) {
@@ -275,6 +277,8 @@ export const CONSOLE_FACTORY_SOURCE = `
 
     function method(level) {
       return (...args) => {
+        // One console call can follow another with no check in between: rows.forEach(console.log)
+        if (tick) tick();
         callCount++;
         if (callCount > maxCalls) {
           throw new RealmError('Console call limit exceeded (max: ' + maxCalls + '). This limit prevents I/O flood attacks.');
@@ -307,7 +311,10 @@ export const CONSOLE_FACTORY_SOURCE = `
         }
         try {
           write(level, line);
-        } catch (e) {}
+        } catch (e) {
+          // A string is the deadline's (see ./deadline-guard), never the handler's
+          if (typeof e === 'string') throw e;
+        }
       };
     }
 

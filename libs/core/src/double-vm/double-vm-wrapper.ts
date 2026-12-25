@@ -148,7 +148,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       const parentTimeout = config.timeout + this.config.parentTimeoutBuffer;
 
       const resultPromise = script.runInContext(parentContext, {
-        timeout: parentTimeout,
+        timeout: executionContext.withoutVmTimeout ? undefined : parentTimeout,
         breakOnSigint: true,
       });
 
@@ -772,6 +772,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     return generateParentVmBootstrap({
       userCode: code,
       innerTimeout: config.timeout,
+      withoutVmTimeout: executionContext.withoutVmTimeout === true,
       maxIterations: config.maxIterations,
       maxToolCalls: config.maxToolCalls,
       sanitizeStackTraces: config.sanitizeStackTraces ?? true,

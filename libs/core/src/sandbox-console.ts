@@ -38,9 +38,13 @@ export const SANDBOX_CONSOLE_FACTORY_SOURCE = `
       return getPrototypeOf(getPrototypeOf(e)).constructor;
     }
   })();
+  // The deadline check of the realm (see ./deadline-guard), where there is one
+  var tick = typeof __safe_tick === 'function' ? __safe_tick : null;
 
   function method(write, level) {
     return (...args) => {
+      // One console call can follow another with no check in between: rows.forEach(console.log)
+      if (tick) tick();
       var failure = write(level, ...args);
       if (typeof failure === 'string') {
         var separator = failure.indexOf('\\n');

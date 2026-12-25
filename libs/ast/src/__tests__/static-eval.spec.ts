@@ -76,6 +76,22 @@ describe('static evaluation of a property key', () => {
       ['a join with an argument it ignores', `['al', 'pha'].join('', 0)`, ['alpha']],
       ['an array converted to a string', `['alpha']`, ['alpha']],
       ['an element of an array', `['x', 'alpha'][1]`, ['alpha']],
+      ['an element that is replaced in a copy of an array', `['al', 'x'].with(-1, 'pha').join('')`, ['alpha']],
+      [
+        'a copy of an array with elements put in place of others',
+        `['al', 'x', 'y'].toSpliced(1, 2, 'pha').join('')`,
+        ['alpha'],
+      ],
+      ['a copy of an array without its last elements', `['al', 'pha', 'x', 'y'].toSpliced(-2).join('')`, ['alpha']],
+      ['the elements taken out of an array', `['x', 'al', 'pha', 'y'].splice(1, 2).join('')`, ['alpha']],
+      ['elements copied within an array', `['x', 'al', 'pha'].copyWithin(0, 1).slice(0, 2).join('')`, ['alpha']],
+      ['a position that is written as a text', `['x', 'al', 'pha', 'y'].slice('1', '3').join('')`, ['alpha']],
+      ['a position that is null or true', `['alpha', 'x'].toSpliced(true).at(null)`, ['alpha']],
+      ['an array with an empty slot', `['al', , 'pha'].toSpliced(1, 1).join('')`, ['alpha']],
+      ['a list that is filled from a position on', `['al', 'x', 'y'].fill('pha', 1).slice(0, 2).join('')`, ['alpha']],
+      ['a list that is filled between two positions', `['al', 'x', 'a'].fill('ph', -2, '2').join('')`, ['alpha']],
+      ['a flat copy without its empty slots', `['al', , ['ph', , 'a']].flat().join('')`, ['alpha']],
+      ['an empty slot that is replaced in a copy', `['al', , 'x'].with(1, 'pha').slice(0, 2).join('')`, ['alpha']],
       ['a method of a string', `'ALPHA'.toLowerCase()`, ['alpha']],
       ['a slice of a string', `'xalpha'.slice(1)`, ['alpha']],
       ['a chain of methods', `'ahpla'.split('').reverse().join('')`, ['alpha']],
@@ -429,6 +445,15 @@ describe('static evaluation of a property key', () => {
       expect(keyOf(`'${long}'`).names).toEqual([long]);
       expect(keyOf(`\`${long}\``).names).toEqual([long]);
       expect(keyOf(`[].join('${long}')`).names).toEqual(['']);
+    });
+
+    it('counts the length of a text that is read as a position', () => {
+      const list = JSON.stringify(Array.from({ length: 200 }, (_unused, index) => index));
+      const converted = (position: string) =>
+        keyOf(`${list}.map(() => ['al', 'pha'].slice('${position}').length).length`);
+
+      expect(converted('1')).toEqual({ names: ['200'], unresolved: false });
+      expect(converted(`${' '.repeat(60_000)}1`).unresolved).toBe(true);
     });
 
     it('is the same answer however often it is asked', () => {

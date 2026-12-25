@@ -459,12 +459,13 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
   });
 
   describe('once the deadline has passed', () => {
-    // The answer comes after the deadline and within the grace period, which is as long as the timeout and
-    // starts at the deadline. Setting the sandbox up counts toward the timeout: on a slow machine it takes
-    // some hundred milliseconds, and the two runs share the thread.
-    const TIMEOUT = 1200;
-    const later = <T>(value: T): Promise<T> =>
-      new Promise((resolve) => setTimeout(() => resolve(value), TIMEOUT + 100));
+    // The answer comes after the deadline, and long before the grace period is over: it takes longer than the
+    // timeout, counted from the call. A script that did not get to its call before the deadline (setting the
+    // sandbox up counts toward the timeout, and the two runs share the thread) is run again with a longer one.
+    const TIMEOUTS = [600, 2_400, 9_600];
+    const GRACE = 30_000;
+    const after = <T>(ms: number, value: T): Promise<T> =>
+      new Promise((resolve) => setTimeout(() => resolve(value), ms));
 
     it.each([
       [
@@ -483,28 +484,43 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
     ])(
       '%s',
       async (_name, code, value) => {
-        const options = {
-          ...OPTIONS,
-          timeout: TIMEOUT,
-          allowFunctionsInGlobals: true,
-          globals: { report: () => later([1, 2]) },
-          toolHandler: () => later([1, 2, 3]),
+        const runBoth = async (timeout: number) => {
+          let calls = 0;
+          const later = <T>(answer: T): Promise<T> => {
+            calls++;
+            return after(timeout + 100, answer);
+          };
+          const options = {
+            ...OPTIONS,
+            timeout,
+            toolCallGraceMs: GRACE,
+            allowFunctionsInGlobals: true,
+            globals: { report: () => later([1, 2]) },
+            toolHandler: () => later([1, 2, 3]),
+          };
+          const reference = new Enclave(options);
+          const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
+          try {
+            const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
+            return { calls, expected, actual };
+          } finally {
+            reference.dispose();
+            interpreted.dispose();
+          }
         };
-        const reference = new Enclave(options);
-        const interpreted = new Enclave({ ...options, sandboxAdapter: new InterpreterAdapter() });
-        try {
-          const [expected, actual] = await Promise.all([reference.run(code), interpreted.run(code)]);
 
-          expect(expected.success).toBe(value !== undefined);
-          expect(expected.value).toEqual(value);
-          expect(outcome(actual)).toEqual(outcome(expected));
-          expect(actual.error?.data).toEqual(expected.error?.data);
-        } finally {
-          reference.dispose();
-          interpreted.dispose();
-        }
+        let both = await runBoth(TIMEOUTS[0]);
+        for (const timeout of TIMEOUTS.slice(1)) if (both.calls < 2) both = await runBoth(timeout);
+        const { calls, expected, actual } = both;
+
+        // (One call of each run: none after the deadline)
+        expect(calls).toBe(2);
+        expect(expected.success).toBe(value !== undefined);
+        expect(expected.value).toEqual(value);
+        expect(outcome(actual)).toEqual(outcome(expected));
+        expect(actual.error?.data).toEqual(expected.error?.data);
       },
-      30_000,
+      120_000,
     );
 
     it('a tool call that never ends is given up with the same message, as EXECUTION_TIMEOUT', async () => {
@@ -527,7 +543,8 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
       const enclave = new Enclave({
         ...OPTIONS,
         timeout: 300,
-        toolHandler: () => later([1]),
+        toolCallGraceMs: GRACE,
+        toolHandler: () => after(400, [1]),
         sandboxAdapter: new InterpreterAdapter(),
       });
 
@@ -538,6 +555,8 @@ describe('Interpreter Conformance: the interpreter adapter runs AgentScript like
         code: 'EXECUTION_TIMEOUT',
         message: 'Script execution timed out after 300ms',
       });
+      // (Not because a call was still running)
+      expect(result.error?.data).toBeUndefined();
     });
   });
 
