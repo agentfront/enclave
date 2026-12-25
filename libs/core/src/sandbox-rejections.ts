@@ -109,7 +109,7 @@ const CHAINING_METHODS: ReadonlySet<unknown> = new Set([
   Promise.prototype.finally,
 ]);
 
-const ignoreRejection = (): void => undefined;
+const ignoreOutcome = (): void => undefined;
 
 /**
  * Hands on a promise of the host realm that is made for a script and held by nobody else. Whether it is awaited is up to
@@ -122,7 +122,8 @@ export function heldByScript<T extends object>(promise: T): T {
     !ReflectGetOwnPropertyDescriptor(promise, 'constructor') &&
     ReflectDefineProperty(promise, 'constructor', { value: HostPromise, configurable: true });
   try {
-    ReflectApply(PromiseThen, promise, [undefined, ignoreRejection]);
+    // (Both ways: a value that is handed on is asked for its `then` once more, which is code of the script)
+    ReflectApply(PromiseThen, promise, [ignoreOutcome, ignoreOutcome]);
   } catch {
     // The class of the host makes no other promise: there is nothing more to do for this one
   }

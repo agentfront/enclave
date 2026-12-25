@@ -113,4 +113,25 @@ describe.each(VMS)('a promise of the host, in the %s', (_name, backend) => {
       expect(value).toEqual(['first', 'second', 7, 'out of stock']);
     });
   });
+
+  it('leaves nothing to the application when a callback gives a value that gets a `then` later', async () => {
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const value = await run(
+        `const late = {};
+         store.order.then(() => late);
+         store.order.then(() => { late.then = (_done, fail) => fail('late'); });
+         return 'ok';`,
+        Promise,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(value).toBe('ok');
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
 });
