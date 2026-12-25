@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { commitMessage } from './cherry-pick-stack.mjs';
+import { applyCommits, commitMessage } from './cherry-pick-stack.mjs';
 
 const USAGE = `Usage: node scripts/cherry-pick-conflict.mjs <start|finish|verify> <dir>
 
@@ -12,7 +12,7 @@ Lets Codex resolve a conflict of the cherry-pick to main (.github/workflows/cher
 conflict.json: { releaseBranch, targetBranch, pullRequest: { number, title, author, authorId, commits } }.
 
 start   applies the PR's commits to HEAD as one change and leaves the conflicts in the working tree, with zdiff3
-        markers. It writes prompt.md and schema.json for Codex.
+        markers. A submodule the PR moves is at the PR's commit already. It writes prompt.md and schema.json for Codex.
 finish  reads Codex's answer from answer.json and commits the resolution as the cherry-pick of the PR.
 verify  lints, builds and tests the projects that commit affects and checks its format, and drops it on a failure.
         The tests run a second time before they count as failed: some are slow under load.
@@ -158,12 +158,11 @@ export function startResolution(dir) {
     throw new Error(`The working tree has changes; commit or stash them first:\n${changes}`);
   }
 
-  const pickArgs = ['-c', 'merge.conflictStyle=zdiff3', 'cherry-pick', '--no-commit', squashedChange(commits)];
-  const pick = spawnSync('git', pickArgs, { encoding: 'utf8' });
+  const pick = applyCommits([squashedChange(commits)], ['-c', 'merge.conflictStyle=zdiff3']);
   const conflicted = conflictedFiles();
   if (conflicted.length === 0) {
     run('git', ['reset', '--hard', '--quiet', 'HEAD']);
-    const reason = pick.status === 0 ? 'applies without a conflict as one change' : (pick.stderr || pick.stdout).trim();
+    const reason = pick.status === 0 ? 'applies without a conflict as one change' : pick.message;
     throw new Error(`Nothing for Codex to resolve in #${number}: ${reason}`);
   }
 
@@ -219,7 +218,9 @@ function checksOf(files) {
 
 export function verifyResolution(dir) {
   const { targetBranch, pullRequest } = readJson(path.join(dir, 'conflict.json'));
-  const files = run('git', ['diff', '--name-only', '--diff-filter=d', 'HEAD~1', 'HEAD']).split('\n').filter(Boolean);
+  // (Without submodules, which hold no file to check)
+  const changed = ['diff', '--name-only', '--diff-filter=d', '--ignore-submodules=all', 'HEAD~1', 'HEAD'];
+  const files = run('git', changed).split('\n').filter(Boolean);
   const passes = (check) =>
     Array.from({ length: check.attempts ?? 1 }).some(
       () => spawnSync(check.command, check.args, { stdio: ['ignore', 2, 2] }).status === 0,
