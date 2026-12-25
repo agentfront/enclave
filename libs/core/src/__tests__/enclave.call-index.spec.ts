@@ -28,6 +28,26 @@ const RUNTIMES: Array<[string, (options: CreateEnclaveOptions) => Runner, Parall
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Lets handlers that run side by side finish in the order of `names`: once all of them have started, one after
+ * the other, each when what the one before it caused is over (a few turns of the event loop, in which nothing
+ * waits for a time to pass).
+ */
+function finishInOrder(names: readonly unknown[]): (name: unknown) => Promise<void> {
+  const finish = new Map<unknown, () => void>();
+  const finishAll = async () => {
+    for (const name of names) {
+      finish.get(name)?.();
+      for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  return (name) =>
+    new Promise((resolve) => {
+      finish.set(name, resolve);
+      if (finish.size === names.length) void finishAll();
+    });
+}
+
 async function runOnce(create: (options: CreateEnclaveOptions) => Runner, options: CreateEnclaveOptions, code: string) {
   const enclave = create(options);
   try {
@@ -53,9 +73,10 @@ describe.each(RUNTIMES)('call positions on the %s', (_name, create, parallel) =>
 
   function recordingHandler(slow: string) {
     const calls: Array<[number, string, unknown]> = [];
+    const finished = finishInOrder(slow === 'a' ? ['b', 'a'] : ['a', 'b']);
     const handler: ToolHandler = async (toolName, args, call: ToolCall) => {
       calls.push([call.callIndex, toolName, args]);
-      if (args['name'] === slow && toolName === 'head') await delay(30);
+      if (toolName === 'head') await finished(args['name']);
       return toolName === 'head' ? `${String(args['name'])}-head` : toolName;
     };
     return { calls, handler };
@@ -170,7 +191,8 @@ describe.each(RUNTIMES)('call positions on the %s', (_name, create, parallel) =>
       )};
       return await callTool('total', { seeds, at: new Date().toISOString() });
     `;
-    const record = async (delays: number[], toolResultOrder: ToolResultOrder = 'call') => {
+    const record = async (order: number[], toolResultOrder: ToolResultOrder = 'call') => {
+      const finished = finishInOrder(order);
       const values = [1_000, 2_000, 3_000, 4_000];
       const randoms = [0.11, 0.52, 0.93];
       const calls: Array<[number, string, unknown]> = [];
@@ -182,7 +204,7 @@ describe.each(RUNTIMES)('call positions on the %s', (_name, create, parallel) =>
           random: () => randoms.shift() ?? 0,
           toolHandler: async (toolName, args, call) => {
             calls.push([call.callIndex, toolName, args]);
-            if (toolName === 'seed') await delay(delays[(args['n'] as number) - 1]);
+            if (toolName === 'seed') await finished(args['n']);
             return toolName === 'total' ? 'done' : args['n'];
           },
         },
@@ -191,8 +213,8 @@ describe.each(RUNTIMES)('call positions on the %s', (_name, create, parallel) =>
       expect(result.success).toBe(true);
       return calls.sort((x, y) => x[0] - y[0]);
     };
-    expect(await record([30, 0, 10])).toEqual(await record([0, 20, 5]));
-    expect(await record([30, 0, 10], 'completion')).not.toEqual(await record([0, 20, 5], 'completion'));
+    expect(await record([2, 3, 1])).toEqual(await record([1, 3, 2]));
+    expect(await record([2, 3, 1], 'completion')).not.toEqual(await record([1, 3, 2], 'completion'));
   });
 });
 
@@ -211,9 +233,13 @@ describe('call positions on the worker pool', () => {
       const runs: string[][] = [];
       for (const slow of ['a', 'b']) {
         const calls: string[] = [];
+        let otherStarted: () => void = () => undefined;
+        const other = new Promise<void>((resolve) => (otherStarted = resolve));
         const result = await enclave.run(code, async (toolName, args, call) => {
           calls[call.callIndex] = `${toolName}:${String(args['name'])}`;
-          if (toolName === 'head' && args['name'] === slow) await delay(30);
+          if (toolName === 'head' && args['name'] !== slow) otherStarted();
+          // (Time for a result that would not wait for its turn to reach the worker, and its call to come back)
+          if (toolName === 'head' && args['name'] === slow) await other.then(() => delay(30));
           return toolName;
         });
         expect(result.success).toBe(true);
@@ -247,10 +273,11 @@ describe('call positions and the host clock, from the host side', () => {
 
   it('delivers a result in call order as it was when the handler returned it', async () => {
     const shared = { n: 0 };
+    const finished = finishInOrder(['fast', 'slow']);
     const enclave = new Enclave({
       toolResultOrder: 'call',
       toolHandler: async (_toolName, args) => {
-        if (args['name'] === 'slow') await delay(30);
+        await finished(args['name']);
         shared.n++;
         return shared;
       },
@@ -271,11 +298,12 @@ describe('call positions and the host clock, from the host side', () => {
     const thrown = new Promise<void>((resolve) => {
       handlerThrows = resolve;
     });
+    const finished = finishInOrder(['large', 'slow']);
     const enclave = new Enclave({
       toolResultOrder: 'call',
       toolHandler: async (_toolName, args) => {
+        await finished(args['kind']);
         if (args['kind'] === 'large') return 'x'.repeat(5000);
-        await delay(20);
         handlerThrows();
         throw failure;
       },
@@ -304,6 +332,7 @@ describe('call positions and the host clock, from the host side', () => {
 
   it('stores large results in the sidecar at their turn, and both reach the next tool whole', async () => {
     const received: unknown[] = [];
+    const finished = finishInOrder([1, 0]);
     const enclave = new Enclave({
       toolResultOrder: 'call',
       sidecar: { enabled: true, extractionThreshold: 100 },
@@ -312,7 +341,7 @@ describe('call positions and the host clock, from the host side', () => {
           received.push(args['texts']);
           return 'saved';
         }
-        if (args['n'] === 0) await delay(40);
+        await finished(args['n']);
         return String(args['n']).repeat(200);
       },
     });

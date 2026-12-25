@@ -162,6 +162,8 @@ export interface DoubleVmConfig {
    *
    * The parent VM timeout = inner VM timeout + this buffer.
    * This allows the parent VM to properly handle inner VM timeouts.
+   * No effect where a script can call the application before its first `await`: such a script is
+   * started without these timeouts (see `ExecutionContext.withoutVmTimeout`).
    *
    * @default 1000
    */

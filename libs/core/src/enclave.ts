@@ -318,6 +318,8 @@ export class Enclave {
   private readonly freezeBuiltinPrototypes: boolean;
   /** See `ExecutionContext.setsArrayConstructor` */
   private readonly setsArrayConstructor: boolean;
+  /** See `ExecutionContext.withoutVmTimeout` */
+  private readonly withoutVmTimeout: boolean;
   private adapter?: SandboxAdapter;
   /** The adapter while it is being created: executions that start at once share it */
   private adapterCreation?: Promise<SandboxAdapter>;
@@ -582,6 +584,18 @@ export class Enclave {
     if (this.sandboxAdapter || !this.doubleVmConfig.enabled) {
       this.hostPolicy = operationPolicyOf(options.doubleVm?.parentValidation);
     }
+
+    // What a script can call of the application before its first `await`. (`console` without a handler
+    // is the console of the host; without an AgentScript validator nothing keeps a script off it. A
+    // tool handler starts later, except behind the direct bridge of a single VM.)
+    const callsHost =
+      securityConfig.allowFunctionsInGlobals ||
+      options.clock !== undefined ||
+      options.random !== undefined ||
+      this.freezeBuiltinPrototypes ||
+      this.buildAllowedGlobals([]).includes('console') ||
+      (normalizedToolBridge.mode === 'direct' && (this.sandboxAdapter !== undefined || !this.doubleVmConfig.enabled));
+    this.withoutVmTimeout = this.transformCode && callsHost;
 
     // Adapter will be lazy-loaded based on config.adapter
   }
@@ -1057,6 +1071,7 @@ export class Enclave {
         realmGlobalAllowlist: this.realmGlobalAllowlist,
         freezeBuiltinPrototypes: this.freezeBuiltinPrototypes,
         setsArrayConstructor: this.setsArrayConstructor,
+        withoutVmTimeout: this.withoutVmTimeout,
       };
 
       endExecution = () => {

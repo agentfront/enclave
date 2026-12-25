@@ -33,7 +33,7 @@ import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } f
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createGlobalFunctionGate, type SandboxRealmBridge } from '../global-function-gate';
-import { realmTickSource } from '../deadline-guard';
+import { realmTickSource, type RealmDeadlineChecks } from '../deadline-guard';
 import { guardSandboxRejections } from '../sandbox-rejections';
 import { createRealmAirlock, type RealmMembrane } from '../realm-airlock';
 import { numericLiteral } from '../enclave-options';
@@ -532,15 +532,21 @@ function createHandlerConsole(
   realmMembrane: RealmMembrane,
   handler: ConsoleHandler,
   limits: ConsoleLimits,
+  checks: RealmDeadlineChecks,
 ): object {
   const install = CONSOLE_FACTORY_SCRIPT.runInContext(sandbox) as (
     write: ReturnType<typeof createConsoleSink>,
     maxCalls: number,
     maxBytes: number,
   ) => object;
+  const sink = createConsoleSink(handler, limits);
   // The console of the realm calls the host's sink through a function of the realm
   return install(
-    realmMembrane.wrap(createConsoleSink(handler, limits), true),
+    realmMembrane.wrap((level: unknown, message: unknown) => {
+      checks.consoleCallStarts();
+      sink(level, message);
+      checks.consoleCallReturned();
+    }, true),
     limits.maxConsoleCalls,
     limits.maxConsoleOutputBytes,
   );
@@ -571,11 +577,13 @@ function formatObject(value: object, room: number): string {
  *
  * @param config Configuration with maxConsoleOutputBytes and maxConsoleCalls
  * @param stats Mutable stats object to track output across all console methods
+ * @param checks The deadline checks of the execution, told of each line: see RealmDeadlineChecks
  * @returns Safe console object with rate limiting
  */
 function createSafeConsole(
   config: { maxConsoleOutputBytes: number; maxConsoleCalls: number },
   stats: ConsoleStats,
+  checks: RealmDeadlineChecks,
 ): { log: typeof console.log; error: typeof console.error; warn: typeof console.warn; info: typeof console.info } {
   const wrap =
     (method: (...args: unknown[]) => void) =>
@@ -628,7 +636,13 @@ function createSafeConsole(
       }
 
       // Safe to call the real console method with pre-stringified output only
-      method(output);
+      checks.consoleCallStarts();
+      try {
+        method(output);
+      } finally {
+        // (Also when the console of the host throws: it has had the thread all the same)
+        checks.consoleCallReturned();
+      }
     };
 
   return {
@@ -821,7 +835,7 @@ export class VmAdapter implements SandboxAdapter {
     memoryTracker?.start();
 
     // Set once the realm has its deadline check (see ../deadline-guard)
-    let endDeadlineChecks: (() => void) | undefined;
+    let deadlineChecks: RealmDeadlineChecks | undefined;
     // The realm's accounting: charged once the script is over (see chargeAtEnd)
     let realmAccounting: unknown;
 
@@ -904,19 +918,19 @@ export class VmAdapter implements SandboxAdapter {
         });
       }
       // The script's cooperative deadline (see ../deadline-guard): vm's timeout below only covers
-      // the script up to its first await.
-      // What it evaluates to ends the checks: called when the execution is over (see `finally`
-      // below), it makes whatever the script left behind stop at its next function entry or loop
+      // the script up to its first await, and is not set where the script can call the application.
+      // What it evaluates to also ends the checks: called when the execution is over (see `finally`
+      // below), `end` makes whatever the script left behind stop at its next function entry or loop
       // iteration instead of going on until the deadline.
-      endDeadlineChecks = compileSandboxScript(realmTickSource(config.timeout), {
+      const checks = (deadlineChecks = compileSandboxScript(realmTickSource(config.timeout), {
         filename: 'deadline.js',
-      }).runInContext(baseSandbox) as () => void;
+      }).runInContext(baseSandbox) as RealmDeadlineChecks);
       if (executionContext.clock || executionContext.random) {
         const hostReading = (read: (() => number | undefined) | undefined, failure: string) =>
           read &&
           realmMembrane.wrap(() => {
             const value = read();
-            if (value === undefined) throw createSafeError(failure);
+            if (value === undefined) throw createSafeError(executionContext.aborted ? 'Execution aborted' : failure);
             return value;
           }, false);
         (REALM_CLOCK_SCRIPT.runInContext(baseSandbox) as (clock: unknown, random: unknown) => void)(
@@ -928,7 +942,7 @@ export class VmAdapter implements SandboxAdapter {
         ? (TOOL_NAMESPACE_FACTORY_SCRIPT.runInContext(baseSandbox) as unknown)
         : undefined;
       const handlerConsole = executionContext.consoleHandler
-        ? createHandlerConsole(baseSandbox, realmMembrane, executionContext.consoleHandler, config)
+        ? createHandlerConsole(baseSandbox, realmMembrane, executionContext.consoleHandler, config, checks)
         : undefined;
       const installConsole = handlerConsole
         ? undefined
@@ -1636,6 +1650,7 @@ export class VmAdapter implements SandboxAdapter {
                       maxConsoleCalls: config.maxConsoleCalls,
                     },
                     consoleStats,
+                    checks,
                   ),
                 ),
                 true,
@@ -1715,10 +1730,12 @@ export class VmAdapter implements SandboxAdapter {
 
       // Execute script with timeout
       // Note: codeGeneration is set in createContext(), not runInContext()
+      if (executionContext.withoutVmTimeout) checks.scriptStarts();
       const resultPromise = script.runInContext(this.context, {
-        timeout: config.timeout,
+        timeout: executionContext.withoutVmTimeout ? undefined : config.timeout,
         breakOnSigint: true,
       });
+      checks.startIsOver();
 
       // Wait for result
       const value = await resultPromise;
@@ -1902,7 +1919,7 @@ export class VmAdapter implements SandboxAdapter {
     } finally {
       // The execution is over, whichever way: nothing the script left behind runs on from here
       try {
-        endDeadlineChecks?.();
+        deadlineChecks?.end();
       } catch {
         // The realm is gone
       }
