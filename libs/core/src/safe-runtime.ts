@@ -230,6 +230,11 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
       }
     }
 
+    // (Reading the arguments runs getters of the script)
+    if (context.aborted) {
+      throw createSafeError('Execution aborted');
+    }
+
     // Execute the tool call
     try {
       const result = await context.toolHandler(toolName, resolvedArgs);

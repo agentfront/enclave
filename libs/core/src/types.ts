@@ -500,12 +500,16 @@ export interface EnclaveConfig {
    * Maximum memory usage in bytes
    *
    * When set, the VM adapter tracks String and Array allocations and throws
-   * a MemoryLimitError if the limit is exceeded. Tracking adds ~5-10% overhead.
+   * a MemoryLimitError if the limit is exceeded. Tracking takes one or two milliseconds for each run,
+   * and up to about a third more time in a script that does little but make small values or call functions.
    *
    * Note: This is enforced via allocation tracking, not V8 heap limits. The VM adapter counts
-   * operations that make text and arrays grow, and the new entries of a Set or Map (16 bytes each);
-   * copies and objects are not counted. What one step makes (the arguments spread into a call, the
-   * lists in a parsed text) is checked before it is made.
+   * operations that make text and arrays grow, and the new entries of a Set or Map (16 bytes each).
+   * What one step makes (the arguments spread into a call, the lists in a parsed text) is checked
+   * before it is made. Copies, objects, functions and the other values a script makes along the way
+   * are added to a second total, which may reach 128 times the limit, and 4 MB at least. Tool results,
+   * the values in `globals` and most promises made by `then` are not counted, and with `transform: false`
+   * nor are the objects, functions and classes a script writes. Both totals are estimates.
    * The portable interpreter additionally charges copied host-function results and tool responses
    * by serialized size.
    * For the engine's own limit, use the worker_threads adapter.
@@ -764,7 +768,7 @@ export interface ExecutionContext {
    * adapters then replace that property in the script's realm, and from then on the engine takes a
    * slower path for `slice`, `map`, `filter` and `splice` in the whole thread, whatever array they
    * are called on, and a little more time for `concat`, `flat` and `flatMap`. Absent or false: the
-   * property is left alone.
+   * property is left alone. What `toString` of an object makes is counted where it is set, too.
    */
   setsArrayConstructor?: boolean;
 
@@ -791,6 +795,12 @@ export interface ExecutionContext {
    * Whether execution has been aborted
    */
   aborted: boolean;
+
+  /**
+   * Set by an adapter that keeps the second memory total (see `memoryLimit`): sets `aborted` where the script has passed
+   * it. To be called before `aborted` is read.
+   */
+  askMemory?: () => void;
 
   /**
    * Whether the enclave was disposed after this run began. An adapter that lets a script wait

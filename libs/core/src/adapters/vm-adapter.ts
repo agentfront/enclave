@@ -27,6 +27,8 @@ import {
   chargeAfterRead,
   chargeAtEnd,
   connectRealmAccounting,
+  describeFailure,
+  memoryLimitFailure,
   type RealmAccounting,
 } from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
@@ -38,13 +40,15 @@ import { guardSandboxRejections } from '../sandbox-rejections';
 import { createRealmAirlock, type RealmMembrane } from '../realm-airlock';
 import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
-import { realmArrayAccountingSource } from '../realm-memory';
+import { handedOverLimit } from '../handed-over';
+import { REALM_ACCOUNTING_SOURCE } from '../realm-memory';
+import { REALM_FOR_OF_SOURCE } from '../realm-for-of';
 import { realmJsonSource } from '../realm-json';
 import { JsonTooLargeError, stringifyWithin, textWithin, utf8LengthWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
-import { describeThrown, isMemoryLimitPayload, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   INNER_REALM_GUARD_SOURCE,
   INNER_REALM_SYMBOL_REGISTRY_SOURCE,
@@ -312,6 +316,9 @@ const SANDBOX_REALM_BRIDGE_SCRIPT = new ReusableSandboxScript(`
 /** The sandbox realm's half of the membrane (see INNER_REALM_GUARD_SOURCE). */
 const REALM_GUARD_SCRIPT = new ReusableSandboxScript(INNER_REALM_GUARD_SOURCE, { filename: 'realm-membrane.js' });
 
+/** The memory accounting of the realm (see ../realm-memory). */
+const REALM_ACCOUNTING_SCRIPT = new ReusableSandboxScript(REALM_ACCOUNTING_SOURCE, { filename: 'array-accounting.js' });
+
 const REALM_CLOCK_SCRIPT = new ReusableSandboxScript(REALM_CLOCK_SOURCE, { filename: 'realm-clock.js' });
 
 /** `Symbol.for` refuses the host's own namespace (see INNER_REALM_SYMBOL_REGISTRY_SOURCE). */
@@ -354,6 +361,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
     var mathMin = Math.min;
     var mathMax = Math.max;
     var oneByOne = function (iterable) { return iterable; };
+    var createForOf = ${REALM_FOR_OF_SOURCE};
 
     function securityError(message) {
       var error = new RealmError(message);
@@ -363,14 +371,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
 
     return freeze({
       createForOf: function (startLoop) {
-        return freeze(function* __safe_forOf(iterable) {
-          var countIteration = startLoop();
-          iterable = oneByOne(iterable);
-          for (var item of iterable) {
-            countIteration();
-            yield item;
-          }
-        });
+        return createForOf(startLoop, function (iterable) { return oneByOne(iterable); });
       },
       accountWith: function (accounting) {
         oneByOne = accounting.oneByOne;
@@ -473,11 +474,13 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
         for (var i = 0; i < safe.length; i++) {
           if (safe[i] in RealObject) SafeObject[safe[i]] = RealObject[safe[i]];
         }
+        // (The one that is counted where a memory limit applies, as those above)
+        var create = RealObject.create;
         SafeObject.create = function (proto, properties) {
           if (properties !== undefined) {
             throw securityError('Object.create with property descriptors is not allowed (security restriction)');
           }
-          return objectCreate(proto);
+          return create(proto);
         };
         SafeObject.prototype = RealObject.prototype;
         var dangerous = [
@@ -836,6 +839,7 @@ export class VmAdapter implements SandboxAdapter {
 
     // Start tracking before execution
     memoryTracker?.start();
+    if (memoryTracker) executionContext.askMemory = () => memoryTracker.askHandedOver();
 
     // Set once the realm has its deadline check (see ../deadline-guard)
     let deadlineChecks: RealmDeadlineChecks | undefined;
@@ -874,7 +878,7 @@ export class VmAdapter implements SandboxAdapter {
       const realmRuntime = REALM_RUNTIME_FACTORY_SCRIPT.runInContext(baseSandbox) as RealmRuntimeFactories;
       const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (
         blocked: string,
-        argumentList: RealmAccounting['argumentList'],
+        accounting: RealmAccounting,
       ) => unknown;
       const freezePrototypes = executionContext.freezeBuiltinPrototypes
         ? (PROTOTYPE_FREEZER_SCRIPT.runInContext(baseSandbox) as () => void)
@@ -985,8 +989,10 @@ export class VmAdapter implements SandboxAdapter {
         // This allows the patched methods to track cumulative memory in the host
         Object.defineProperty(baseSandbox, '__host_memory_track__', {
           // A function of the realm around the host's: the patched methods call it from realm code
-          value: realmMembrane.wrap((bytes: number) => {
+          // (`handedOver`: the second total is over its limit, see ../handed-over)
+          value: realmMembrane.wrap((bytes: number, handedOver?: boolean) => {
             try {
+              if (handedOver === true) memoryTracker.refuseHandedOver();
               memoryTracker.track(bytes);
             } catch (err: unknown) {
               // SECURITY: never throw a host Error into the sandbox realm (its prototype chain
@@ -1045,9 +1051,9 @@ export class VmAdapter implements SandboxAdapter {
               // Pre-check: estimate size BEFORE allocation (2 bytes per char, UTF-16)
               var estimatedSize = saneSize(this.length * saneSize(+count) * 2);
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('String.repeat would exceed memory limit: ' +
-                  Math.round(estimatedSize / 1024 / 1024) + 'MB > ' +
-                  Math.round(memoryLimit / 1024 / 1024) + 'MB');
+                throw new RangeErrorOf('String.repeat would exceed memory limit: ' +
+                  round(estimatedSize / 1024 / 1024) + 'MB > ' +
+                  round(memoryLimit / 1024 / 1024) + 'MB');
               }
               // Track cumulative memory BEFORE allocation (throws if limit exceeded)
               trackMemory(estimatedSize);
@@ -1056,20 +1062,24 @@ export class VmAdapter implements SandboxAdapter {
 
             // Patch array join - can create huge strings from large arrays
             var originalJoin = arrayProto.join;
+            // (Taken here: a value of the host can have the name of a built-in later)
+            var StringOf = String;
+            var RangeErrorOf = RangeError;
+            var round = Math.round;
             arrayProto.join = function(separator) {
               // Estimate: separator between each element + element string lengths
-              var sep = separator === undefined ? ',' : String(separator);
+              var sep = separator === undefined ? ',' : StringOf(separator);
               var estimatedSize = 0;
               for (var i = 0; i < this.length; i++) {
                 var item = this[i];
-                estimatedSize += (item === null || item === undefined) ? 0 : String(item).length;
+                estimatedSize += (item === null || item === undefined) ? 0 : StringOf(item).length;
                 if (i > 0) estimatedSize += sep.length;
               }
               estimatedSize = saneSize(estimatedSize * 2); // UTF-16
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('Array.join would exceed memory limit: ' +
-                  Math.round(estimatedSize / 1024 / 1024) + 'MB > ' +
-                  Math.round(memoryLimit / 1024 / 1024) + 'MB');
+                throw new RangeErrorOf('Array.join would exceed memory limit: ' +
+                  round(estimatedSize / 1024 / 1024) + 'MB > ' +
+                  round(memoryLimit / 1024 / 1024) + 'MB');
               }
               trackMemory(estimatedSize);
               return chargeActual(originalJoin.call(this, separator), estimatedSize, 'Array.join');
@@ -1082,7 +1092,7 @@ export class VmAdapter implements SandboxAdapter {
             stringProto.padStart = function(targetLength, padString) {
               var estimatedSize = saneSize(Math.max(saneSize(this.length), saneSize(+targetLength)) * 2);
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('String.padStart would exceed memory limit');
+                throw new RangeErrorOf('String.padStart would exceed memory limit');
               }
               trackMemory(estimatedSize);
               return chargeActual(originalPadStart.call(this, targetLength, padString), estimatedSize, 'String.padStart');
@@ -1091,7 +1101,7 @@ export class VmAdapter implements SandboxAdapter {
             stringProto.padEnd = function(targetLength, padString) {
               var estimatedSize = saneSize(Math.max(saneSize(this.length), saneSize(+targetLength)) * 2);
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('String.padEnd would exceed memory limit');
+                throw new RangeErrorOf('String.padEnd would exceed memory limit');
               }
               trackMemory(estimatedSize);
               return chargeActual(originalPadEnd.call(this, targetLength, padString), estimatedSize, 'String.padEnd');
@@ -1125,15 +1135,20 @@ export class VmAdapter implements SandboxAdapter {
       // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
       // helpers the transformed code calls around an array literal with spreads are defined.
       // Always: without a memory limit the helpers count nothing.
-      realmAccounting = compileSandboxScript(
-        realmArrayAccountingSource(
-          memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
-          executionContext.setsArrayConstructor === true,
-        ),
-        { filename: 'array-accounting.js' },
-      ).runInContext(baseSandbox);
-      connectRealmAccounting(memoryTracker, realmAccounting);
+      const accountedLimit = memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0;
+      const account = REALM_ACCOUNTING_SCRIPT.runInContext(baseSandbox) as (
+        memoryLimit: number,
+        handedMost: number,
+        setConstructor: boolean,
+      ) => unknown;
+      realmAccounting = account(
+        accountedLimit,
+        handedOverLimit(accountedLimit),
+        executionContext.setsArrayConstructor === true,
+      );
+      connectRealmAccounting(memoryTracker, realmAccounting, checks.payNoted);
       airlock.chargeTo(realmAccounting as RealmAccounting);
+      checks.payTo((realmAccounting as RealmAccounting).hand);
       realmRuntime.accountWith(realmAccounting as RealmAccounting);
 
       compileSandboxScript(
@@ -1259,6 +1274,7 @@ export class VmAdapter implements SandboxAdapter {
             var reflectApply = Reflect.apply;
             var defineProperty = Object.defineProperty;
             var isArray = Array.isArray;
+            var ErrorOf = Error;
             var StringOf = String;
             var stringValueOf = String.prototype.valueOf;
             var numberValueOf = Number.prototype.valueOf;
@@ -1326,7 +1342,7 @@ export class VmAdapter implements SandboxAdapter {
             }
 
             function makeError(message, name) {
-              var err = new Error(message);
+              var err = new ErrorOf(message);
               // Defined, not assigned: Error.prototype may be frozen
               if (name) defineProperty(err, 'name', { value: name, writable: true, enumerable: true, configurable: true });
               return err;
@@ -1423,7 +1439,7 @@ export class VmAdapter implements SandboxAdapter {
               if (typeof toolName !== 'string' || !toolName) {
                 throw makeError('Tool name must be a non-empty string', 'TypeError');
               }
-              if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+              if (typeof args !== 'object' || args === null || isArray(args)) {
                 throw makeError('Tool arguments must be an object', 'TypeError');
               }
               if (typeof startCall !== 'function' || typeof countCall !== 'function') {
@@ -1492,7 +1508,7 @@ export class VmAdapter implements SandboxAdapter {
                 throw makeError('Tool bridge returned invalid JSON', 'Error');
               }
 
-              if (!response || typeof response !== 'object' || Array.isArray(response) || response.v !== 1) {
+              if (!response || typeof response !== 'object' || isArray(response) || response.v !== 1) {
                 throw makeError('Tool bridge returned invalid response', 'Error');
               }
 
@@ -1555,7 +1571,7 @@ export class VmAdapter implements SandboxAdapter {
       const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
       if (blockedReflectMethods !== undefined) {
         Object.defineProperty(baseSandbox, 'Reflect', {
-          value: createSafeReflect(blockedReflectMethods, (realmAccounting as RealmAccounting).argumentList),
+          value: createSafeReflect(blockedReflectMethods, realmAccounting as RealmAccounting),
           writable: false,
           configurable: false,
           enumerable: true,
@@ -1604,7 +1620,9 @@ export class VmAdapter implements SandboxAdapter {
               : value;
           // Under its own name and under the name the transformer gives it
           for (const name of [key, `__safe_${key}`]) {
-            if (name in baseSandbox) continue;
+            // (A built-in that is measured makes room for a value of the host, like the realm's own)
+            const measured = name === key && Object.getOwnPropertyDescriptor(baseSandbox, name)?.configurable;
+            if (name in baseSandbox && !measured) continue;
             Object.defineProperty(baseSandbox, name, {
               value: wrappedValue,
               writable: false,
@@ -1733,15 +1751,22 @@ export class VmAdapter implements SandboxAdapter {
 
       // Execute script with timeout
       // Note: codeGeneration is set in createContext(), not runInContext()
-      if (executionContext.withoutVmTimeout) checks.scriptStarts();
-      const resultPromise = script.runInContext(this.context, {
-        timeout: executionContext.withoutVmTimeout ? undefined : config.timeout,
-        breakOnSigint: true,
-      });
-      checks.startIsOver();
+      const start = (): unknown => {
+        if (executionContext.withoutVmTimeout) checks.scriptStarts();
+        const started: unknown = script.runInContext(baseSandbox, {
+          timeout: executionContext.withoutVmTimeout ? undefined : config.timeout,
+          breakOnSigint: true,
+        });
+        checks.startIsOver();
+        return started;
+      };
 
-      // Wait for result
-      const value = await resultPromise;
+      // Wait for result. (A refusal of the second total ends the run where it happens: nothing of the host starts after it)
+      const value = await (memoryTracker
+        ? memoryTracker.untilHandedOver(start, () => {
+            executionContext.aborted = true;
+          })
+        : start());
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
@@ -1760,12 +1785,7 @@ export class VmAdapter implements SandboxAdapter {
       if (endRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: endRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(endRefusal),
           stats,
         };
       }
@@ -1799,13 +1819,17 @@ export class VmAdapter implements SandboxAdapter {
         });
 
         if (!sizeCheck.ok) {
+          // Measuring reads the result too: a getter that was refused then is what the run fails with
+          const refusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
           return {
             success: false,
-            error: {
-              name: 'MemoryLimitError',
-              message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
-              code: 'SERIALIZATION_LIMIT_EXCEEDED',
-            },
+            error: refusal
+              ? memoryLimitFailure(refusal)
+              : {
+                  name: 'MemoryLimitError',
+                  message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
+                  code: 'SERIALIZATION_LIMIT_EXCEEDED',
+                },
             stats,
           };
         }
@@ -1835,12 +1859,7 @@ export class VmAdapter implements SandboxAdapter {
       if (readRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: readRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(readRefusal),
           stats,
         };
       }
@@ -1850,12 +1869,10 @@ export class VmAdapter implements SandboxAdapter {
         value: sanitizedValue as T,
         stats,
       };
-    } catch (error: unknown) {
+    } catch (failure: unknown) {
       // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
       // value itself, which may be any object of the sandbox.
-      const thrown = describeThrown(error);
-
-      chargeAtEnd(memoryTracker, realmAccounting);
+      const { error, thrown, isMemoryLimit } = describeFailure(failure, memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1871,9 +1888,6 @@ export class VmAdapter implements SandboxAdapter {
       // would otherwise have reached the sandbox realm. The safe error only counts where the
       // tracker did refuse an allocation: a script can throw an object that says the same about
       // itself. The figures are the tracker's.
-      const isMemoryLimit =
-        error instanceof MemoryLimitError ||
-        (memoryTracker?.hasExceededLimit() === true && isMemoryLimitPayload(error));
       if (isMemoryLimit) {
         const snapshot = memoryTracker?.getSnapshot();
         return {

@@ -8,6 +8,11 @@
  * @packageDocumentation
  */
 
+import { handedOverLimit } from './handed-over';
+import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
+import { describeThrown, isMemoryLimitPayload, type ThrownDescription } from './thrown-value';
+import type { ExecutionError } from './types';
+
 /**
  * Configuration for memory tracking
  */
@@ -143,8 +148,13 @@ export class MemoryTracker {
   private refusal: MemoryLimitError | undefined;
   /** The latest refusal since it was started */
   private latestRefusal: MemoryLimitError | undefined;
+  /** The refusal because of the second total: the run fails with it, whatever the script does with the error */
+  private handedOverRefusal: MemoryLimitError | undefined;
   /** How many allocations this tracker has refused since it was started */
   private refusalCount = 0;
+  /** Called at the first such refusal */
+  private handedOverListener: ((refusal: MemoryLimitError) => void) | undefined;
+  private askRealm: (() => void) | undefined;
   /** Called at each refusal of a run with the count so far */
   private refusalListener: ((count: number) => void) | undefined;
   private readonly config: MemoryTrackerConfig;
@@ -168,6 +178,8 @@ export class MemoryTracker {
     this.limitExceeded = false;
     this.refusal = undefined;
     this.latestRefusal = undefined;
+    this.handedOverRefusal = undefined;
+    this.handedOverListener = undefined;
     this.refusalCount = 0;
     this.refusalListener = undefined;
   }
@@ -248,6 +260,67 @@ export class MemoryTracker {
         ),
       );
     }
+  }
+
+  /** Refuses because of the second total, of what the script was handed (see ./handed-over). */
+  refuseHandedOver(): never {
+    // (Before anything is recorded: the listener is called once, and at a full stack that call would fail. See askHandedOver)
+    if (!hasHostStackReserve()) throw new RangeError(STACK_EXHAUSTED_MESSAGE);
+    this.limitExceeded = true;
+    const refusal = this.refused(
+      new MemoryLimitError(
+        `Memory limit exceeded: the values the script made, copies included, come to more than ${this.formatBytes(
+          handedOverLimit(this.config.memoryLimit),
+        )}, the most with a limit of ${this.formatBytes(this.config.memoryLimit)}`,
+        this.trackedBytes,
+        this.config.memoryLimit,
+      ),
+    );
+    if (this.handedOverRefusal === undefined) {
+      this.handedOverRefusal = refusal;
+      this.handedOverListener?.(refusal);
+    }
+    throw refusal;
+  }
+
+  /**
+   * Ends the run where the second total is passed. The realm refuses at the step that passes it, but at a full stack that
+   * fails, and the script can catch the failure and go on to call a tool, or to return. So the host asks too: wherever it
+   * looks whether the run is over, and when the script is. Throws only where the stack is still full.
+   */
+  askHandedOver(): void {
+    try {
+      this.askRealm?.();
+    } catch (error) {
+      if (this.handedOverRefusal === undefined) throw error;
+    }
+  }
+
+  /** Takes what refuses in the realm where the second total is passed */
+  onAsk(askRealm: () => void): void {
+    this.askRealm = askRealm;
+  }
+
+  /**
+   * What the script answers with, or the refusal because of the second total as soon as there is one. The run is over
+   * with it, whether the script caught it, or waits for something else. `end` is called at the refusal, before the
+   * script goes on. (To be called before the script starts: `start` starts it)
+   */
+  untilHandedOver<T>(start: () => T | Promise<T>, end: () => void): Promise<T> {
+    const refused = new Promise<never>((_resolve, reject) => {
+      this.handedOverListener = (refusal) => {
+        end();
+        reject(refusal);
+      };
+    });
+    // (A script that fails before it waits leaves this one without anybody who looks at it)
+    refused.catch(() => undefined);
+    return Promise.race([start(), refused]);
+  }
+
+  /** The first refusal because of the second total, if there was one */
+  getHandedOverRefusal(): MemoryLimitError | undefined {
+    return this.handedOverRefusal;
   }
 
   /** Records a refusal of the run, tells the listener the count so far, and returns it */
@@ -379,6 +452,10 @@ export interface RealmAccounting {
   argumentList: (given: unknown, label: string) => unknown;
   /** What a `for...of` over a value goes through */
   oneByOne: (iterable: unknown) => unknown;
+  /** The realm's own `values`, `keys` or `entries` of a built-in of the host. `start` answers with what puts the next item into a list */
+  steps: (name: string, start: unknown) => () => unknown;
+  /** Adds to what the script was handed (see ./handed-over), and refuses past the limit of that total */
+  hand: (bytes: number) => void;
 }
 
 function isRealmAccounting(value: unknown): value is RealmAccounting {
@@ -387,25 +464,64 @@ function isRealmAccounting(value: unknown): value is RealmAccounting {
   return typeof accounting.chargePending === 'function' && typeof accounting.noteRefusal === 'function';
 }
 
-/** Tells a realm's accounting of each refusal: after one it still charges in batches, after two it refuses before adding. */
-export function connectRealmAccounting(tracker: MemoryTracker | undefined, accounting: unknown): void {
+/**
+ * Tells a realm's accounting of each refusal: after one it still charges in batches, after two it refuses before adding.
+ * `payNoted` is that of the realm's checks (see ./deadline-guard).
+ */
+export function connectRealmAccounting(
+  tracker: MemoryTracker | undefined,
+  accounting: unknown,
+  payNoted: () => void,
+): void {
   if (tracker === undefined || !isRealmAccounting(accounting)) return;
   tracker.onRefusal((count) => accounting.noteRefusal(count));
+  tracker.onAsk(payNoted);
 }
 
 /** Charges what a realm still holds back at the end of a run; returns the refusal where it is the run's first. */
 export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unknown): MemoryLimitError | undefined {
   if (tracker === undefined || !isRealmAccounting(accounting)) return undefined;
   const refusedBefore = tracker.hasExceededLimit();
+  tracker.askHandedOver();
   try {
     accounting.chargePending();
   } catch {
     // Recorded by the tracker
   }
+  // (A script that catches a refusal of the first total can still return a value)
+  const refusal = tracker.getHandedOverRefusal();
+  if (refusal !== undefined) return refusal;
   return !refusedBefore && tracker.hasExceededLimit() ? tracker.getRefusal() : undefined;
 }
 
-/** Charges what a realm holds back after the host read the result (getters run then); returns a refusal made during that read. */
+/** The error of a run that a refusal ends, as the host gets it. */
+export function memoryLimitFailure({ message, usedBytes, limitBytes }: MemoryLimitError): ExecutionError {
+  return { name: 'MemoryLimitError', message, code: 'MEMORY_LIMIT_EXCEEDED', data: { usedBytes, limitBytes } };
+}
+
+/**
+ * What ended a failed run, and whether that is the memory limit. What the script threw is read first, as its getters are
+ * code of the script: a refusal of the second total ends the run also when it was one of them that was refused, or when
+ * the script caught it and then threw another error.
+ */
+export function describeFailure(
+  failure: unknown,
+  tracker: MemoryTracker | undefined,
+  accounting: unknown,
+): { error: unknown; thrown: ThrownDescription; isMemoryLimit: boolean } {
+  const thrown = describeThrown(failure);
+  const saysMemoryLimit = tracker !== undefined && isMemoryLimitPayload(failure);
+  chargeAtEnd(tracker, accounting);
+  const refusal = tracker?.getHandedOverRefusal();
+  if (refusal !== undefined) return { error: refusal, thrown: describeThrown(refusal), isMemoryLimit: true };
+  const isMemoryLimit = failure instanceof MemoryLimitError || (saysMemoryLimit && tracker.hasExceededLimit());
+  return { error: failure, thrown, isMemoryLimit };
+}
+
+/**
+ * Charges what a realm holds back after the host read the result (getters run then), and asks for the second total;
+ * returns a refusal made during that read.
+ */
 export function chargeAfterRead(
   tracker: MemoryTracker | undefined,
   accounting: unknown,
@@ -414,6 +530,7 @@ export function chargeAfterRead(
   if (tracker === undefined) return undefined;
   if (isRealmAccounting(accounting)) {
     try {
+      tracker.askHandedOver();
       accounting.chargePending();
     } catch {
       // Recorded by the tracker

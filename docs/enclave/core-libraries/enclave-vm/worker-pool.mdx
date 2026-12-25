@@ -107,6 +107,8 @@ interface WorkerPoolConfig {
 
 A worker runs one execution at a time. When the script has returned, the worker sends its result and then confirms that it is idle, which it can only do when nothing of the script keeps its thread busy. The pool hands a worker to the next execution only after that confirmation. A worker that does not confirm within one second is terminated and replaced; the result it sent stands.
 
+A tool call counts as made when the script has made it. Its request can still be on its way when the script returns, throws or is stopped by a limit such as `maxToolCalls` or `memoryLimit`, and your `toolHandler` then runs after that. A request that arrives after the `timeout` or after `dispose()` is not started.
+
 In every case where the pool ends an execution itself, it ends the worker with it and starts a new one. `run()` then returns a failure with `error.code` `EXECUTION_ERROR` and one of these in `error.name`:
 
 | `error.name` | When |
