@@ -240,6 +240,7 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
       stats,
       abortController: execution.abortController,
       get aborted(): boolean {
+        if (!execution.aborted) context.askMemory?.();
         return execution.aborted || Date.now() >= deadline;
       },
       set aborted(value: boolean) {

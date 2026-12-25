@@ -114,6 +114,12 @@ Memory limit exceeded: 1.20MB used > 1.00MB limit
 
 `error.data` holds `usedBytes` and `limitBytes`.
 
+```
+Memory limit exceeded: the values the script made, copies included, come to more than 128.00MB, the most with a limit of 1.00MB
+```
+
+This is the second total of the [memory tracking](/core-libraries/enclave-vm/configuration#memory-tracking): 128 times the limit (4 MB at least) for the copies, objects and other values a script makes along the way. `usedBytes` is below the limit then. The usual cause is a copy of everything in each step, `list = [...list, item]` or `map = { ...map, [key]: value }` over thousands of items: use `list.push(item)` and `map[key] = value`.
+
 **Solutions:**
 1. Process large data in chunks
 2. Pass large strings between tools by reference with the [Reference Sidecar](/core-libraries/enclave-vm/reference-sidecar)

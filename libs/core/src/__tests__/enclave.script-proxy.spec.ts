@@ -148,7 +148,9 @@ const CASES: Array<[string, string]> = [
        () => { 'use strict'; new Proxy({ get a() { return 1; } }, {}).a = 2; },
        () => { 'use strict'; delete new Proxy([], {}).length; },
      ];
-     return tries.map((attempt) => { try { attempt(); return 'no error'; } catch (error) { return error.message; } });`,
+     // (Where a script can reach symbols, a memory limit has the engine write an object the second way)
+     const text = (error) => error.message.replace('#<Object>', '[object Object]');
+     return tries.map((attempt) => { try { attempt(); return 'no error'; } catch (error) { return text(error); } });`,
   ],
   [
     'Proxy.revocable',

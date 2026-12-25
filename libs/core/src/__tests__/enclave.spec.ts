@@ -447,6 +447,16 @@ describe('Enclave', () => {
           'A custom global cannot be named "Object": the sandbox provides its own Object',
         );
       });
+
+      it('refuses a custom global that has the name of the counter of a program', () => {
+        for (const value of [{ spent: 0 }, 5, undefined]) {
+          expect(() => new Enclave({ ...sandbox, globals: { __ag_costs: value } })).toThrow(
+            new TypeError('A custom global cannot be named "__ag_costs": it is a name of the runtime'),
+          );
+        }
+        // Only that name
+        new Enclave({ ...sandbox, globals: { __ag_other: 1, ag_costs: 2 } }).dispose();
+      });
     });
   });
 

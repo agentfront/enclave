@@ -24,6 +24,7 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   var RealmReflect = Reflect;
   var realmApply = Reflect.apply;
   var realmConstruct = Reflect.construct;
+  var realmOwnKeys = Reflect.ownKeys;
   var RealmError = Error;
   var FunctionCtor = Function;
   var AsyncFunctionCtor = (async function () {}).constructor;
@@ -36,7 +37,8 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
     return error;
   }
 
-  return function createSafeReflect(blocked, argumentList) {
+  return function createSafeReflect(blocked, accounting) {
+    var argumentList = accounting.argumentList;
     var safe = {};
     var names = getOwnPropertyNames(RealmReflect);
     for (var i = 0; i < names.length; i++) {
@@ -45,6 +47,11 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
     if (safe.apply) {
       safe.apply = function apply(target, self, args) {
         return realmApply(target, self, typeof target === 'function' ? argumentList(args, 'Reflect.apply') : args);
+      };
+    }
+    if (safe.ownKeys) {
+      safe.ownKeys = function ownKeys(target) {
+        return accounting.nameList(realmOwnKeys(target));
       };
     }
     safe.construct = function construct(target, args) {

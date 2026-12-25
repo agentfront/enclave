@@ -1318,6 +1318,11 @@ export function createSecureProxy<T extends object>(target: T, options: SecurePr
       return obj;
     }
 
+    // However it was come by: read, answered by a method, handed to a callback, or the object this membrane is made for
+    if (isSourceCompiler(obj)) {
+      return proxyWithDepth(refuseCompiling as unknown as U, depth + 1);
+    }
+
     // Recursion backstop. Fail CLOSED: returning the raw target here would hand sandbox code an
     // unwrapped reference whose prototype chain reaches the host Function constructor (the
     // reported `.bind`-chain / deep-graph escape). Throwing keeps the membrane total.

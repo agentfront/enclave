@@ -26,10 +26,12 @@ import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import { REALM_TICK_FN, realmTickSource } from '../deadline-guard';
+import { PRICES } from '../handed-over';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
 import { booleanLiteral, numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
+import { REALM_FOR_OF_SOURCE } from '../realm-for-of';
 import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
@@ -558,6 +560,8 @@ export const INNER_REALM_SYMBOL_REGISTRY_SOURCE = `
   var guardedFor = function (key) {
     if (typeof key === 'symbol') throw new RealmTypeError('Cannot convert a Symbol value to a string');
     var name = typeof key === 'string' ? key : RealmString(key);
+    // (The text of a BigInt is one the memory accounting has not seen, see ../realm-memory)
+    if (typeof key === 'bigint') __safe_asText(key);
     if (apply(indexOf, name, ['nodejs.']) === 0) {
       throw new RealmTypeError('Symbol.for: keys in the "nodejs." namespace are not available in this sandbox');
     }
@@ -1360,6 +1364,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostConfig = __host_config__;
     const hostMemoryTrack = typeof __host_memory_track__ === 'function' ? __host_memory_track__ : function(){};
     const hostInvokeGlobal = typeof __host_invokeGlobal__ === 'function' ? __host_invokeGlobal__ : null;
+    const hostSizeOfBuiltinResult = typeof __host_sizeOfBuiltinResult__ === 'function' ? __host_sizeOfBuiltinResult__ : function() { return 0; };
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     const hostChainedByScript = typeof __host_chainedByScript__ === 'function' ? __host_chainedByScript__ : function(method, made) { return made; };
     const hostReadByScript = typeof __host_readByScript__ === 'function' ? __host_readByScript__ : function(holder, property, value) { return value; };
@@ -1396,6 +1401,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_chainedByScript__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_readByScript__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_sizeOfBuiltinResult__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isMutatingBuiltin__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_compilesSource__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_hasEngineStack__; } catch (e) { /* ignore */ }
@@ -1723,11 +1729,18 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var forwarder = guardCallbacks
       ? (...args) => {
           if (before !== undefined && args.length > before) __ag_realmAccounting.charge(args.length - before);
-          return __ag_ReflectApply(method, holder, guardCallbacksForRealm(args));
+          return handedOver(method, __ag_ReflectApply(method, holder, guardCallbacksForRealm(args)));
         }
       : (...args) => __ag_ReflectApply(method, holder, args);
     forwardedMethods.set(forwarder, forwardedMethods.has(described) ? forwardedMethods.get(described) : described);
     return forwarder;
+  }
+
+  // What a built-in method of this realm or of the host made goes into the script's second memory total (see
+  // ../handed-over). One of the inner realm is measured there.
+  function handedOver(method, result) {
+    if (memoryLimit > 0) __ag_realmAccounting.hand(hostSizeOfBuiltinResult(method, result));
+    return result;
   }
 
   // The methods of this realm's lists that count toward the memory limit when a script calls them.
@@ -1745,9 +1758,32 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   ].flatMap(([prototype, names]) =>
     names.filter((name) => typeof prototype[name] === 'function').map((name) => [prototype[name], name])));
 
-  function growingListMethod(value, list) {
-    var name = growingMethods.get(value);
-    return name === 'toString' && growingMethods.get(list.join) !== 'join' ? undefined : name;
+  // The methods that go through the items of a list of this realm: the script gets its own realm's, as one of
+  // another realm would hand over each item in an object that needs a proxy
+  const listIterators = new WeakMap();
+  function noteListIterators(list) {
+    ['values', 'keys', 'entries'].forEach(function(name) { listIterators.set(list[name], name); });
+    listIterators.set(list[Symbol.iterator], 'values');
+  }
+  noteListIterators(Array.prototype);
+  const hostIterators = new WeakMap([hostConfig.noItems].concat(hostConfig.noEntries).flatMap(function(items) {
+    return ['values', 'keys', 'entries'].map(function(name) { return [items[name], name]; });
+  }));
+
+  // The iterator of a list, a Map, a Set or a list of bytes of the host for the script: 'method' of 'items'. Each
+  // item is read off the host's own iterator: a frozen list answers through its proxy for no object it holds
+  function hostSteps(method, items) {
+    var pairs = hostIterators.get(method) === 'entries';
+    return __ag_realmAccounting.steps(hostIterators.get(method), __ag_innerMembrane.wrap(guarded(function() {
+      var iterator = __ag_ReflectApply(method, items, []);
+      return __ag_innerMembrane.wrap(guarded(function(held) {
+        var step = iterator.next();
+        if (step.done) return false;
+        held[0] = toSandboxValue(pairs ? step.value[0] : step.value);
+        if (pairs) held[1] = toSandboxValue(step.value[1]);
+        return true;
+      }), false);
+    }), true));
   }
 
   const iteratorItems = __ag_ReflectGetPrototypeOf(__ag_ReflectGetPrototypeOf([].values()))[Symbol.iterator];
@@ -1772,7 +1808,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         (value === iteratorItems && __ag_ReflectGetPrototypeOf(obj) === iteratorHelperPrototype)) {
       return accounting.onHelper(proxy);
     }
-    var name = ofRealm ? growingListMethod(value, obj) : hostName;
+    var name = ofRealm ? growingMethods.get(value) : hostName;
     if (name === undefined) return null;
     if (hostName === 'union' || hostName === 'symmetricDifference') {
       return accounting.onSet(hostName, value.length, proxy, hostMethod(value, obj));
@@ -1784,6 +1820,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     var collected = null;
     var fill = guarded(ofRealm ? function(copy, from, one, inside) {
+      // (Asked at the call: the script can give a list another 'join' at any time)
+      if (name === 'toString' && growingMethods.get(obj.join) !== 'join') return false;
       return copyItems(name, obj, copy, from, one, toScriptValue, inside);
     } :
       name === 'toArray' ? function(copy) {
@@ -2567,6 +2605,537 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     throw createSafeError(${JSON.stringify(HOST_VALUE_READ_ONLY_MESSAGE)}, 'TypeError');
   }
 
+  // What a read of a value the host provided gives is provided by the host too (see providedByHost).
+  function noteProvided(kept, value) {
+    if (kept.host && value !== null && (typeof value === 'object' || typeof value === 'function') && providedByHost.has(kept.obj)) {
+      providedByHost.add(value);
+    }
+    return value;
+  }
+
+  // A built-in method of the host as the script gets it, called on 'holder', a value of the host
+  function hostMethodAt(depth, value, holder) {
+    var method = createMethodForwarder(value, holder, false, value);
+    ungatedHostFunctions.add(method);
+    providedByHost.add(method);
+    return createSecureProxy(method, depth + 1, true);
+  }
+
+  // A function read off obj as the script gets it: a method of a host value is called on obj.
+  function memberFunction(kept, value, propName) {
+    var obj = kept.obj;
+    var depth = kept.depth;
+    var host = kept.host;
+    var foreign = kept.foreign;
+    var proxy = kept.proxy;
+    function hostMethod(method, holder) { return hostMethodAt(depth, method, holder); }
+    if (scriptArray !== null && value === __ag_Array) {
+      return scriptArray;
+    }
+    // ('values' by its name, of a list of this realm, stays its own: the list that iterator's 'toArray' makes
+    // finds an object of the script again)
+    if (listIterators.has(value) && __ag_ArrayIsArray(obj) && !(foreign && propName === 'values')) {
+      return __ag_realmAccounting.iterate(listIterators.get(value), proxy);
+    }
+    if (host && hostIterators.has(value)) return hostSteps(value, obj);
+    if (host && hostCompilesSource(value)) {
+      return createSecureProxy(refuseCompiling, depth + 1, false);
+    }
+    // A function of the script that sits on a value of this realm or of the host is the script's
+    // own: it gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
+    var valueOwner = OWNER_UNKNOWN;
+    if (host || foreign) {
+      if (guardedScriptFunctions.has(value)) {
+        return guardedScriptFunctions.get(value);
+      }
+      if (guardedHostArguments.has(value)) {
+        return guardedHostArguments.get(value);
+      }
+      if (membraneProxies.has(value)) {
+        return value;
+      }
+      valueOwner = ownerOf(value);
+      if (valueOwner === OWNER_SCRIPT) {
+        return value;
+      }
+    }
+    // The text of a host function is a fixed form, never its source: toString (and
+    // toLocaleString, which calls it) read off a host function answer with that form. A
+    // forwarder stands for the host method it calls, and its own methods are this realm's.
+    if (host && typeof obj === 'function') {
+      var ownTextMethod = value === __ag_FunctionToString || value === __ag_ObjectToLocaleString;
+      var functionText = hostFunctionText(
+        ownTextMethod ? null : value,
+        forwardedMethods.has(obj) ? forwardedMethods.get(obj) : obj
+      );
+      if (typeof functionText === 'string') {
+        return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
+      }
+    }
+    // A method that is called on a value of its own kind has a name here (see growingBuiltinMethod)
+    var hostBuiltin = host && hostIsBuiltinMethod(value, obj);
+    // push, sort, Map.prototype.set, ... called on host data would write to the host's
+    // own object without ever reaching the set trap.
+    var refusedMethod = host ? refusedHostBuiltin(value, propName, depth) : null;
+    if (refusedMethod) {
+      return refusedMethod;
+    }
+    // A function without a known owner is called like one of the script's, through its guard.
+    var guardFirst = foreign && valueOwner !== OWNER_REALM;
+    var ofRealm = foreign && !guardFirst && typeof obj === 'object';
+    var own = innerMethodFor(value, obj, proxy, ofRealm, typeof hostBuiltin === 'string' ? hostBuiltin : undefined, hostMethod);
+    if (own !== null) {
+      return own;
+    }
+    // ('apply' calls the function it is read off: counted like every call of it)
+    if (hostBuiltin && hostBuiltin !== 'apply') {
+      return hostMethod(value, obj);
+    }
+    var ofText = foreign && handsTextOn.has(value) && hasSlot(__ag_StringValueOf, obj);
+    var method = createMethodForwarder(
+      guardFirst ? guardScriptFunction(value) : value,
+      ofText ? __ag_ReflectApply(__ag_StringValueOf, obj, []) : obj,
+      ofRealm && !ofText && !handsArgumentsOn.has(value),
+      value
+    );
+    if (host && (providedByHost.has(obj) || valueOwner === OWNER_HOST)) {
+      providedByHost.add(method);
+    }
+    return createSecureProxy(method, depth + 1, host);
+  }
+
+  /**
+   * The traps of every membrane proxy, called on what the proxy keeps (see the end of createSecureProxy):
+   * one function a trap for all of them, or each proxy would take 2,000 bytes. Nothing a trap throws
+   * reaches the script without going through launderThrown.
+   */
+  const membraneTraps = {
+    __proto__: null,
+    get: guarded(function(_target, property, receiver) {
+      var obj = this.obj;
+      var depth = this.depth;
+      var host = this.host;
+      var shelled = this.shelled;
+      var foreign = this.foreign;
+      var propName = String(property);
+
+      // Check if property is non-configurable (proxy invariant requires returning actual value)
+      var descriptor = __ag_getOwnPropertyDescriptor(obj, property);
+      var isNonConfigurable = descriptor && !descriptor.configurable;
+
+      // Proxy invariant: if the target has a non-configurable, non-writable data property,
+      // the proxy must return the exact same value (cannot wrap/bind/proxy it).
+      // This matters for hardened properties like Error.prepareStackTrace.
+      if (descriptor && isNonConfigurable && 'value' in descriptor && descriptor.writable === false) {
+        var exactValue = descriptor.value;
+        var exactIsReference = exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function');
+        // On a host-owned value the exact reference cannot be handed over: it would cross
+        // the barrier unwrapped and its prototype chain reaches the host Function
+        // constructor. Primitives stay safe to report, so only object/function values are
+        // refused. (The proxy of a host value stands on a shell, which would let it be wrapped:
+        // the single VM cannot, and a script gets the same answer in both.)
+        if (host && exactIsReference) {
+          throw createSafeError(
+            "Security violation: Access to '" + propName + "' is blocked. " +
+            "This property cannot be exposed without breaking the sandbox barrier."
+          );
+        }
+        // A shelled callable is not the Proxy target, so no invariant pins its value: a
+        // reference takes the blocking and wrapping path below like any other read.
+        if (!shelled || !exactIsReference) {
+          // A raw object of this realm that is pinned in a value of this realm (a member of
+          // an intrinsic of this realm, which is frozen) can be neither handed over nor
+          // wrapped. What a script pins itself is stored wrapped (descriptorForRealmValue).
+          if (foreign && isRawRealmReference(exactValue)) {
+            throw createSafeError(
+              "Security violation: Access to '" + propName + "' is blocked. " +
+              "This property cannot be exposed without breaking the sandbox barrier."
+            );
+          }
+          return exactValue;
+        }
+      }
+
+      // Block dangerous properties. The ONLY [[Get]] invariant that forces a specific return
+      // value is for a non-writable + non-configurable DATA property, which is handled above.
+      // Anything reaching here is configurable, a non-configurable WRITABLE data property (such
+      // as a function own prototype), or a non-configurable accessor; the invariant constrains
+      // none of these, so the trap must never hand back the raw value. GHSA-3279: the old
+      // "isNonConfigurable and not host -> return Reflect.get(...)" branch leaked the raw
+      // writable prototype, exposing a parent-realm Object and defeating the membrane.
+      if (blockedPropertiesSet.has(propName)) {
+        if (throwOnBlocked) {
+          throw createSafeError(
+            "Security violation: Access to '" + propName + "' is blocked. " +
+            "This property can be used for sandbox escape attacks."
+          );
+        }
+        return undefined;
+      }
+
+      // A forwarder stands in for the method it calls: report that method's arity and name.
+      if (shelled && (property === 'length' || property === 'name') && forwardedMethods.has(obj)) {
+        var described = __ag_getOwnPropertyDescriptor(forwardedMethods.get(obj), property);
+        var describedValue = described && 'value' in described ? described.value : undefined;
+        return (typeof describedValue === 'number' || typeof describedValue === 'string')
+          ? describedValue
+          : (property === 'length' ? 0 : '');
+      }
+
+      // The stack of an error stays with the code that made it.
+      if (host && property === 'stack' && hostHasEngineStack(obj)) {
+        return undefined;
+      }
+
+      // The receiver is obj, not the proxy: an accessor that checks its receiver's internal
+      // slot (Map.prototype.size, a typed array's length, ...) rejects a Proxy.
+      var value = noteProvided(this, __ag_ReflectGet(obj, property, obj));
+
+      // A method is handed out as a forwarder that calls it on the object it was read from
+      // (this keeps internal-slot access working for Promises, Dates, ...), then proxied to
+      // block constructor access. It is a closure rather than value.bind(obj): a bound
+      // function keeps the realm of its target (see realmOwnedCallables).
+      // Read again it is the same one, as long as the value has the same function there.
+      if (typeof value === 'function') {
+        if (typeof property === 'symbol') {
+          return memberFunction(this, value, propName);
+        }
+        var methods = this.methods;
+        if (methods === undefined) {
+          methods = this.methods = { __proto__: null };
+        }
+        var read = methods[propName];
+        if (read === undefined || read.value !== value) {
+          read = methods[propName] = { value: value, member: memberFunction(this, value, propName) };
+        }
+        return read.member;
+      }
+
+      // Recursively proxy nested objects to maintain security barrier
+      // This prevents attacks like: process.env.__proto__.constructor
+      if (value !== null && typeof value === 'object') {
+        // (Before the proxy is made: that can be refused, and the promise is the script's then as well)
+        if (host) hostReadByScript(obj, property, value);
+        return createSecureProxy(value, depth + 1, host);
+      }
+
+      return value;
+    }),
+    set: guarded(function(_target, property, value, receiver) {
+      var obj = this.obj;
+      var host = this.host;
+      var propName = String(property);
+      if (blockedPropertiesSet.has(propName)) {
+        if (throwOnBlocked) {
+          throw createSafeError(
+            "Security violation: Setting '" + propName + "' is blocked. " +
+            "This property can be used for sandbox escape attacks."
+          );
+        }
+        return false;
+      }
+      if (host) {
+        return refuseHostWrite("Setting '" + propName + "'");
+      }
+      return __ag_ReflectSet(obj, property, value, receiver);
+    }),
+    defineProperty: guarded(function(_target, property, descriptor) {
+      var obj = this.obj;
+      var depth = this.depth;
+      var host = this.host;
+      var shelled = this.shelled;
+      var foreign = this.foreign;
+      var ofThisRealm = this.ofThisRealm;
+      var propName = String(property);
+      if (blockedPropertiesSet.has(propName)) {
+        if (throwOnBlocked) {
+          throw createSafeError(
+            "Security violation: Defining '" + propName + "' is blocked. " +
+            "This property can be used for sandbox escape attacks."
+          );
+        }
+        return false;
+      }
+      if (host) {
+        return refuseHostWrite("Defining '" + propName + "'");
+      }
+      if (foreign && propName === 'constructor' && !isPlainObject(obj)) {
+        return false;
+      }
+      // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
+      var definesFixed = descriptor && (descriptor.configurable === false ||
+        (!('configurable' in descriptor) && !__ag_hasOwnProperty.call(obj, property)));
+      if (shelled && definesFixed) {
+        throw createSafeError(
+          "Security violation: Defining non-configurable property '" + propName + "' on a function is blocked."
+        );
+      }
+      // An object without a known owner takes data, and no functions.
+      if (foreign && !ofThisRealm) {
+        if (needsGuard(descriptor.value) || needsGuard(descriptor.get) || needsGuard(descriptor.set)) {
+          throw createSafeError("Defining function '" + propName + "' on this value is not supported", 'TypeError');
+        }
+        return __ag_ReflectDefineProperty(obj, property, descriptor);
+      }
+      return __ag_ReflectDefineProperty(
+        obj,
+        property,
+        foreign ? descriptorForRealmValue(obj, property, descriptor, depth) : descriptor
+      );
+    }),
+    deleteProperty: guarded(function(_target, property) {
+      var obj = this.obj;
+      var host = this.host;
+      if (host) {
+        return refuseHostWrite("Deleting '" + String(property) + "'");
+      }
+      return __ag_ReflectDeleteProperty(obj, property);
+    }),
+    has: guarded(function(_target, property) {
+      var obj = this.obj;
+      return __ag_ReflectHas(obj, property);
+    }),
+    getOwnPropertyDescriptor: guarded(function(_target, property) {
+      var obj = this.obj;
+      var depth = this.depth;
+      var host = this.host;
+      var shelled = this.shelled;
+      var foreign = this.foreign;
+      var propName = String(property);
+      var descriptor = __ag_ReflectGetOwnPropertyDescriptor(obj, property);
+      if (descriptor) {
+        noteProvided(this, descriptor.value);
+      }
+      if (host && property === 'stack' && descriptor && descriptor.configurable && hostHasEngineStack(obj)) {
+        return { value: undefined, writable: true, enumerable: descriptor.enumerable, configurable: true };
+      }
+
+      // A shelled callable is not the Proxy target, so the engine would reject a
+      // non-configurable report (the shell has no such property): describe such a property as
+      // configurable. Nothing is lost, because no invariant pins the shell to obj either.
+      var reportable = function(actual) {
+        if (!shelled || !actual || actual.configurable) return actual;
+        var relaxed = {};
+        for (var rk in actual) { if (__ag_hasOwnProperty.call(actual, rk)) relaxed[rk] = actual[rk]; }
+        relaxed.configurable = true;
+        return relaxed;
+      };
+
+      // Mirror the get trap's refusal of an object or a function pinned on a HOST-owned value:
+      // reported with its exact value it would cross the barrier unwrapped via descriptor.value,
+      // and its prototype chain reaches the host Function constructor. Primitives stay safe to
+      // report.
+      if (host && descriptor && !descriptor.configurable && descriptor.writable === false && 'value' in descriptor) {
+        var exactValue = descriptor.value;
+        if (exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function')) {
+          throw createSafeError(
+            "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
+            "This property cannot be exposed without breaking the sandbox barrier."
+          );
+        }
+        return reportable(descriptor);
+      }
+
+      // Accessor descriptors expose raw getter/setter functions. A non-configurable accessor
+      // must be reported with its exact get/set (proxy invariant) and so cannot be wrapped:
+      // deny it if it carries a function whose prototype chain reaches the host constructor.
+      if (descriptor && !descriptor.configurable &&
+          (typeof descriptor.get === 'function' || typeof descriptor.set === 'function')) {
+        throw createSafeError(
+          "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
+          "This property cannot be exposed without breaking the sandbox barrier."
+        );
+      }
+
+      // Must return actual descriptor for other non-configurable properties (proxy invariant).
+      // A shelled callable has no such invariant: its property takes the blocking and wrapping
+      // path below, described as configurable.
+      if (descriptor && !descriptor.configurable) {
+        if (!shelled) {
+          // On a value of this realm such a description would hand out a raw object of this
+          // realm. A writable property may be described with another value (the wrapped one);
+          // a pinned one may not, and is refused as the get trap refuses it.
+          if (foreign && 'value' in descriptor && isRawRealmReference(descriptor.value)) {
+            if (descriptor.writable === false) {
+              throw createSafeError(
+                "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
+                "This property cannot be exposed without breaking the sandbox barrier."
+              );
+            }
+            var described = {};
+            for (var nk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, nk)) described[nk] = descriptor[nk]; }
+            described.value = guardedScriptFunctions.has(descriptor.value)
+              ? guardedScriptFunctions.get(descriptor.value)
+              : createSecureProxy(descriptor.value, depth + 1, false);
+            return described;
+          }
+          if (!host || !('value' in descriptor)) {
+            return descriptor;
+          }
+          // A blocked name must stay listed (proxy invariant): it is described without its value.
+          if (blockedPropertiesSet.has(propName)) {
+            var hidden = {};
+            for (var hk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, hk)) hidden[hk] = descriptor[hk]; }
+            hidden.value = undefined;
+            return hidden;
+          }
+          // What is left is a writable property of a host value: its value is wrapped below.
+        }
+        descriptor = reportable(descriptor);
+      }
+
+      // Block configurable dangerous properties
+      if (blockedPropertiesSet.has(propName)) {
+        if (throwOnBlocked) {
+          throw createSafeError(
+            "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
+            "This property can be used for sandbox escape attacks."
+          );
+        }
+        return undefined;
+      }
+
+      // A configurable accessor's getter/setter may be safely proxied so the descriptor never
+      // hands back a raw function that leads to the host Function constructor.
+      if (descriptor && (typeof descriptor.get === 'function' || typeof descriptor.set === 'function')) {
+        var accessorWrapped = {};
+        for (var ak in descriptor) { if (__ag_hasOwnProperty.call(descriptor, ak)) accessorWrapped[ak] = descriptor[ak]; }
+        // A getter or setter of the script is described as the script's function, not as the
+        // guard that is stored for it (see guardScriptFunction).
+        if (typeof descriptor.get === 'function') {
+          accessorWrapped.get = guardedScriptFunctions.has(descriptor.get)
+            ? guardedScriptFunctions.get(descriptor.get)
+            : createSecureProxy(descriptor.get, depth + 1, host);
+        }
+        if (typeof descriptor.set === 'function') {
+          accessorWrapped.set = guardedScriptFunctions.has(descriptor.set)
+            ? guardedScriptFunctions.get(descriptor.set)
+            : createSecureProxy(descriptor.set, depth + 1, host);
+        }
+        return accessorWrapped;
+      }
+
+      // Wrap object/function values so a descriptor read cannot hand back a raw reference that
+      // the get trap would otherwise have proxied. A method of a host value is described as the
+      // get trap hands it out (see memberFunction), so one the get trap withholds on host data
+      // (one that changes its receiver, or runs a regular expression) is withheld here too.
+      if (descriptor && 'value' in descriptor) {
+        var value = descriptor.value;
+        if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+          var wrapped = {};
+          for (var dk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, dk)) wrapped[dk] = descriptor[dk]; }
+          if (host && typeof value === 'function') {
+            wrapped.value = memberFunction(this, value, propName);
+          } else {
+            wrapped.value = guardedScriptFunctions.has(value)
+              ? guardedScriptFunctions.get(value)
+              : createSecureProxy(value, depth + 1, host);
+          }
+          return wrapped;
+        }
+      }
+      return descriptor;
+    }),
+    ownKeys: guarded(function(_target) {
+      var obj = this.obj;
+      var shelled = this.shelled;
+      var keys = __ag_ReflectOwnKeys(obj);
+      return keys.filter(function(key) {
+        var keyStr = String(key);
+        // Keep non-blocked properties
+        if (!blockedPropertiesSet.has(keyStr)) {
+          return true;
+        }
+        // Must keep non-configurable properties (proxy invariant). A shelled callable is not
+        // the Proxy target, so nothing forces its blocked keys to be listed.
+        if (shelled) {
+          return false;
+        }
+        var descriptor = __ag_getOwnPropertyDescriptor(obj, key);
+        if (descriptor && !descriptor.configurable) {
+          return true;
+        }
+        // Filter out blocked configurable properties
+        return false;
+      });
+    }),
+    getPrototypeOf: guarded(function(_target) {
+      // Return null to hide prototype chain
+      return null;
+    }),
+    // SECURITY (GHSA-grmc-r8vw-226r): the get trap re-wraps values obtained via property
+    // ACCESS, but function-call results cross the same trust boundary and must be wrapped
+    // too. Without an apply trap, calling a wrapped function (for example the then method
+    // of the secure Promise returned by callTool) falls through to the default call and
+    // returns a RAW host object; the sandbox can then walk its prototype chain
+    // (Promise.prototype up to Function) to reach the host Function constructor for RCE.
+    // Results are re-wrapped at a FRESH depth (0) so a chain of calls such as
+    // then().then() cannot inflate depth past the recursion cap and leak an unwrapped value.
+    //
+    // SECURITY: a call into a HOST function (a custom global, a method read off one, or
+    // call/apply/bind on one) goes through the global-function gate instead: abort check,
+    // maxGlobalFunctionCalls, the shared operation rate limit, and a sanitized, parent-realm
+    // copy of the result. Without it those calls skipped every limit that guards callTool, and
+    // their results arrived unsanitized. Only built-in methods of host data are exempt.
+    apply: guarded(function(_target, thisArg, args) {
+      var obj = this.obj;
+      var host = this.host;
+      if (!host) {
+        return createSecureProxy(
+          __ag_ReflectApply(obj, thisArg, args),
+          0,
+          false
+        );
+      }
+      if (!ungatedHostFunctions.has(obj)) {
+        return callHostFunction(obj, args);
+      }
+      // A built-in method of host data: script callbacks receive wrapped host values, and the
+      // result is wrapped (an array is copied into this realm first). It is counted last: a refusal
+      // must not leave a promise the script chained without its handler.
+      var method = forwardedMethods.get(obj);
+      var made = hostChainedByScript(method, __ag_ReflectApply(obj, undefined, guardCallbacksForHost(args)));
+      return wrapHostBuiltinResult(handedOver(method, made));
+    }),
+    // Freezing or sealing a host-owned value would change it for the host and for every later
+    // execution. A shell must stay extensible, or the engine would start holding the traps
+    // above to the shell's own (empty) shape instead of letting them answer for obj.
+    preventExtensions: guarded(function() {
+      if (this.host) {
+        return refuseHostWrite('Freezing or sealing the value');
+      }
+      return false;
+    }),
+    // (Only for a value of the host, see 'kept' in createSecureProxy)
+    isExtensible: guarded(function() {
+      return __ag_ReflectIsExtensible(this.obj);
+    }),
+    // The default would change the prototype of the Proxy target: of the shell (pointless), of
+    // a host-owned value (a write to the host), or of a value of this realm, whose prototype
+    // chain is how the membrane tells it from a value of the script (see 'foreign' below).
+    setPrototypeOf: guarded(function() {
+      if (this.host) {
+        return refuseHostWrite('Changing the prototype of the value');
+      }
+      return false;
+    }),
+    // Constructing a HOST function would hand back a raw host instance without passing the
+    // gate, so it is refused. Realm-owned values keep NO construct trap (undefined below means
+    // the default behavior): every constructor reachable from sandbox code resolves to an
+    // inner-VM or parent-VM intrinsic, and BOTH of those realms run with code generation
+    // from strings disabled, so a 'new X()' result cannot reach a usable Function
+    // constructor. Wrapping construct results would additionally break the proxy invariant
+    // for the frozen (non-extensible) Error objects the harness throws (getPrototypeOf must
+    // not report null for a non-extensible target), masking legitimate errors.
+    construct: guarded(function(_target, args, newTarget) {
+      if (this.host) {
+        throw createSafeError('Host functions cannot be called with new', 'TypeError');
+      }
+      // The shell only lends its realm: obj makes the object, which is wrapped like a call result.
+      return createSecureProxy(__ag_ReflectConstruct(this.obj, args, newTarget), 0, false);
+    })
+  };
+
   /**
    * Create a secure proxy that blocks access to dangerous properties
    * Defense-in-depth against attacks like: callTool['const' + 'ructor']
@@ -2619,6 +3188,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return cache.get(obj);
     }
 
+    // However the script came by it: read, answered by a method, or an item of what it goes through
+    if (host && typeof obj === 'function' && hostCompilesSource(obj)) {
+      return createSecureProxy(refuseCompiling, depth + 1, false);
+    }
+
     // A callable is proxied over an inner-realm shell, never over itself (see
     // realmOwnedCallables): the Proxy target decides the realm the engine attributes to the
     // proxy. The shell is an arrow function, so it has no non-configurable own property and no
@@ -2642,485 +3216,38 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       guardScriptFunctionsOf(obj);
     }
 
-    // What a read of a value the host provided gives is provided by the host too (see providedByHost).
-    function noteProvided(value) {
-      if (host && value !== null && (typeof value === 'object' || typeof value === 'function') && providedByHost.has(obj)) {
-        providedByHost.add(value);
+    // (While the realm is set up there is no accounting yet, and no script)
+    if (__ag_realmAccounting !== undefined) {
+      try {
+        __ag_realmAccounting.hand(${PRICES.proxy});
+      } catch (refusal) {
+        // (Made safe here: whoever takes this to the script would need a proxy for it, and be refused again)
+        throw launderThrown(refusal);
       }
-      return value;
     }
 
-    // A built-in method of the host as the script gets it, called on 'holder', a value of the host
-    function hostMethod(value, holder) {
-      var method = createMethodForwarder(value, holder, false, value);
-      ungatedHostFunctions.add(method);
-      providedByHost.add(method);
-      return createSecureProxy(method, depth + 1, true);
-    }
-
-    // A function read off obj as the script gets it: a method of a host value is called on obj.
-    function memberFunction(value, propName) {
-      if (scriptArray !== null && value === __ag_Array) {
-        return scriptArray;
-      }
-      if (host && hostCompilesSource(value)) {
-        return createSecureProxy(refuseCompiling, depth + 1, false);
-      }
-      // A function of the script that sits on a value of this realm or of the host is the script's
-      // own: it gets it back as it is, and calls it on the value it holds (see guardScriptFunction).
-      var valueOwner = OWNER_UNKNOWN;
-      if (host || foreign) {
-        if (guardedScriptFunctions.has(value)) {
-          return guardedScriptFunctions.get(value);
-        }
-        if (guardedHostArguments.has(value)) {
-          return guardedHostArguments.get(value);
-        }
-        if (membraneProxies.has(value)) {
-          return value;
-        }
-        valueOwner = ownerOf(value);
-        if (valueOwner === OWNER_SCRIPT) {
-          return value;
-        }
-      }
-      // The text of a host function is a fixed form, never its source: toString (and
-      // toLocaleString, which calls it) read off a host function answer with that form. A
-      // forwarder stands for the host method it calls, and its own methods are this realm's.
-      if (host && typeof obj === 'function') {
-        var ownTextMethod = value === __ag_FunctionToString || value === __ag_ObjectToLocaleString;
-        var functionText = hostFunctionText(
-          ownTextMethod ? null : value,
-          forwardedMethods.has(obj) ? forwardedMethods.get(obj) : obj
-        );
-        if (typeof functionText === 'string') {
-          return createSecureProxy(createTextAnswer(functionText), depth + 1, false);
-        }
-      }
-      // A method that is called on a value of its own kind has a name here (see growingBuiltinMethod)
-      var hostBuiltin = host && hostIsBuiltinMethod(value, obj);
-      // push, sort, Map.prototype.set, ... called on host data would write to the host's
-      // own object without ever reaching the set trap.
-      var refusedMethod = host ? refusedHostBuiltin(value, propName, depth) : null;
-      if (refusedMethod) {
-        return refusedMethod;
-      }
-      // A function without a known owner is called like one of the script's, through its guard.
-      var guardFirst = foreign && valueOwner !== OWNER_REALM;
-      var ofRealm = foreign && !guardFirst && typeof obj === 'object';
-      var own = innerMethodFor(value, obj, proxy, ofRealm, typeof hostBuiltin === 'string' ? hostBuiltin : undefined, hostMethod);
-      if (own !== null) {
-        return own;
-      }
-      // ('apply' calls the function it is read off: counted like every call of it)
-      if (hostBuiltin && hostBuiltin !== 'apply') {
-        return hostMethod(value, obj);
-      }
-      var ofText = foreign && handsTextOn.has(value) && hasSlot(__ag_StringValueOf, obj);
-      var method = createMethodForwarder(
-        guardFirst ? guardScriptFunction(value) : value,
-        ofText ? __ag_ReflectApply(__ag_StringValueOf, obj, []) : obj,
-        ofRealm && !ofText && !handsArgumentsOn.has(value),
-        value
-      );
-      if (host && (providedByHost.has(obj) || valueOwner === OWNER_HOST)) {
-        providedByHost.add(method);
-      }
-      return createSecureProxy(method, depth + 1, host);
-    }
-
-    var handler = {
-      get: function(_target, property, receiver) {
-        var propName = String(property);
-
-        // Check if property is non-configurable (proxy invariant requires returning actual value)
-        var descriptor = __ag_getOwnPropertyDescriptor(obj, property);
-        var isNonConfigurable = descriptor && !descriptor.configurable;
-
-        // Proxy invariant: if the target has a non-configurable, non-writable data property,
-        // the proxy must return the exact same value (cannot wrap/bind/proxy it).
-        // This matters for hardened properties like Error.prepareStackTrace.
-        if (descriptor && isNonConfigurable && 'value' in descriptor && descriptor.writable === false) {
-          var exactValue = descriptor.value;
-          var exactIsReference = exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function');
-          // On a host-owned value the exact reference cannot be handed over: it would cross
-          // the barrier unwrapped and its prototype chain reaches the host Function
-          // constructor. Primitives stay safe to report, so only object/function values are
-          // refused. (The proxy of a host value stands on a shell, which would let it be wrapped:
-          // the single VM cannot, and a script gets the same answer in both.)
-          if (host && exactIsReference) {
-            throw createSafeError(
-              "Security violation: Access to '" + propName + "' is blocked. " +
-              "This property cannot be exposed without breaking the sandbox barrier."
-            );
-          }
-          // A shelled callable is not the Proxy target, so no invariant pins its value: a
-          // reference takes the blocking and wrapping path below like any other read.
-          if (!shelled || !exactIsReference) {
-            // A raw object of this realm that is pinned in a value of this realm (a member of
-            // an intrinsic of this realm, which is frozen) can be neither handed over nor
-            // wrapped. What a script pins itself is stored wrapped (descriptorForRealmValue).
-            if (foreign && isRawRealmReference(exactValue)) {
-              throw createSafeError(
-                "Security violation: Access to '" + propName + "' is blocked. " +
-                "This property cannot be exposed without breaking the sandbox barrier."
-              );
-            }
-            return exactValue;
-          }
-        }
-
-        // Block dangerous properties. The ONLY [[Get]] invariant that forces a specific return
-        // value is for a non-writable + non-configurable DATA property, which is handled above.
-        // Anything reaching here is configurable, a non-configurable WRITABLE data property (such
-        // as a function own prototype), or a non-configurable accessor; the invariant constrains
-        // none of these, so the trap must never hand back the raw value. GHSA-3279: the old
-        // "isNonConfigurable and not host -> return Reflect.get(...)" branch leaked the raw
-        // writable prototype, exposing a parent-realm Object and defeating the membrane.
-        if (blockedPropertiesSet.has(propName)) {
-          if (throwOnBlocked) {
-            throw createSafeError(
-              "Security violation: Access to '" + propName + "' is blocked. " +
-              "This property can be used for sandbox escape attacks."
-            );
-          }
-          return undefined;
-        }
-
-        // A forwarder stands in for the method it calls: report that method's arity and name.
-        if (shelled && (property === 'length' || property === 'name') && forwardedMethods.has(obj)) {
-          var described = __ag_getOwnPropertyDescriptor(forwardedMethods.get(obj), property);
-          var describedValue = described && 'value' in described ? described.value : undefined;
-          return (typeof describedValue === 'number' || typeof describedValue === 'string')
-            ? describedValue
-            : (property === 'length' ? 0 : '');
-        }
-
-        // The stack of an error stays with the code that made it.
-        if (host && property === 'stack' && hostHasEngineStack(obj)) {
-          return undefined;
-        }
-
-        // The receiver is obj, not the proxy: an accessor that checks its receiver's internal
-        // slot (Map.prototype.size, a typed array's length, ...) rejects a Proxy.
-        var value = noteProvided(__ag_ReflectGet(obj, property, obj));
-
-        // A method is handed out as a forwarder that calls it on the object it was read from
-        // (this keeps internal-slot access working for Promises, Dates, ...), then proxied to
-        // block constructor access. It is a closure rather than value.bind(obj): a bound
-        // function keeps the realm of its target (see realmOwnedCallables).
-        if (typeof value === 'function') {
-          return memberFunction(value, propName);
-        }
-
-        // Recursively proxy nested objects to maintain security barrier
-        // This prevents attacks like: process.env.__proto__.constructor
-        if (value !== null && typeof value === 'object') {
-          if (host) hostReadByScript(obj, property, value);
-          return createSecureProxy(value, depth + 1, host);
-        }
-
-        return value;
-      },
-      set: function(_target, property, value, receiver) {
-        var propName = String(property);
-        if (blockedPropertiesSet.has(propName)) {
-          if (throwOnBlocked) {
-            throw createSafeError(
-              "Security violation: Setting '" + propName + "' is blocked. " +
-              "This property can be used for sandbox escape attacks."
-            );
-          }
-          return false;
-        }
-        if (host) {
-          return refuseHostWrite("Setting '" + propName + "'");
-        }
-        return __ag_ReflectSet(obj, property, value, receiver);
-      },
-      defineProperty: function(_target, property, descriptor) {
-        var propName = String(property);
-        if (blockedPropertiesSet.has(propName)) {
-          if (throwOnBlocked) {
-            throw createSafeError(
-              "Security violation: Defining '" + propName + "' is blocked. " +
-              "This property can be used for sandbox escape attacks."
-            );
-          }
-          return false;
-        }
-        if (host) {
-          return refuseHostWrite("Defining '" + propName + "'");
-        }
-        if (foreign && propName === 'constructor' && !isPlainObject(obj)) {
-          return false;
-        }
-        // A shell has no properties: refuse one that would be non-configurable on obj, as a new one is by default.
-        var definesFixed = descriptor && (descriptor.configurable === false ||
-          (!('configurable' in descriptor) && !__ag_hasOwnProperty.call(obj, property)));
-        if (shelled && definesFixed) {
-          throw createSafeError(
-            "Security violation: Defining non-configurable property '" + propName + "' on a function is blocked."
-          );
-        }
-        // An object without a known owner takes data, and no functions.
-        if (foreign && !ofThisRealm) {
-          if (needsGuard(descriptor.value) || needsGuard(descriptor.get) || needsGuard(descriptor.set)) {
-            throw createSafeError("Defining function '" + propName + "' on this value is not supported", 'TypeError');
-          }
-          return __ag_ReflectDefineProperty(obj, property, descriptor);
-        }
-        return __ag_ReflectDefineProperty(
-          obj,
-          property,
-          foreign ? descriptorForRealmValue(obj, property, descriptor, depth) : descriptor
-        );
-      },
-      deleteProperty: function(_target, property) {
-        if (host) {
-          return refuseHostWrite("Deleting '" + String(property) + "'");
-        }
-        return __ag_ReflectDeleteProperty(obj, property);
-      },
-      has: function(_target, property) {
-        return __ag_ReflectHas(obj, property);
-      },
-      // Freezing or sealing a host-owned value would change it for the host and for every later
-      // execution. A shell must stay extensible, or the engine would start holding the traps
-      // above to the shell's own (empty) shape instead of letting them answer for obj.
-      preventExtensions: host ? function() {
-        return refuseHostWrite('Freezing or sealing the value');
-      } : (shelled ? function() { return false; } : undefined),
-      isExtensible: onShell ? function() {
-        return __ag_ReflectIsExtensible(obj);
-      } : undefined,
-      getOwnPropertyDescriptor: function(_target, property) {
-        var propName = String(property);
-        var descriptor = __ag_ReflectGetOwnPropertyDescriptor(obj, property);
-        if (descriptor) {
-          noteProvided(descriptor.value);
-        }
-        if (host && property === 'stack' && descriptor && descriptor.configurable && hostHasEngineStack(obj)) {
-          return { value: undefined, writable: true, enumerable: descriptor.enumerable, configurable: true };
-        }
-
-        // A shelled callable is not the Proxy target, so the engine would reject a
-        // non-configurable report (the shell has no such property): describe such a property as
-        // configurable. Nothing is lost, because no invariant pins the shell to obj either.
-        var reportable = function(actual) {
-          if (!shelled || !actual || actual.configurable) return actual;
-          var relaxed = {};
-          for (var rk in actual) { if (__ag_hasOwnProperty.call(actual, rk)) relaxed[rk] = actual[rk]; }
-          relaxed.configurable = true;
-          return relaxed;
-        };
-
-        // Mirror the get trap's refusal of an object or a function pinned on a HOST-owned value:
-        // reported with its exact value it would cross the barrier unwrapped via descriptor.value,
-        // and its prototype chain reaches the host Function constructor. Primitives stay safe to
-        // report.
-        if (host && descriptor && !descriptor.configurable && descriptor.writable === false && 'value' in descriptor) {
-          var exactValue = descriptor.value;
-          if (exactValue !== null && (typeof exactValue === 'object' || typeof exactValue === 'function')) {
-            throw createSafeError(
-              "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
-              "This property cannot be exposed without breaking the sandbox barrier."
-            );
-          }
-          return reportable(descriptor);
-        }
-
-        // Accessor descriptors expose raw getter/setter functions. A non-configurable accessor
-        // must be reported with its exact get/set (proxy invariant) and so cannot be wrapped:
-        // deny it if it carries a function whose prototype chain reaches the host constructor.
-        if (descriptor && !descriptor.configurable &&
-            (typeof descriptor.get === 'function' || typeof descriptor.set === 'function')) {
-          throw createSafeError(
-            "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
-            "This property cannot be exposed without breaking the sandbox barrier."
-          );
-        }
-
-        // Must return actual descriptor for other non-configurable properties (proxy invariant).
-        // A shelled callable has no such invariant: its property takes the blocking and wrapping
-        // path below, described as configurable.
-        if (descriptor && !descriptor.configurable) {
-          if (!shelled) {
-            // On a value of this realm such a description would hand out a raw object of this
-            // realm. A writable property may be described with another value (the wrapped one);
-            // a pinned one may not, and is refused as the get trap refuses it.
-            if (foreign && 'value' in descriptor && isRawRealmReference(descriptor.value)) {
-              if (descriptor.writable === false) {
-                throw createSafeError(
-                  "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
-                  "This property cannot be exposed without breaking the sandbox barrier."
-                );
-              }
-              var described = {};
-              for (var nk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, nk)) described[nk] = descriptor[nk]; }
-              described.value = guardedScriptFunctions.has(descriptor.value)
-                ? guardedScriptFunctions.get(descriptor.value)
-                : createSecureProxy(descriptor.value, depth + 1, false);
-              return described;
-            }
-            if (!host || !('value' in descriptor)) {
-              return descriptor;
-            }
-            // A blocked name must stay listed (proxy invariant): it is described without its value.
-            if (blockedPropertiesSet.has(propName)) {
-              var hidden = {};
-              for (var hk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, hk)) hidden[hk] = descriptor[hk]; }
-              hidden.value = undefined;
-              return hidden;
-            }
-            // What is left is a writable property of a host value: its value is wrapped below.
-          }
-          descriptor = reportable(descriptor);
-        }
-
-        // Block configurable dangerous properties
-        if (blockedPropertiesSet.has(propName)) {
-          if (throwOnBlocked) {
-            throw createSafeError(
-              "Security violation: Access to property descriptor for '" + propName + "' is blocked. " +
-              "This property can be used for sandbox escape attacks."
-            );
-          }
-          return undefined;
-        }
-
-        // A configurable accessor's getter/setter may be safely proxied so the descriptor never
-        // hands back a raw function that leads to the host Function constructor.
-        if (descriptor && (typeof descriptor.get === 'function' || typeof descriptor.set === 'function')) {
-          var accessorWrapped = {};
-          for (var ak in descriptor) { if (__ag_hasOwnProperty.call(descriptor, ak)) accessorWrapped[ak] = descriptor[ak]; }
-          // A getter or setter of the script is described as the script's function, not as the
-          // guard that is stored for it (see guardScriptFunction).
-          if (typeof descriptor.get === 'function') {
-            accessorWrapped.get = guardedScriptFunctions.has(descriptor.get)
-              ? guardedScriptFunctions.get(descriptor.get)
-              : createSecureProxy(descriptor.get, depth + 1, host);
-          }
-          if (typeof descriptor.set === 'function') {
-            accessorWrapped.set = guardedScriptFunctions.has(descriptor.set)
-              ? guardedScriptFunctions.get(descriptor.set)
-              : createSecureProxy(descriptor.set, depth + 1, host);
-          }
-          return accessorWrapped;
-        }
-
-        // Wrap object/function values so a descriptor read cannot hand back a raw reference that
-        // the get trap would otherwise have proxied. A method of a host value is described as the
-        // get trap hands it out (see memberFunction), so one the get trap withholds on host data
-        // (one that changes its receiver, or runs a regular expression) is withheld here too.
-        if (descriptor && 'value' in descriptor) {
-          var value = descriptor.value;
-          if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-            var wrapped = {};
-            for (var dk in descriptor) { if (__ag_hasOwnProperty.call(descriptor, dk)) wrapped[dk] = descriptor[dk]; }
-            if (host && typeof value === 'function') {
-              wrapped.value = memberFunction(value, propName);
-            } else {
-              wrapped.value = guardedScriptFunctions.has(value)
-                ? guardedScriptFunctions.get(value)
-                : createSecureProxy(value, depth + 1, host);
-            }
-            return wrapped;
-          }
-        }
-        return descriptor;
-      },
-      ownKeys: function(_target) {
-        var keys = __ag_ReflectOwnKeys(obj);
-        return keys.filter(function(key) {
-          var keyStr = String(key);
-          // Keep non-blocked properties
-          if (!blockedPropertiesSet.has(keyStr)) {
-            return true;
-          }
-          // Must keep non-configurable properties (proxy invariant). A shelled callable is not
-          // the Proxy target, so nothing forces its blocked keys to be listed.
-          if (shelled) {
-            return false;
-          }
-          var descriptor = __ag_getOwnPropertyDescriptor(obj, key);
-          if (descriptor && !descriptor.configurable) {
-            return true;
-          }
-          // Filter out blocked configurable properties
-          return false;
-        });
-      },
-      getPrototypeOf: function(_target) {
-        // Return null to hide prototype chain
-        return null;
-      },
-      // The default would change the prototype of the Proxy target: of the shell (pointless), of
-      // a host-owned value (a write to the host), or of a value of this realm, whose prototype
-      // chain is how the membrane tells it from a value of the script (see 'foreign' above).
-      setPrototypeOf: (host || shelled || foreign) ? function() {
-        if (host) {
-          return refuseHostWrite('Changing the prototype of the value');
-        }
-        return false;
-      } : undefined,
-      // SECURITY (GHSA-grmc-r8vw-226r): the get trap re-wraps values obtained via property
-      // ACCESS, but function-call results cross the same trust boundary and must be wrapped
-      // too. Without an apply trap, calling a wrapped function (for example the then method
-      // of the secure Promise returned by callTool) falls through to the default call and
-      // returns a RAW host object; the sandbox can then walk its prototype chain
-      // (Promise.prototype up to Function) to reach the host Function constructor for RCE.
-      // Results are re-wrapped at a FRESH depth (0) so a chain of calls such as
-      // then().then() cannot inflate depth past the recursion cap and leak an unwrapped value.
-      //
-      // SECURITY: a call into a HOST function (a custom global, a method read off one, or
-      // call/apply/bind on one) goes through the global-function gate instead: abort check,
-      // maxGlobalFunctionCalls, the shared operation rate limit, and a sanitized, parent-realm
-      // copy of the result. Without it those calls skipped every limit that guards callTool, and
-      // their results arrived unsanitized. Only built-in methods of host data are exempt.
-      apply: function(_target, thisArg, args) {
-        if (!host) {
-          return createSecureProxy(
-            __ag_ReflectApply(obj, thisArg, args),
-            0,
-            false
-          );
-        }
-        if (!ungatedHostFunctions.has(obj)) {
-          return callHostFunction(obj, args);
-        }
-        // A built-in method of host data: script callbacks receive wrapped host values, and the
-        // result is wrapped (an array is copied into this realm first).
-        return wrapHostBuiltinResult(
-          hostChainedByScript(forwardedMethods.get(obj), __ag_ReflectApply(obj, undefined, guardCallbacksForHost(args)))
-        );
-      },
-      // Constructing a HOST function would hand back a raw host instance without passing the
-      // gate, so it is refused. Realm-owned values keep NO construct trap (undefined here means
-      // the default behavior): every constructor reachable from sandbox code resolves to an
-      // inner-VM or parent-VM intrinsic, and BOTH of those realms run with code generation
-      // from strings disabled, so a 'new X()' result cannot reach a usable Function
-      // constructor. Wrapping construct results would additionally break the proxy invariant
-      // for the frozen (non-extensible) Error objects the harness throws (getPrototypeOf must
-      // not report null for a non-extensible target), masking legitimate errors.
-      construct: host ? function() {
-        throw createSafeError('Host functions cannot be called with new', 'TypeError');
-      } : (constructible ? function(_target, args, newTarget) {
-        // The shell only lends its realm: obj makes the object, which is wrapped like a call result.
-        return createSecureProxy(__ag_ReflectConstruct(obj, args, newTarget), 0, false);
-      } : undefined)
+    // What the traps are called on. One that is undefined here behaves as if there were none.
+    var kept = {
+      __proto__: membraneTraps,
+      obj: obj,
+      depth: depth,
+      host: host,
+      shelled: shelled,
+      foreign: foreign,
+      ofThisRealm: ofThisRealm,
+      proxy: undefined,
+      // The functions a script read off it, by their name
+      methods: undefined,
+      preventExtensions: host || shelled ? membraneTraps.preventExtensions : undefined,
+      isExtensible: onShell ? membraneTraps.isExtensible : undefined,
+      setPrototypeOf: host || shelled || foreign ? membraneTraps.setPrototypeOf : undefined,
+      construct: host || constructible ? membraneTraps.construct : undefined
     };
 
-    // Nothing a trap throws reaches the script without going through launderThrown.
-    for (var trapName in handler) {
-      if (typeof handler[trapName] === 'function') {
-        handler[trapName] = guarded(handler[trapName]);
-      }
-    }
-
     // The handler the engine calls is an inner-realm object (see INNER_REALM_GUARD_SOURCE);
-    // 'handler' above is what its traps call.
-    var proxy = __ag_innerMembrane.makeProxy(proxyTarget, handler, onShell);
+    // 'kept' above is what its traps call.
+    var proxy = __ag_innerMembrane.makeProxy(proxyTarget, kept, onShell);
+    kept.proxy = proxy;
     membraneProxies.add(proxy);
 
     cache.set(obj, proxy);
@@ -3621,12 +3748,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   }
 
   /**
-   * Safe for-of iterator for inner VM
+   * The count of the iterations of one for...of loop (see REALM_FOR_OF_SOURCE)
    */
-  function* innerForOf(iterable) {
+  function startForOf() {
     var iterations = 0;
-    iterable = __ag_realmAccounting.oneByOne(iterable);
-    for (var item of iterable) {
+    return __ag_innerMembrane.wrap(function() {
       if (hostAbortCheck()) {
         throw createSafeError('Execution aborted');
       }
@@ -3635,8 +3761,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (iterations > ${maxIterations}) {
         throw createSafeError('Maximum iteration limit exceeded (${maxIterations}). This limit prevents infinite loops.');
       }
-      yield item;
-    }
+    }, false);
   }
 
   /**
@@ -4218,7 +4343,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
-  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting);
+  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted);
+  __ag_deadlineChecks.payTo(__ag_realmAccounting.hand);
+
+  noteListIterators(new vm.Script('[]').runInContext(innerContext));
+
+  var innerForOf = new vm.Script(${JSON.stringify(REALM_FOR_OF_SOURCE)}, {
+    filename: 'inner-for-of.js'
+  }).runInContext(innerContext)(__ag_innerMembrane.wrap(startForOf, false), __ag_realmAccounting.oneByOne);
 
   new vm.Script(${JSON.stringify(realmSafeGlobalsSource(memoryLimit))}, {
     filename: 'inner-safe-globals.js'
@@ -4420,7 +4552,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Wrap with secure proxy to block dangerous property access
   var safeRuntime = {
     __safe_callTool: createSecureProxy(innerCallTool),
-    __safe_forOf: createSecureProxy(innerForOf),
+    __safe_forOf: innerForOf,
     __safe_for: createSecureProxy(innerFor),
     __safe_while: createSecureProxy(innerWhile),
     __safe_doWhile: createSecureProxy(innerDoWhile),
@@ -4536,20 +4668,35 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (m in Object) SafeObject[m] = Object[m];
   }
 
-  // The lists of a text have an item for each character, counted like the ones Array.from makes of it
+  // The lists of a text have an item for each character, counted like the ones Array.from makes of it.
+  // What is made goes into the second memory total, like what the same methods make in the inner realm.
   ['keys', 'values', 'entries', 'getOwnPropertyNames'].forEach(function(name) {
     var list = Object[name];
+    var names = name === 'keys' || name === 'getOwnPropertyNames';
     SafeObject[name] = { [name](value) {
       var pairs = name === 'entries' ? __ag_realmAccounting.checkEntries(value) : undefined;
-      if (pairs !== undefined) return pairs;
-      if (typeof value === 'string' || textObjects.has(value) ||
-          (value !== null && typeof value === 'object' && hostIsBoxedPrimitive !== null && hostIsBoxedPrimitive(value))) {
+      if (pairs === undefined && (typeof value === 'string' || textObjects.has(value) ||
+          (value !== null && typeof value === 'object' && hostIsBoxedPrimitive !== null && hostIsBoxedPrimitive(value)))) {
         // (The names of a text include its length)
         __ag_realmAccounting.makes(value.length + (name === 'getOwnPropertyNames' ? 1 : 0), 'Object.' + name);
       }
-      return list(value);
+      var made = pairs === undefined ? list(value) : pairs;
+      if (names) return __ag_realmAccounting.nameList(made);
+      __ag_realmAccounting.hand(${PRICES.list} + made.length * (name === 'entries' ? ${PRICES.pair} : 8));
+      return made;
     } }[name];
   });
+  SafeObject.fromEntries = { fromEntries(items) {
+    var made = Object.fromEntries(items);
+    if (!(memoryLimit > 0)) return made;
+    var bytes = ${PRICES.object};
+    __ag_ReflectOwnKeys(made).forEach(function(key) {
+      // (A long name can be the text of a BigInt)
+      bytes += ${PRICES.newMember} + (typeof key === 'string' && key.length > 100 ? key.length * 2 : 0);
+    });
+    __ag_realmAccounting.hand(bytes);
+    return made;
+  } }.fromEntries;
 
   // Safe Object.create without property descriptors
   SafeObject.create = function(proto, props) {
@@ -4784,7 +4931,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       ? ''
       : `if ((!__ag_realmAllowed || __ag_realmAllowed.Reflect === true) && !__ag_hasOwnProperty.call(innerContext, 'Reflect')) {
     __ag_defineProperty(innerContext, 'Reflect', {
-      value: __ag_createSafeReflect(${JSON.stringify(reducedReflectMethods)}, __ag_realmAccounting.argumentList),
+      value: __ag_createSafeReflect(${JSON.stringify(reducedReflectMethods)}, __ag_realmAccounting),
       writable: false,
       configurable: false,
       enumerable: false

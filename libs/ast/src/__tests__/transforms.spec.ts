@@ -343,6 +343,33 @@ describe('Concatenation Transform', () => {
         expect(events.filter((event) => event === 'conversion')).toHaveLength(1);
       });
 
+      it('hands a number, a string and a symbol on as they are, and makes a text of any other key', () => {
+        const ast = parseCode('keys.map((key) => (probe[key], key))');
+        guardComputedMemberKeys(ast, (source) => parseCode(source));
+        const read: unknown[] = [];
+        // (A stand-in for `String`: the guard makes a text only where it needs one)
+        const text = jest.fn((value: unknown) => String(value));
+        const probe = new Proxy({}, { get: (_target, key) => read.push(key) });
+        const symbol = Symbol('key');
+        const keys = [1, -0, 1.5, NaN, 'name', symbol, null, { toString: () => 'made' }];
+        new Function('keys', 'probe', 'String', generate(ast))(keys, probe, text);
+
+        expect(read).toEqual(['1', '0', '1.5', 'NaN', 'name', symbol, 'null', 'made']);
+        expect(text.mock.calls.map(([value]) => value)).toEqual([null, keys[7]]);
+      });
+
+      it.each([['0'], ['NaN'], ['Infinity'], ['-1'], ['1.5']])('refuses the number of a refused key: %s', (refused) => {
+        const ast = parseCode('const read = probe[key];');
+        const options = { blockedKeys: ['constructor', refused], throwOnBlocked: true };
+        guardComputedMemberKeys(ast, (source) => parseCode(source), options);
+        const read = new Function('probe', 'key', `${generate(ast)} return read;`);
+
+        for (const key of [refused, Number(refused)]) {
+          expect(() => read({ [refused]: 1 }, key)).toThrow(`access to '${refused}' is blocked`);
+        }
+        expect(read({ 7: 'seven' }, 7)).toBe('seven');
+      });
+
       it('leaves other operators, and every `+=` where it is switched off', () => {
         expect(rewrite('n -= 1; pick().n *= 2;').transformedCount).toBe(0);
         expect(rewrite('pick().text += more;', { compoundAssignment: false })).toEqual({
