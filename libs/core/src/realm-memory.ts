@@ -1118,14 +1118,10 @@ export const REALM_ACCOUNTING_SOURCE = `
     // limit by the mapping function it calls for each element. Which of the two it is, is
     // decided here, once, for an array as for anything else: the built-in is given a source
     // that can only be read that way.
+    var listFrom;
     patch(ArrayCtor, 'from', function (original) {
-      return function from(items, mapFn, thisArg) {
-        // What the built-in refuses by itself, it refuses before it makes anything
-        if (items === null || items === undefined) return apply(original, this, arguments);
-        if (mapFn !== undefined && typeof mapFn !== 'function') return apply(original, this, arguments);
-
+      listFrom = function (self, items, iterate, mapFn, thisArg) {
         var source = items;
-        var iterate = items[iteratorSymbol];
         if (iterate === undefined || iterate === null) {
           var receiver = toObject(items);
           var length = toLength(receiver.length);
@@ -1144,7 +1140,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         var produced = 0;
         var mapped = mapFn !== undefined;
         // The guarded Array stands for the built-in one: what is made here is counted here
-        var result = apply(original, this === guardedArray ? ArrayCtor : this, [source, function (value, index) {
+        var result = apply(original, self === guardedArray ? ArrayCtor : self, [source, function (value, index) {
           produced++;
           if (produced * BYTES > memoryLimit) refuse('Array.from', produced * BYTES);
           // A copy of an array is not counted; anything else is, and after a refusal it is refused before it is added
@@ -1157,6 +1153,12 @@ export const REALM_ACCOUNTING_SOURCE = `
         checkLength(lengthOf(result), 'Array.from');
         if (!isArray(items)) charge(lengthOf(result));
         return result;
+      };
+      return function from(items, mapFn, thisArg) {
+        // What the built-in refuses by itself, it refuses before it makes anything
+        if (items === null || items === undefined) return apply(original, this, arguments);
+        if (mapFn !== undefined && typeof mapFn !== 'function') return apply(original, this, arguments);
+        return listFrom(this, items, items[iteratorSymbol], mapFn, thisArg);
       };
     });
 
@@ -2259,7 +2261,6 @@ export const REALM_ACCOUNTING_SOURCE = `
     // their names. (The methods that make another one ask \`constructor\` for it: see \`setConstructor\`)
     if (setConstructor && typeof ArrayBuffer === 'function') measureBytes();
     function measureBytes() {
-      var listOf = ArrayCtor.from;
       var isView = ArrayBuffer.isView;
       var bufferSize = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
       var Bytes = getPrototypeOf(Uint8Array);
@@ -2275,13 +2276,25 @@ export const REALM_ACCOUNTING_SOURCE = `
       function checkBytes(amount, label) {
         if (amount > memoryLimit) refuse(label, amount);
       }
-      /** What a list is made of: something that says itself how much it is becomes a list first */
+      /** What a list is made of: anything that says itself how much it is goes through \`listed\` */
       function known(source) {
         return !isObject(source) || isPlainList(source) || isBytes(source) || isBuffer(source) ? source : listed(source);
       }
+      /**
+       * What has an iterator becomes a list first, as in the engine. Without one it is read by its length, which is
+       * read once: each slot when its turn comes, right before it is converted.
+       */
       function listed(source) {
+        var iterate = source[iteratorSymbol];
+        if (iterate === undefined || iterate === null) {
+          var length = toLength(source.length);
+          checkLength(length, 'TypedArray.from');
+          return slotsOf(source, length);
+        }
+        // (An iterator that cannot be called is for the engine to refuse)
+        if (typeof iterate !== 'function') return { __proto__: null, [iteratorSymbol]: iterate };
         // (Read by its length, the number that was counted)
-        return defineProperty(apply(listOf, ArrayCtor, [source]), iteratorSymbol, { value: undefined });
+        return defineProperty(listFrom(ArrayCtor, source, iterate), iteratorSymbol, { value: undefined });
       }
       function isBytes(value) {
         try {
@@ -2330,8 +2343,9 @@ export const REALM_ACCOUNTING_SOURCE = `
       });
       patch(Bytes, 'from', function (original) {
         return { from(source, mapper, self) {
-          // (A mapper that is no function is refused before the source is read)
-          var items = mapper === undefined || typeof mapper === 'function' ? iterated(source) : source;
+          // (On what is no constructor, or with a mapper that is no function, it is refused before the source is read)
+          var asked = typeof this === 'function' && (mapper === undefined || typeof mapper === 'function');
+          var items = asked ? iterated(source) : source;
           return apply(original, this, [items, mapper, self]);
         } }.from;
       });
