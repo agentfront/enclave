@@ -74,6 +74,7 @@ import { ScoringGate, ScoringGateResult } from './scoring';
 import { resolveMaxGlobalFunctionCalls } from './global-function-gate';
 import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks } from './deadline-guard';
+import { measureHandedOver, namesBigInts } from './handed-over.transform';
 import { guardSandboxRejections } from './sandbox-rejections';
 import { createHostActivity, trackToolCalls } from './execution-deadline';
 import { DisposedBeforeStartError, disposedBeforeStart, refuseWhenDisposed } from './disposal';
@@ -1025,6 +1026,7 @@ export class Enclave {
         stats,
         abortController: new AbortController(),
         get aborted(): boolean {
+          if (!abortRequested) context.askMemory?.();
           return abortRequested || Date.now() >= deadline;
         },
         set aborted(value: boolean) {
@@ -1268,7 +1270,11 @@ export class Enclave {
     const parseModule = parseValidatedCode;
 
     const ast = parseModule(code);
-    const { guardedCount } = injectDeadlineChecks(ast, parseModule);
+    const { guardedCount } = injectDeadlineChecks(
+      ast,
+      parseModule,
+      this.accountsForArrays() && !!this.config.memoryLimit,
+    );
     if (guardedCount === 0) {
       return code;
     }
@@ -1307,10 +1313,20 @@ export class Enclave {
 
     // f(...items), [a, ...rest] = items and x ** y go through the runtime too, which measures what they
     // would make (see ./realm-memory)
-    if (this.accountsForArrays()) transformLargeResults(ast);
+    if (this.accountsForArrays()) {
+      transformLargeResults(ast);
+      this.measureCopies(ast);
+    }
 
     // Generate code from the transformed AST
     return generate(ast);
+  }
+
+  /** What the syntax of a script copies goes into the second memory total (see ./handed-over.transform). */
+  private measureCopies(ast: acorn.Node): void {
+    // A BigInt is written in the script, or comes from the host: a custom global, a tool result that is no JSON
+    const fromHost = Object.keys(this.config.globals ?? {}).length > 0 || this.config.toolBridge?.mode === 'direct';
+    measureHandedOver(ast, { bigInts: fromHost || namesBigInts(ast) });
   }
 
   /**
@@ -1340,7 +1356,10 @@ export class Enclave {
     // Transform template literals (`Hello ${name}` -> __safe_template(['Hello ', ''], name))
     transformTemplateLiterals(ast);
 
-    if (this.config.memoryLimit && this.accountsForArrays()) transformLargeResults(ast);
+    if (this.config.memoryLimit && this.accountsForArrays()) {
+      transformLargeResults(ast);
+      this.measureCopies(ast);
+    }
 
     // Generate code from the transformed AST
     return generate(ast);

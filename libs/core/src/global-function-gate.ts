@@ -23,6 +23,7 @@
  * @packageDocumentation
  */
 
+import { PRICES } from './handed-over';
 import type { ExecutionContext } from './types';
 import { sanitizeValue } from './value-sanitizer';
 import { createSafeError } from './safe-error';
@@ -332,6 +333,59 @@ function textOf(value: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The built-in methods that answer with what was there before, or with something that shares its content. */
+const ANSWERS_WITH_WHAT_IS_THERE: ReadonlySet<string> = new Set(
+  (
+    'at buffer charAt charCodeAt codePointAt find findLast get next pop reduce reduceRight reverse shift sort subarray ' +
+    'substr substring toString trim trimEnd trimLeft trimRight trimStart valueOf'
+  ).split(' '),
+);
+/** The getters of `byteLength`: asked in place of the value, so that no code of the host runs for a count */
+const BYTE_LENGTHS = [ObjectGetPrototypeOf(Uint8Array.prototype) as object, ArrayBuffer.prototype].map(
+  (prototype) => ObjectGetOwnPropertyDescriptor(prototype, 'byteLength')?.get as () => number,
+);
+
+function byteLengthOf(value: object): number {
+  for (const byteLength of BYTE_LENGTHS) {
+    try {
+      return ReflectApply(byteLength, value, []) as number;
+    } catch {
+      // Neither a typed array nor a buffer
+    }
+  }
+  return 0;
+}
+
+/** The slots of a list, or `undefined` for what is none, or a Proxy of the host that does not answer with a number */
+function slotsOf(value: object): number | undefined {
+  try {
+    const slots: unknown = ArrayIsArray(value) ? value.length : undefined;
+    return typeof slots === 'number' ? slots : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Bytes that a built-in method made of a list, a text or a collection of another realm, for the second
+ * memory total of the script that called it (see ./handed-over): 0 for one that makes nothing of its own.
+ * It does not throw: what a Proxy of the host throws belongs to the read of the script that meets it.
+ */
+export function sizeOfBuiltinResult(method: unknown, result: unknown): number {
+  const name = typeof method === 'function' ? method.name : '';
+  if (typeof result === 'string') {
+    // (`toString` of a number, a BigInt or a list makes its text; a `slice` of a text is a part of it)
+    return name === 'slice' || (name !== 'toString' && ANSWERS_WITH_WHAT_IS_THERE.has(name))
+      ? 0
+      : PRICES.text + result.length * 2;
+  }
+  if (result === null || typeof result !== 'object' || ANSWERS_WITH_WHAT_IS_THERE.has(name)) return 0;
+  const slots = slotsOf(result);
+  if (slots !== undefined) return PRICES.list + slots * 8;
+  if (isSet(result)) return PRICES.made + (ReflectApply(SetSize, result, []) as number) * 16;
+  return PRICES.other + byteLengthOf(result);
 }
 
 /**

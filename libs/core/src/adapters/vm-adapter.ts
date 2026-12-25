@@ -38,7 +38,9 @@ import { guardSandboxRejections } from '../sandbox-rejections';
 import { createRealmAirlock, type RealmMembrane } from '../realm-airlock';
 import { numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
-import { realmArrayAccountingSource } from '../realm-memory';
+import { handedOverLimit } from '../handed-over';
+import { REALM_ACCOUNTING_SOURCE } from '../realm-memory';
+import { REALM_FOR_OF_SOURCE } from '../realm-for-of';
 import { realmJsonSource } from '../realm-json';
 import { JsonTooLargeError, stringifyWithin, textWithin, utf8LengthWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
@@ -312,6 +314,9 @@ const SANDBOX_REALM_BRIDGE_SCRIPT = new ReusableSandboxScript(`
 /** The sandbox realm's half of the membrane (see INNER_REALM_GUARD_SOURCE). */
 const REALM_GUARD_SCRIPT = new ReusableSandboxScript(INNER_REALM_GUARD_SOURCE, { filename: 'realm-membrane.js' });
 
+/** The memory accounting of the realm (see ../realm-memory). */
+const REALM_ACCOUNTING_SCRIPT = new ReusableSandboxScript(REALM_ACCOUNTING_SOURCE, { filename: 'array-accounting.js' });
+
 const REALM_CLOCK_SCRIPT = new ReusableSandboxScript(REALM_CLOCK_SOURCE, { filename: 'realm-clock.js' });
 
 /** `Symbol.for` refuses the host's own namespace (see INNER_REALM_SYMBOL_REGISTRY_SOURCE). */
@@ -354,6 +359,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
     var mathMin = Math.min;
     var mathMax = Math.max;
     var oneByOne = function (iterable) { return iterable; };
+    var createForOf = ${REALM_FOR_OF_SOURCE};
 
     function securityError(message) {
       var error = new RealmError(message);
@@ -363,14 +369,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
 
     return freeze({
       createForOf: function (startLoop) {
-        return freeze(function* __safe_forOf(iterable) {
-          var countIteration = startLoop();
-          iterable = oneByOne(iterable);
-          for (var item of iterable) {
-            countIteration();
-            yield item;
-          }
-        });
+        return createForOf(startLoop, function (iterable) { return oneByOne(iterable); });
       },
       accountWith: function (accounting) {
         oneByOne = accounting.oneByOne;
@@ -473,11 +472,13 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
         for (var i = 0; i < safe.length; i++) {
           if (safe[i] in RealObject) SafeObject[safe[i]] = RealObject[safe[i]];
         }
+        // (The one that is counted where a memory limit applies, as those above)
+        var create = RealObject.create;
         SafeObject.create = function (proto, properties) {
           if (properties !== undefined) {
             throw securityError('Object.create with property descriptors is not allowed (security restriction)');
           }
-          return objectCreate(proto);
+          return create(proto);
         };
         SafeObject.prototype = RealObject.prototype;
         var dangerous = [
@@ -836,6 +837,7 @@ export class VmAdapter implements SandboxAdapter {
 
     // Start tracking before execution
     memoryTracker?.start();
+    if (memoryTracker) executionContext.askMemory = () => memoryTracker.askHandedOver();
 
     // Set once the realm has its deadline check (see ../deadline-guard)
     let deadlineChecks: RealmDeadlineChecks | undefined;
@@ -874,7 +876,7 @@ export class VmAdapter implements SandboxAdapter {
       const realmRuntime = REALM_RUNTIME_FACTORY_SCRIPT.runInContext(baseSandbox) as RealmRuntimeFactories;
       const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (
         blocked: string,
-        argumentList: RealmAccounting['argumentList'],
+        accounting: RealmAccounting,
       ) => unknown;
       const freezePrototypes = executionContext.freezeBuiltinPrototypes
         ? (PROTOTYPE_FREEZER_SCRIPT.runInContext(baseSandbox) as () => void)
@@ -985,8 +987,10 @@ export class VmAdapter implements SandboxAdapter {
         // This allows the patched methods to track cumulative memory in the host
         Object.defineProperty(baseSandbox, '__host_memory_track__', {
           // A function of the realm around the host's: the patched methods call it from realm code
-          value: realmMembrane.wrap((bytes: number) => {
+          // (`handedOver`: the second total is over its limit, see ../handed-over)
+          value: realmMembrane.wrap((bytes: number, handedOver?: boolean) => {
             try {
+              if (handedOver === true) memoryTracker.refuseHandedOver();
               memoryTracker.track(bytes);
             } catch (err: unknown) {
               // SECURITY: never throw a host Error into the sandbox realm (its prototype chain
@@ -1125,15 +1129,20 @@ export class VmAdapter implements SandboxAdapter {
       // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
       // helpers the transformed code calls around an array literal with spreads are defined.
       // Always: without a memory limit the helpers count nothing.
-      realmAccounting = compileSandboxScript(
-        realmArrayAccountingSource(
-          memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0,
-          executionContext.setsArrayConstructor === true,
-        ),
-        { filename: 'array-accounting.js' },
-      ).runInContext(baseSandbox);
+      const accountedLimit = memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0;
+      const account = REALM_ACCOUNTING_SCRIPT.runInContext(baseSandbox) as (
+        memoryLimit: number,
+        handedMost: number,
+        setConstructor: boolean,
+      ) => unknown;
+      realmAccounting = account(
+        accountedLimit,
+        handedOverLimit(accountedLimit),
+        executionContext.setsArrayConstructor === true,
+      );
       connectRealmAccounting(memoryTracker, realmAccounting);
       airlock.chargeTo(realmAccounting as RealmAccounting);
+      checks.payTo((realmAccounting as RealmAccounting).hand);
       realmRuntime.accountWith(realmAccounting as RealmAccounting);
 
       compileSandboxScript(
@@ -1555,7 +1564,7 @@ export class VmAdapter implements SandboxAdapter {
       const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
       if (blockedReflectMethods !== undefined) {
         Object.defineProperty(baseSandbox, 'Reflect', {
-          value: createSafeReflect(blockedReflectMethods, (realmAccounting as RealmAccounting).argumentList),
+          value: createSafeReflect(blockedReflectMethods, realmAccounting as RealmAccounting),
           writable: false,
           configurable: false,
           enumerable: true,
@@ -1733,15 +1742,22 @@ export class VmAdapter implements SandboxAdapter {
 
       // Execute script with timeout
       // Note: codeGeneration is set in createContext(), not runInContext()
-      if (executionContext.withoutVmTimeout) checks.scriptStarts();
-      const resultPromise = script.runInContext(this.context, {
-        timeout: executionContext.withoutVmTimeout ? undefined : config.timeout,
-        breakOnSigint: true,
-      });
-      checks.startIsOver();
+      const start = (): unknown => {
+        if (executionContext.withoutVmTimeout) checks.scriptStarts();
+        const started: unknown = script.runInContext(baseSandbox, {
+          timeout: executionContext.withoutVmTimeout ? undefined : config.timeout,
+          breakOnSigint: true,
+        });
+        checks.startIsOver();
+        return started;
+      };
 
-      // Wait for result
-      const value = await resultPromise;
+      // Wait for result. (A refusal of the second total ends the run where it happens: nothing of the host starts after it)
+      const value = await (memoryTracker
+        ? memoryTracker.untilHandedOver(start, () => {
+            executionContext.aborted = true;
+          })
+        : start());
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
@@ -1850,12 +1866,13 @@ export class VmAdapter implements SandboxAdapter {
         value: sanitizedValue as T,
         stats,
       };
-    } catch (error: unknown) {
+    } catch (failure: unknown) {
+      chargeAtEnd(memoryTracker, realmAccounting);
+      // (A refusal of the second total ends the run, also when the script caught it and then threw another error)
+      const error = memoryTracker?.getHandedOverRefusal() ?? failure;
       // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
       // value itself, which may be any object of the sandbox.
       const thrown = describeThrown(error);
-
-      chargeAtEnd(memoryTracker, realmAccounting);
 
       // Update stats
       stats.duration = Date.now() - startTime;

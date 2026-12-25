@@ -242,6 +242,21 @@ describe('MemoryTracker', () => {
         expect(chargeAfterRead(tracker, holding(tracker, 0), before)).toBe(tracker.getLatestRefusal());
         expect(tracker.getRefusalCount()).toBe(2);
       });
+
+      it('is the refusal of the second total where the read passed it', () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1024 * 1024 });
+        tracker.start();
+        const before = tracker.getRefusalCount();
+        let passed = false;
+        tracker.onAsk(() => {
+          if (passed) tracker.refuseHandedOver();
+        });
+        expect(chargeAfterRead(tracker, holding(tracker, 0), before)).toBeUndefined();
+        // A getter passes it where the stack has no room left to say so
+        passed = true;
+        expect(chargeAfterRead(tracker, holding(tracker, 0), before)).toBe(tracker.getHandedOverRefusal());
+        expect(tracker.getHandedOverRefusal()).toBeInstanceOf(MemoryLimitError);
+      });
     });
 
     it('should not throw when limit is 0 (unlimited)', () => {

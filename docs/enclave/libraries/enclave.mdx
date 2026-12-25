@@ -384,7 +384,7 @@ const enclave = new Enclave({
 
 ## Memory Tracking & Limits
 
-The `memoryLimit` option (default 1 MB; `0` switches it off) counts the operations that make text and arrays grow, and the new entries of a `Set` or `Map` at 16 bytes each. A copy is not charged, and objects are not counted: it is an estimate, not a limit of the engine's heap. With `validate: false`, and with the preset `standard` or `permissive`, some array methods are slower in the whole thread once a script has run: see [Memory Tracking](/core-libraries/enclave-vm/configuration#memory-tracking).
+The `memoryLimit` option (default 1 MB; `0` switches it off) counts the operations that make text and arrays grow, and the new entries of a `Set` or `Map` at 16 bytes each. Copies, objects and the other values a script makes along the way are counted in a second total, which may reach 64 times the limit. Both are estimates, not a limit of the engine's heap. With `validate: false`, and with the preset `standard` or `permissive`, some array methods are slower in the whole thread once a script has run: see [Memory Tracking](/core-libraries/enclave-vm/configuration#memory-tracking).
 
 ```typescript
 import { Enclave } from '@enclave-vm/core';
@@ -584,8 +584,8 @@ const enclave = new Enclave({
 
 - **Tool abuse** - Scripts can call allowed tools; limit what's available
 - **Algorithmic complexity** - Scripts can run O(n^2) algorithms within limits
-- **Memory exhaustion** - `memoryLimit` is an estimate over text and arrays that grow and the new entries of a `Set` or `Map` (16 bytes each); copies and objects are not counted. For the engine's own limit, use the worker pool or a process with a memory limit of the operating system
-- **A hard time bound in process** - The deadline is checked between the steps of the script's own code, so one call into a built-in is not bounded by `timeout`
+- **Memory exhaustion** - `memoryLimit` is an estimate over text and arrays that grow and the new entries of a `Set` or `Map` (16 bytes each) and, in a second total, over the copies, objects and other values a script makes along the way. For the engine's own limit, use the worker pool or a process with a memory limit of the operating system
+- **A hard time bound in process** - The deadline is checked between the steps of the script's own code, so built-in calls with no function entry or loop iteration between them are not bounded by `timeout`
 - **Side effects** - Tool calls have real effects; use read-only tools where possible
 
 ## Links

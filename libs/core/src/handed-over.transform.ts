@@ -1,0 +1,472 @@
+/**
+ * Handed-over transform
+ *
+ * Some syntax copies data without calling anything: `{...object}`, `{ a, ...rest }`, `[a, ...rest]`, an
+ * operator on a BigInt. This transform hands what is copied to the realm's accounting (see
+ * ./handed-over and `realmArrayAccountingSource` in ./realm-memory):
+ *
+ * - `{...source}` becomes `{...__ag_members(source)}`.
+ * - A pattern with a rest element stays as it is written, so that its defaults, its computed keys and the names it
+ *   declares mean what they mean without a limit. Its source passes through a function, which answers with the source
+ *   itself, or with something that gives the pattern what the source gives and counts what the rest element collects:
+ *   `{ a, ...rest } = __ag_membersOf(source)` and `[a, ...rest] = __ag_rest(source)`. (Where the latter is all of a
+ *   declaration or of a statement `@enclave-vm/ast` has written it already, as `__ag_restOf`.)
+ * - A pattern inside a pattern gets its source from the one around it. Where one inside collects, the function is told
+ *   the {@link Shape} of the whole, and does the same for the parts: `{ a: [b, ...c], d } = __ag_from(source, shape)`.
+ *   A default in it is a source of its own, and so is the list of a rest element that has a pattern:
+ *   `[a, ...{ [__ag_rested(shape)]: [b, ...c] }]` (that list answers under a name of the runtime with itself).
+ * - Where the value of such an assignment is used, `__ag_source(pattern = source)` answers with the source.
+ * - A pattern without a source that is written out gets one: in the head of a loop and in a `catch` a name takes its
+ *   place, and the block that follows begins with the pattern. For a parameter it is a rest parameter, in which each
+ *   parameter from that one on follows in its place: `([a, ...b], c = 1) => d` becomes
+ *   `(__ag_part0, __ag_part1 = void 0, ...{ [__ag_given(__ag_part0, shape)]: [a, ...b], [__ag_given(__ag_part1)]: c = 1 }) => d`.
+ *   The list of that parameter answers under the name `__ag_given` answers with, with the value it was given.
+ * - A generator exists before its body runs, so its parameters pay for it: `(a, ...{ [__ag_started(500)]: {} })`.
+ * - `arguments` in a parameter becomes `__ag_arguments(arguments)`. (In a body the check at its start pays for the list)
+ * - The text of an error can have a long name in it: a `catch` begins with `__ag_caught(error)`, and an async function
+ *   does the same with an error that leaves it. At a full stack that call fails, where a `catch` runs without a limit:
+ *   it goes on then, with the error of that call, `try { __ag_caught(error); } catch (other) { error = other; }`.
+ * - The match `exec` of a pattern answers with is measured where it is called, `__ag_matched(pattern.exec(text))`. A
+ *   program that has patterns and reads the method in another way has `__ag_measureExec()` at its start, and where a
+ *   key is only known at run time `__ag_named(key)` looks at it.
+ * - With `bigInts`, the result of an operator that can be a BigInt passes through `__ag_made`, and a computed name of a
+ *   member, where the engine makes a text of a BigInt, through `__ag_asText`.
+ *
+ * Applied after the memory transforms and before the deadline checks, for the VM adapters only.
+ *
+ * @packageDocumentation
+ */
+
+import * as walk from 'acorn-walk';
+import type * as acorn from 'acorn';
+import { PRICES, eachNode, namesOf, readsOfArguments, variablesOf } from './handed-over';
+import { REST_SOURCE_FN } from './realm-memory';
+
+/** The names of the program, with the function or symbol of the realm each one stands for. */
+const RUNTIME = {
+  __ag_members: '__safe_members',
+  __ag_membersOf: '__safe_membersOf',
+  __ag_rest: REST_SOURCE_FN,
+  __ag_from: '__safe_from',
+  __ag_source: '__safe_source',
+  __ag_given: '__safe_given',
+  __ag_itself: '__safe_itself',
+  __ag_rested: '__safe_rested',
+  __ag_started: '__safe_started',
+  __ag_arguments: '__safe_arguments',
+  __ag_caught: '__safe_caught',
+  __ag_matched: '__safe_matched',
+  __ag_made: '__safe_made',
+  __ag_asText: '__safe_asText',
+  __ag_named: '__safe_named',
+  __ag_measureExec: '__safe_measureExec',
+} as const;
+type RuntimeName = keyof typeof RUNTIME;
+
+/* eslint-disable @typescript-eslint/no-explicit-any -- acorn does not export per-node types */
+
+/** The operators whose result is a BigInt where both operands are, but for the ones that have a function of the runtime. */
+const BIGINT_OPERATORS = new Set(['-', '/', '%', '&', '|', '^']);
+
+const identifier = (name: string): any => ({ type: 'Identifier', name });
+const literal = (value: string | number): any => ({ type: 'Literal', value, raw: JSON.stringify(value) });
+const property = (key: any, value: any): any => ({
+  type: 'Property',
+  key,
+  value,
+  kind: 'init',
+  computed: true,
+  method: false,
+  shorthand: false,
+});
+const objectPattern = (properties: any[]): any => ({ type: 'ObjectPattern', properties });
+const block = (...body: any[]): any => ({ type: 'BlockStatement', body });
+const statement = (expression: any): any => ({ type: 'ExpressionStatement', expression });
+const answer = (argument: any): any => ({ type: 'ReturnStatement', argument });
+const declaration = (kind: string, id: any, init: any = null): any => ({
+  type: 'VariableDeclaration',
+  kind,
+  declarations: [{ type: 'VariableDeclarator', id, init }],
+});
+const arrow = (params: any[], body: any): any => ({
+  type: 'ArrowFunctionExpression',
+  params,
+  body,
+  expression: false,
+  async: false,
+  generator: false,
+});
+const callOf = (callee: any, args: any[]): any => ({
+  type: 'CallExpression',
+  callee,
+  arguments: args,
+  optional: false,
+});
+const NOTHING = { type: 'UnaryExpression', operator: 'void', prefix: true, argument: literal(0) };
+
+/** Whether the text of a program says that it has BigInts. */
+export function namesBigInts(program: acorn.Node): boolean {
+  let found = false;
+  walk.simple(program, {
+    Literal: (node: any) => {
+      if (typeof node.bigint === 'string') found = true;
+    },
+    Identifier: (node: any) => {
+      if (node.name === 'BigInt') found = true;
+    },
+  });
+  return found;
+}
+
+/**
+ * Ways to the function `exec` that are no call of it, written out, and to the constructor of a pattern, which
+ * makes a text of a BigInt. (__safe_named knows them as keys)
+ */
+const EXEC_BY_NAME = /^(exec|getOwnPropertyDescriptors?|Reflect)$/;
+const EXEC_OR_CONSTRUCTOR = /^(exec|constructor|getOwnPropertyDescriptors?|Reflect)$/;
+/** What a computed key is written with here */
+const NAMES_A_KEY = /^__ag_(given|started|rested)$/;
+/** The function that holds a script that was written without one */
+const MAIN_FUNCTION = '__ag_main';
+/** Operators whose result is no name of a member */
+const NUMERIC_OPERATORS = new Set(['-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>', '>>>']);
+
+/** Whether an expression is a number or a text for certain. */
+function isNoBigInt(node: any): boolean {
+  return node.type === 'TemplateLiteral' || (node.type === 'Literal' && typeof node.bigint !== 'string');
+}
+
+/** The rest element of a pattern, or undefined. */
+function restOf(pattern: any): any {
+  const last = (pattern.type === 'ArrayPattern' ? pattern.elements : pattern.properties).at(-1);
+  return last?.type === 'RestElement' ? last : undefined;
+}
+
+/** Whether a pattern collects what is left, itself or inside. */
+function collects(pattern: any): boolean {
+  switch (pattern?.type) {
+    case 'AssignmentPattern':
+      return collects(pattern.left);
+    case 'RestElement':
+      return collects(pattern.argument);
+    case 'ArrayPattern':
+      return restOf(pattern) !== undefined || pattern.elements.some(collects);
+    case 'ObjectPattern':
+      return restOf(pattern) !== undefined || pattern.properties.some(({ value }: any) => collects(value));
+    default:
+      return false;
+  }
+}
+
+/**
+ * What the runtime has to know of a pattern that collects what is left, itself or inside: whether it is one for a list,
+ * whether it has a rest element, and the shape of what each of its parts is given to (null for a name, or a pattern
+ * that collects nothing). Written into the program as a text.
+ */
+export interface Shape {
+  list: boolean;
+  rest: boolean;
+  parts: Array<Shape | null>;
+  /** Whether it has a default, which it takes for `undefined` */
+  orElse?: boolean;
+}
+
+/** Whether an expression waits for something in the function it is in. */
+function waits(expression: any): boolean {
+  let found = false;
+  eachNode(expression, (node) => (found ||= node.type === 'AwaitExpression' || node.type === 'YieldExpression'), true);
+  return found;
+}
+
+/** Whether the statements of a function mean the same in a block: a function named like another or like a `var` does not. */
+function fitsBlock(body: any): boolean {
+  const names = body.body.flatMap((node: any) => (node.type === 'FunctionDeclaration' ? [node.id.name] : []));
+  const seen = new Set<string>(names);
+  if (seen.size < names.length) return false;
+  let fits = true;
+  const visit = (node: any): void => {
+    if (node.type !== 'VariableDeclaration' || node.kind !== 'var') return;
+    for (const { id } of node.declarations) if (namesOf(id).some(({ name }) => seen.has(name))) fits = false;
+  };
+  if (seen.size > 0) eachNode(body, visit, true);
+  return fits;
+}
+
+/**
+ * Hand what the syntax of a program copies to the realm's accounting (see the module text).
+ *
+ * @param ast The program, changed in place
+ * @param options.bigInts Whether a value of the program can be a BigInt
+ */
+export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boolean }): void {
+  const program = ast as any;
+  const used = new Set<RuntimeName>();
+  const named = (name: RuntimeName): any => {
+    used.add(name);
+    return identifier(name);
+  };
+  const call = (name: RuntimeName, ...args: any[]): any => callOf(named(name), args);
+  /** `node`, in its place, as the argument of a function of the runtime */
+  const passThrough = (name: RuntimeName, node: any): void => {
+    const inner = { ...node };
+    for (const key of Object.keys(node)) delete node[key];
+    Object.assign(node, call(name, inner));
+  };
+
+  const taken = new Set<string>();
+  // Patterns: `exec` is the one method whose results are measured by its calls
+  let patterns = false;
+  let reads = false;
+  eachNode(program, (node) => {
+    if (node.type === 'Identifier') {
+      taken.add(node.name);
+      // (A pattern made by `new RegExp` can have the text of a BigInt)
+      if (node.name === 'RegExp') reads ||= bigInts;
+      patterns ||= node.name === 'RegExp';
+      reads ||= node.name === 'Reflect';
+    } else if (node.type === 'Literal') patterns ||= node.regex !== undefined;
+  });
+  let parts = 0;
+  /** A name that is not in the program */
+  const newPart = (): any => {
+    while (taken.has(`__ag_part${parts}`)) parts++;
+    return identifier(`__ag_part${parts++}`);
+  };
+
+  const textOf = (shape: Shape): any => literal(JSON.stringify(shape));
+  const isSimple = ({ parts: inside }: Shape): boolean => inside.length === 0;
+  /** What a pattern of that shape is given instead of `source` */
+  const from = (source: any, shape: Shape): any => {
+    const given = source.callee?.name === '__ag_restOf' ? source.arguments[0] : source;
+    if (!isSimple(shape)) return call('__ag_from', given, textOf(shape));
+    return call(shape.list ? '__ag_rest' : '__ag_membersOf', given);
+  };
+  /** The shape of a pattern that collects, whose sources inside (its defaults, the lists of its rest elements) are counted from here on. */
+  const shapeOf = (pattern: any): Shape | null => {
+    if (!collects(pattern)) return null;
+    if (pattern.type === 'AssignmentPattern') {
+      const shape = shapeOf(pattern.left);
+      if (!shape) return null;
+      pattern.right = from(pattern.right, shape);
+      return { ...shape, orElse: true };
+    }
+    const list = pattern.type === 'ArrayPattern';
+    const inside: Array<Shape | null> = [];
+    let used = 0;
+    for (const item of list ? pattern.elements : pattern.properties) {
+      if (item?.type !== 'RestElement') {
+        if (inside.push(shapeOf(list ? item : item.value)) && inside.at(-1)) used = inside.length;
+        continue;
+      }
+      const shape = shapeOf(item.argument);
+      if (shape) item.argument = objectPattern([property(call('__ag_rested', textOf(shape)), item.argument)]);
+    }
+    return { list, rest: restOf(pattern) !== undefined, parts: inside.slice(0, used) };
+  };
+
+  const inFunction = (node: any): void => {
+    const { params } = node;
+    if (node.type !== 'ArrowFunctionExpression') {
+      for (const read of readsOfArguments(params)) passThrough('__ag_arguments', read);
+    }
+    const at = params.findIndex(collects);
+    if (at >= 0 || node.generator) {
+      const variables = variablesOf(node);
+      const rest = params.at(-1)?.type === 'RestElement' ? params.pop().argument : undefined;
+      const followed = at < 0 ? [] : params.splice(at);
+      const properties = followed.map((parameter: any) => {
+        const part = newPart();
+        // (With a default it does not count for the `length` of the function)
+        params.push(parameter.type === 'AssignmentPattern' ? { ...parameter, left: part, right: NOTHING } : part);
+        const shape = shapeOf(parameter);
+        return property(call('__ag_given', part, ...(shape ? [textOf(shape)] : [])), parameter);
+      });
+      if (node.generator) {
+        const bytes = PRICES.generator + variables * PRICES.variable;
+        properties.unshift(property(call('__ag_started', literal(bytes)), objectPattern([])));
+      }
+      if (rest) {
+        const shape = shapeOf(rest);
+        properties.push(property(shape ? call('__ag_rested', textOf(shape)) : named('__ag_itself'), rest));
+      }
+      params.push({ type: 'RestElement', argument: objectPattern(properties) });
+      // (Not allowed beside such a parameter. The program is strict)
+      if (node.body.type === 'BlockStatement') {
+        node.body.body = node.body.body.filter((line: any) => line.directive !== 'use strict');
+      }
+    }
+    if (node.async && node.id?.name !== MAIN_FUNCTION) measureLeavingErrors(node);
+  };
+  /** Has `error`, a name, measured. (An error that is not has to go: see the module text) */
+  const measureError = (error: any): any => {
+    const other = newPart();
+    const instead = { type: 'AssignmentExpression', operator: '=', left: error, right: other };
+    return {
+      type: 'TryStatement',
+      block: block(statement(call('__ag_caught', error))),
+      handler: { type: 'CatchClause', param: other, body: block(statement(instead)) },
+      finalizer: null,
+    };
+  };
+  /** An error that leaves an async function arrives through its promise, where nothing of the runtime sees it */
+  const measureLeavingErrors = (node: any): void => {
+    const { body } = node;
+    if (body.type === 'BlockStatement' && !fitsBlock(body)) return;
+    const error = newPart();
+    const leaves = block(measureError(error), { type: 'ThrowStatement', argument: error });
+    node.body = block({
+      type: 'TryStatement',
+      block: body.type === 'BlockStatement' ? body : block(answer(body)),
+      handler: { type: 'CatchClause', param: error, body: leaves },
+      finalizer: null,
+    });
+    node.expression = false;
+  };
+  /** (A setter has one parameter, and no other: an arrow function in it takes the pattern) */
+  const inSetter = ({ kind, value: setter }: any): void => {
+    if (kind !== 'set' || setter.params.length < 2) return;
+    const [first] = setter.params;
+    const part = newPart();
+    const inner = callOf(arrow(setter.params, setter.body), [part]);
+    setter.params = [first.type === 'AssignmentPattern' ? { ...first, left: part } : part];
+    setter.body = block(statement(inner));
+  };
+  const inLoopHead = (node: any): void => {
+    const declared = node.left.type === 'VariableDeclaration';
+    const pattern = declared ? node.left.declarations[0].id : node.left;
+    const shape = shapeOf(pattern);
+    if (!shape) return;
+    const part = newPart();
+    const given = from(part, shape);
+    const { kind } = node.left;
+    const first = declared
+      ? declaration(kind, pattern, given)
+      : statement({ type: 'AssignmentExpression', operator: '=', left: pattern, right: given });
+    node.left = declaration('const', part);
+    node.body = block(first, node.body);
+    // What is looped over cannot read what the head declares
+    if (!declared || kind === 'var') return;
+    const names = new Set(namesOf(pattern).map(({ name }) => name));
+    let reads = false;
+    eachNode(node.right, (inner) => (reads ||= inner.type === 'Identifier' && names.has(inner.name)));
+    if (!reads || waits(node.right)) return;
+    const hidden = [...names].map((name) => declaration('let', identifier(name)));
+    node.right = callOf(arrow([], block(answer(node.right), ...hidden)), []);
+  };
+  const asText = (node: any): any => (isNoBigInt(node) ? node : call('__ag_asText', node));
+  const asTextKey = (node: any): void => {
+    if (bigInts && node.computed) node.key = asText(node.key);
+  };
+  const measureResult = (node: any): void => passThrough('__ag_made', node);
+  /** The members `exec` of the calls whose match is measured. (One in the middle of `a?.exec(b).c` cannot be) */
+  const measuredCalls = new Set<any>();
+  const inCall = (node: any, place: any): void => {
+    const { callee } = node;
+    if (!patterns || callee?.type !== 'MemberExpression' || callee.computed || callee.property.name !== 'exec') return;
+    measuredCalls.add(callee);
+    passThrough('__ag_matched', place);
+  };
+
+  walk.ancestor(program, {
+    ObjectExpression: (node: any) => {
+      for (const member of node.properties) {
+        if (member.type === 'SpreadElement') member.argument = call('__ag_members', member.argument);
+        else {
+          asTextKey(member);
+          inSetter(member);
+        }
+      }
+    },
+    MethodDefinition: (node: any) => {
+      asTextKey(node);
+      inSetter(node);
+    },
+    PropertyDefinition: asTextKey,
+    ArrowFunctionExpression: inFunction,
+    FunctionExpression: inFunction,
+    FunctionDeclaration: inFunction,
+    ForOfStatement: inLoopHead,
+    ForInStatement: inLoopHead,
+    CatchClause: (node: any) => {
+      const pattern = node.param;
+      const shape = pattern && shapeOf(pattern);
+      if (pattern?.type !== 'Identifier') {
+        node.param = newPart();
+        if (pattern)
+          node.body = block(declaration('let', pattern, shape ? from(node.param, shape) : node.param), node.body);
+      }
+      node.body.body.unshift(measureError(node.param));
+    },
+    VariableDeclarator: (node: any) => {
+      // (Without a value it is the head of a loop)
+      const shape = node.init && shapeOf(node.id);
+      if (shape) node.init = from(node.init, shape);
+    },
+    AssignmentExpression: (node: any, _state: unknown, ancestors: any[]) => {
+      if (node.operator === '=' && /Pattern$/.test(node.left.type)) {
+        const shape = shapeOf(node.left);
+        if (!shape) return;
+        node.right = from(node.right, shape);
+        if (ancestors.at(-2).type !== 'ExpressionStatement') passThrough('__ag_source', node);
+      } else if (bigInts && BIGINT_OPERATORS.has(node.operator.slice(0, -1)) && !isNoBigInt(node.right)) {
+        measureResult(node);
+      }
+    },
+    CallExpression: (node: any, _state: unknown, ancestors: any[]) => {
+      if (bigInts && node.callee.name === '__safe_concat' && !node.arguments.some(isNoBigInt)) measureResult(node);
+      if (!ancestors.some(({ type }) => type === 'ChainExpression')) inCall(node, node);
+    },
+    ChainExpression: (node: any) => inCall(node.expression, node),
+    ...(bigInts && {
+      BinaryExpression: (node: any) => {
+        if (BIGINT_OPERATORS.has(node.operator) && !isNoBigInt(node.left) && !isNoBigInt(node.right)) {
+          measureResult(node);
+        }
+      },
+      UnaryExpression: (node: any) => {
+        if ((node.operator === '-' || node.operator === '~') && !isNoBigInt(node.argument)) measureResult(node);
+      },
+      // (`x++` answers with the value before, which is as large)
+      UpdateExpression: measureResult,
+    }),
+  } as walk.AncestorVisitors<unknown>);
+
+  const byName = bigInts ? EXEC_OR_CONSTRUCTOR : EXEC_BY_NAME;
+  const keys: any[] = [];
+  const key = (node: any): void => {
+    const { computed, key: ofProperty, property = ofProperty } = node;
+    const name = property.type === 'Literal' ? property.value : computed ? undefined : property.name;
+    if (typeof name === 'string') reads ||= byName.test(name) && !measuredCalls.has(node);
+    else if (computed && property.type !== 'Literal' && !NUMERIC_OPERATORS.has(property.operator)) keys.push(node);
+  };
+  if (patterns) {
+    walk.full(program, (node: any) => {
+      if (node.type === 'MemberExpression') key(node);
+      else if (node.type === 'ObjectPattern') {
+        for (const property of node.properties) if (property.type === 'Property') key(property);
+      }
+    });
+    for (const node of keys) {
+      const place = node.type === 'MemberExpression' ? 'property' : 'key';
+      // (The parameters of the functions a `+=` was compiled to: what it reads becomes a text)
+      const { name, callee } = node[place];
+      if (/^__ag_/.test(name ?? '') || NAMES_A_KEY.test(callee?.name ?? '')) continue;
+      node[place] = call('__ag_named', node[place]);
+    }
+  }
+  const start = patterns && reads ? [statement(call('__ag_measureExec'))] : [];
+
+  if (used.size === 0) return;
+  program.body.unshift(
+    {
+      type: 'VariableDeclaration',
+      kind: 'const',
+      declarations: [...used].map((name) => ({
+        type: 'VariableDeclarator',
+        id: identifier(name),
+        init: identifier(RUNTIME[name]),
+      })),
+    },
+    ...start,
+  );
+}

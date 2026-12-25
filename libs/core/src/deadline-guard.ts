@@ -31,6 +31,11 @@
  * written and never the injected helper. `__ag_tick` is a constant of the program, and a script that
  * declares the name itself does not run (see ./runtime-names).
  *
+ * With a memory limit the check is told what the values take that the pass it stands for makes by its
+ * syntax (`__ag_tick(148)`, see ./handed-over), and hands the sum to the realm's accounting. A branch
+ * or a `catch` that makes something only notes it (`__ag_costs.spent += 148`), and the next check pays:
+ * so they are no place where a deadline ends a script, and run at a full stack as they do without a limit.
+ *
  * What this does not bound: built-in calls that do all their work natively, one or several with no
  * function entry or loop iteration between them (the memory limits bound those), and a script run
  * with `transform: false`.
@@ -41,12 +46,17 @@
 import * as walk from 'acorn-walk';
 import type * as acorn from 'acorn';
 import { readStatementMarker } from '@enclave-vm/ast';
+import { FREE_MEMBERS, FixedCosts, PRICES, eachNode, namesOf, readsOfArguments, variablesOf } from './handed-over';
 
 /** Name of the injected local that holds the realm's tick function. */
 export const TICK_FN = '__ag_tick';
 
 /** Name of the tick function an adapter defines in the sandbox realm. */
 export const REALM_TICK_FN = '__safe_tick';
+
+/** Name of the injected local, and of the global of the realm, whose `spent` the checks look at (see ./handed-over). */
+const COSTS = '__ag_costs';
+const REALM_COSTS = '__safe_costs';
 
 /**
  * How many ticks pass between two readings of the clock. A reading costs far more than the counter
@@ -73,6 +83,9 @@ export const TICKS_AFTER_END = 1024;
 /** What a deadline check throws once the execution it belongs to has ended. */
 export const EXECUTION_ENDED_MESSAGE = 'Script execution has ended';
 
+/** What the passes made by their syntax is handed to the accounting in amounts of this many bytes. */
+const COST_BATCH = 4096;
+
 /** What the adapter holds of the checks of one execution */
 export interface RealmDeadlineChecks {
   /**
@@ -82,6 +95,12 @@ export interface RealmDeadlineChecks {
    * deadline.
    */
   end(): void;
+  /**
+   * Called with the accounting before the script starts: from here on the checks hand it what the
+   * passes cost (see ./handed-over), in batches. It answers a sum that is too large with a call of the
+   * check, `__safe_tick(Infinity, refusal)`: every check throws the refusal then.
+   */
+  payTo(hand: (bytes: number) => void): void;
   /**
    * Called right before a script that is started without the `timeout` of `vm`. Until its first
    * `await` these checks stand in for it: the time counts from here, as it does for `vm`, and the
@@ -117,20 +136,62 @@ export interface DeadlineGuardResult {
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- acorn does not export per-node types */
 
-function tickStatement(): any {
+/** `cost` is the argument of the call, if it has one. */
+function tickStatement(cost?: any): any {
   return {
     type: 'ExpressionStatement',
     expression: {
       type: 'CallExpression',
       callee: { type: 'Identifier', name: TICK_FN },
-      arguments: [],
+      arguments: cost === undefined ? [] : [cost],
       optional: false,
     },
   };
 }
 
+/** `__ag_costs.spent += bytes`: the next check pays it. No call, so that it runs at a full stack too, in a `catch`. */
+function spend(bytes: number): any {
+  return {
+    type: 'AssignmentExpression',
+    operator: '+=',
+    left: {
+      type: 'MemberExpression',
+      object: { type: 'Identifier', name: COSTS },
+      property: { type: 'Identifier', name: 'spent' },
+      computed: false,
+      optional: false,
+    },
+    right: { type: 'Literal', value: bytes, raw: String(bytes) },
+  };
+}
+
+/** An expression for `bytes`, and for the slots of each list of arguments in `lists`; none for nothing. */
+function costOf(bytes: number, lists: readonly string[] = []): any {
+  if (bytes === 0 && lists.length === 0) return undefined;
+  return lists.reduce<any>(
+    (sum, name) => ({
+      type: 'BinaryExpression',
+      operator: '+',
+      left: sum,
+      right: {
+        type: 'BinaryExpression',
+        operator: '*',
+        left: { type: 'Literal', value: 8, raw: '8' },
+        right: {
+          type: 'MemberExpression',
+          object: { type: 'Identifier', name },
+          property: { type: 'Identifier', name: 'length' },
+          computed: false,
+          optional: false,
+        },
+      },
+    }),
+    { type: 'Literal', value: bytes, raw: String(bytes) },
+  );
+}
+
 /** Insert the check into a block, after any directive prologue (`'use strict'`). */
-function prependToBlock(block: any): void {
+function prependToBlock(block: any, cost?: any): void {
   let index = 0;
   while (
     index < block.body.length &&
@@ -139,15 +200,68 @@ function prependToBlock(block: any): void {
   ) {
     index++;
   }
-  block.body.splice(index, 0, tickStatement());
+  block.body.splice(index, 0, tickStatement(cost));
 }
 
-/** `expression` preceded by the check: `(__ag_tick(), expression)`. */
-function tickBefore(expression: any): any {
+/** `(first, expression)`; without `first` the check: `(__ag_tick(), expression)`. */
+function precede(expression: any, first: any = tickStatement().expression): any {
+  return { type: 'SequenceExpression', expressions: [first, expression] };
+}
+
+/** The value of a field of a class, or of a parameter. A function gets its name from it where it is written directly in it. */
+function namedByField({ key, value, computed }: any): any {
+  if (!value)
+    return {
+      type: 'UnaryExpression',
+      operator: 'void',
+      prefix: true,
+      argument: { type: 'Literal', value: 0, raw: '0' },
+    };
+  if (computed || !/^(Arrow)?Function|^Class/.test(value.type)) return value;
+  const name =
+    key.type === 'PrivateIdentifier' ? { type: 'Literal', value: `#${key.name}`, raw: `'#${key.name}'` } : key;
   return {
-    type: 'SequenceExpression',
-    expressions: [tickStatement().expression, expression],
+    type: 'MemberExpression',
+    object: {
+      type: 'ObjectExpression',
+      properties: [
+        { type: 'Property', key: name, value, kind: 'init', computed: false, method: false, shorthand: false },
+      ],
+    },
+    property: name,
+    computed: name.type === 'Literal',
+    optional: false,
   };
+}
+
+/**
+ * Whether the value of a field is a function or a class that gets its name from a computed key. Nothing can stand
+ * before it then: it only has the name where it is written directly, and the key is evaluated once for all objects.
+ */
+function isNamedByKey({ value, computed }: any): boolean {
+  return computed && !!value && !value.id && /^(Arrow)?Function|^Class/.test(value.type);
+}
+
+/** `#name;` in a class: a field that no code sees. */
+function privateField(name: string): any {
+  return {
+    type: 'PropertyDefinition',
+    static: false,
+    computed: false,
+    key: { type: 'PrivateIdentifier', name },
+    value: null,
+  };
+}
+
+/** A private name the program has not: one of the class itself, or of a class around it that a method reads. */
+function unusedPrivateName(program: any): string {
+  const used = new Set<string>();
+  eachNode(program, (node) => {
+    if (node.type === 'PrivateIdentifier') used.add(node.name);
+  });
+  let name = COSTS;
+  while (used.has(name)) name += '_';
+  return name;
 }
 
 /**
@@ -159,7 +273,11 @@ function guardParameter(pattern: any): void {
   if (!pattern || typeof pattern !== 'object') return;
   switch (pattern.type) {
     case 'AssignmentPattern':
-      pattern.right = tickBefore(pattern.right);
+      // (A function that is written there runs later, and has a check of its own)
+      if (!/^(Arrow)?Function/.test(pattern.right.type)) {
+        const { left, right } = pattern;
+        pattern.right = precede(namedByField({ key: left, value: right, computed: left.type !== 'Identifier' }));
+      }
       guardParameter(pattern.left);
       break;
     case 'ObjectPattern':
@@ -168,7 +286,7 @@ function guardParameter(pattern: any): void {
           guardParameter(property.argument);
         } else {
           if (property.computed) {
-            property.key = tickBefore(property.key);
+            property.key = precede(property.key);
           }
           guardParameter(property.value);
         }
@@ -185,28 +303,46 @@ function guardParameter(pattern: any): void {
   }
 }
 
-function guardFunction(node: any): boolean {
+/** What a call of the function makes by its syntax, and by the lists of arguments it asks for. */
+function costOfCall(node: any, costs: FixedCosts): any {
+  const rest = node.params.at(-1);
+  const lists: string[] = [];
+  if (rest?.type === 'RestElement' && rest.argument.type === 'Identifier') lists.push(rest.argument.name);
+  if (node.type !== 'ArrowFunctionExpression' && readsOfArguments([node.body]).length > 0) lists.push('arguments');
+  // (What starts a generator, and a parameter that reads `arguments`, pays before the body: see ./handed-over.transform)
+  const started = node.async && !node.generator ? PRICES.made + variablesOf(node) * PRICES.variable : 0;
+  return costOf(costs.of(...node.params, node.body) + started + PRICES.list * lists.length, lists);
+}
+
+/** What one pass of a loop makes by its syntax: what runs once, before the first, is not part of it. */
+function costOfPass(node: any, costs: FixedCosts): any {
+  const head = node.init?.type === 'VariableDeclaration' && node.init.kind !== 'var' ? node.init.declarations : [];
+  const variables = costs.variables(head.flatMap(({ id }: any) => namesOf(id)));
+  return costOf(variables + costs.of(node.test, node.update, node.right ? node.left : null, node.body));
+}
+
+function guardFunction(node: any, cost?: any): boolean {
   if (!node.body) return false;
   for (const parameter of node.params ?? []) guardParameter(parameter);
   if (node.body.type === 'BlockStatement') {
-    prependToBlock(node.body);
+    prependToBlock(node.body, cost);
     return true;
   }
   // Arrow function with an expression body: `x => expr` becomes `x => { __ag_tick(); return expr; }`.
   node.body = {
     type: 'BlockStatement',
-    body: [tickStatement(), { type: 'ReturnStatement', argument: node.body }],
+    body: [tickStatement(cost), { type: 'ReturnStatement', argument: node.body }],
   };
   node.expression = false;
   return true;
 }
 
-function guardLoop(node: any): boolean {
+function guardLoop(node: any, cost?: any): boolean {
   if (!node.body) return false;
   if (node.body.type === 'BlockStatement') {
-    node.body.body.unshift(tickStatement());
+    node.body.body.unshift(tickStatement(cost));
   } else {
-    node.body = { type: 'BlockStatement', body: [tickStatement(), node.body] };
+    node.body = { type: 'BlockStatement', body: [tickStatement(cost), node.body] };
   }
   return true;
 }
@@ -215,8 +351,10 @@ function guardLoop(node: any): boolean {
  * Source of the statement that captures the realm's tick function. `typeof` on an undeclared global
  * does not throw, so this also runs where no adapter defined it.
  */
-function helperSource(): string {
-  return `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
+function helperSource(withCosts: boolean): string {
+  const tick = `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
+  if (!withCosts) return tick;
+  return `${tick} const ${COSTS} = (typeof ${REALM_COSTS} === 'object') ? ${REALM_COSTS} : { spent: 0 };`;
 }
 
 /**
@@ -227,9 +365,14 @@ function helperSource(): string {
  *
  * @param ast Program AST to transform
  * @param parse Acorn parse function, used to build the injected helper statement
+ * @param withCosts Whether each check is told what the pass it stands for makes (see ./handed-over)
  * @returns Number of bodies guarded
  */
-export function injectDeadlineChecks(ast: acorn.Node, parse: (source: string) => acorn.Node): DeadlineGuardResult {
+export function injectDeadlineChecks(
+  ast: acorn.Node,
+  parse: (source: string) => acorn.Node,
+  withCosts = false,
+): DeadlineGuardResult {
   const program = ast as unknown as { type?: string; body?: unknown[] };
   if (program.type !== 'Program' || !Array.isArray(program.body)) {
     throw new Error('injectDeadlineChecks requires a Program AST node to inject its runtime helper');
@@ -240,19 +383,45 @@ export function injectDeadlineChecks(ast: acorn.Node, parse: (source: string) =>
     if (guarded) guardedCount++;
   };
 
+  const costs = withCosts
+    ? new FixedCosts(ast, {
+        statement: (bytes) => ({ type: 'ExpressionStatement', expression: spend(bytes) }),
+        before: (expression, bytes) => precede(expression, spend(bytes)),
+      })
+    : undefined;
+  // (The walk is from the inside out: the functions and loops inside of a body have their checks when it is measured)
+  const onFunction = (node: any): void => count(guardFunction(node, costs && costOfCall(node, costs)));
+  const onLoop = (node: any): void => count(guardLoop(node, costs && costOfPass(node, costs)));
   walk.simple(ast, {
-    ArrowFunctionExpression: (node: any) => count(guardFunction(node)),
-    FunctionExpression: (node: any) => count(guardFunction(node)),
-    FunctionDeclaration: (node: any) => count(guardFunction(node)),
-    ForStatement: (node: any) => count(guardLoop(node)),
-    ForInStatement: (node: any) => count(guardLoop(node)),
-    ForOfStatement: (node: any) => count(guardLoop(node)),
-    WhileStatement: (node: any) => count(guardLoop(node)),
-    DoWhileStatement: (node: any) => count(guardLoop(node)),
+    ArrowFunctionExpression: onFunction,
+    FunctionExpression: onFunction,
+    FunctionDeclaration: onFunction,
+    ForStatement: onLoop,
+    ForInStatement: onLoop,
+    ForOfStatement: onLoop,
+    WhileStatement: onLoop,
+    DoWhileStatement: onLoop,
+    ClassBody: ({ body }: any) => {
+      if (!costs) return;
+      // What a field holds is made for each object of the class, which has room for some. The first pays for the rest
+      const fields = body.filter((node: any) => node.type === 'PropertyDefinition' && !node.static);
+      const paying = fields.filter((field: any) => !isNamedByKey(field));
+      const others = fields.filter(isNamedByKey).map(({ value }: any) => value);
+      let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(...others);
+      if (bytes > 0 && paying.length === 0) {
+        paying.push(privateField(unusedPrivateName(ast)));
+        body.push(paying[0]);
+      }
+      for (const field of paying) {
+        bytes += costs.of(field.value);
+        if (bytes > 0) field.value = precede(namedByField(field), spend(bytes));
+        bytes = 0;
+      }
+    },
   });
 
   if (guardedCount > 0) {
-    const helper = parse(helperSource()) as unknown as { body: unknown[] };
+    const helper = parse(helperSource(withCosts)) as unknown as { body: unknown[] };
     program.body.unshift(...helper.body);
   }
 
@@ -299,30 +468,65 @@ export function realmTickSource(timeoutMs: number): string {
   // checks to settle in.
   var ended = false;
   var graceLeft = ${TICKS_AFTER_END};
+  var hand = null;
+  // What the script made by its syntax since it paid the last time
+  // (Not \`{ __proto__: null }\`: the engine keeps such an object as a dictionary, and every check reads this one)
+  var costs = { spent: 0 };
+  Object.setPrototypeOf(costs, null);
+  Object.seal(costs);
   var message = 'Script execution timed out after ' + timeoutMs + 'ms';
-  Object.defineProperty(globalThis, ${JSON.stringify(REALM_TICK_FN)}, {
-    value: function () {
-      if (!expired) {
-        if (ended) {
-          if (graceLeft-- > 0) return;
-        } else {
-          if (++count < distance && !readNext) return;
-          count = 0;
-          readNext = false;
-          var reading = now();
-          if (reading < deadline) {
-            if (starting) {
-              if (reading - lastReading > 1) distance = 1;
-              else if (distance < ${MAX_TICKS_PER_CLOCK_CHECK_AT_START}) distance *= 2;
-              lastReading = reading;
-            }
-            return;
+  function pay(refusal) {
+    if (refusal !== undefined) {
+      // From here on every check refuses, also that of a pass that makes nothing
+      expired = true;
+      message = refusal;
+      return;
+    }
+    var bytes = costs.spent;
+    costs.spent = 0;
+    if (hand === null) return;
+    try {
+      hand(bytes);
+    } catch (error) {
+      // (At a full stack it can be the call that failed: the next check pays)
+      costs.spent += bytes;
+      throw error;
+    }
+  }
+  function check() {
+    if (!expired) {
+      if (ended) {
+        if (graceLeft-- > 0) return;
+      } else {
+        count = 0;
+        readNext = false;
+        var reading = now();
+        if (reading < deadline) {
+          if (starting) {
+            if (reading - lastReading > 1) distance = 1;
+            else if (distance < ${MAX_TICKS_PER_CLOCK_CHECK_AT_START}) distance *= 2;
+            lastReading = reading;
           }
+          return;
         }
-        expired = true;
       }
-      throw message;
+      expired = true;
+    }
+    throw message;
+  }
+  Object.defineProperty(globalThis, ${JSON.stringify(REALM_TICK_FN)}, {
+    // (Small, so that the engine can put it into the function that calls it)
+    value: function (cost, refusal) {
+      if (cost > 0) costs.spent += cost;
+      if (costs.spent >= ${COST_BATCH}) pay(refusal);
+      if (expired || ended || readNext || ++count >= distance) check();
     },
+    writable: false,
+    configurable: false,
+    enumerable: false
+  });
+  Object.defineProperty(globalThis, ${JSON.stringify(REALM_COSTS)}, {
+    value: costs,
     writable: false,
     configurable: false,
     enumerable: false
@@ -334,6 +538,9 @@ export function realmTickSource(timeoutMs: number): string {
         ended = true;
         message = ${JSON.stringify(EXECUTION_ENDED_MESSAGE)};
       }
+    },
+    payTo: function (accounting) {
+      hand = accounting;
     },
     scriptStarts: function () {
       starting = true;
