@@ -1,0 +1,289 @@
+import { Enclave } from '../enclave';
+import type { CreateEnclaveOptions } from '../types';
+
+jest.setTimeout(60000);
+
+const VMS: Array<[string, CreateEnclaveOptions]> = [
+  ['double VM', {}],
+  ['single VM', { doubleVm: { enabled: false } }],
+];
+
+/** Programs whose copies, objects and functions are counted: each answers what the engine answers for the same text */
+const PROGRAMS: Array<[string, string]> = [
+  [
+    'rest elements in every place',
+    `const iter = () => [1, 2, 3].values(); const out = [];
+     const f = ([a, ...rest], { b, ...others } = { b: 2, c: 3 }, [[c, ...inner]] = [[4, 5]]) => [a, rest, b, others, c, inner];
+     out.push(f([1, 2, 3]), f(iter(), { b: 9 }), f('xyz'), f.length);
+     for (const [k, ...v] of [[1, 2, 3], new Set([4, 5])]) { out.push(k, v); }
+     for (const { p, ...q } of [{ p: 1, q: 2 }]) out.push(p, q);
+     try { throw [7, 8, 9]; } catch ([a, ...rest]) { out.push(a, rest); }
+     let x, y; const value = ([x, ...y] = [1, 2]); out.push(x, y, value); let z = {}; ({ x, ...z.w } = { x: 5, v: 6 }); out.push(x, z);
+     [{ x, ...y }] = [{ x: 1, t: 2 }]; out.push(x, y); const { m: [n, ...o], ...rem } = { m: 'ab', r: 1 }; out.push(n, o, rem);
+     return out;`,
+  ],
+  [
+    'rest elements in patterns in patterns',
+    `const out = []; const q = { list: [] }; const row = () => ({ id: 1, tags: ['a', 'b', 'c'], more: { x: 1, y: 2 }, z: 3 });
+     const { id, tags: [first, ...tags], more: { x = 0, ...others }, none: [head = id, ...tail] = [], ...left } = row(); out.push([id, first, tags, x, others, head, tail, left]);
+     const f = function ({ tags: [t, ...ts], id: n = t }, [u, ...us] = ts, last = us.length, ...all) { return [t, ts, n, u, us, last, all, arguments.length]; }; out.push(f(row()), f({ tags: 'xy' }, undefined, undefined, 4, 5), f.length);
+     const g = async ([a, [b, ...bs] = [a]], { ['t' + 'ags']: [c, ...cs], ...rest }) => { await null; return [a, b, bs, c, cs, rest]; }; out.push(await g([1], row()), await g([1, 'de'], row()));
+     for (const { tags: [t, ...ts], ...r } of [row(), row()]) { const t2 = t; { let r = 1; ts.push(r); } if (out.length > 8) { continue; } out.push([t2, ts, r]); }
+     for ([q.a, { x: q.x, ...q.more }, ...q.list[0]] of []) { out.push('never'); } for ([q.a, { x: q.x, ...q.more }, ...q.rest] of [[1, { x: 2, y: 3 }, 4, 5]]) { out.push({ ...q }); }
+     let a, b, c; const assign = () => [a, { b, ...c } = { b: a }, ...q.list] = [7, undefined, 8, 9]; out.push(assign(), a, b, c, q.list); const swap = [1, 2, 3]; [swap[2], ...q.list] = swap; out.push(swap, q.list);
+     const o = { set s([h, ...t]) { this.kept = [h, t]; }, m({ k, ...r }, ...z) { return [k, r, z]; } }; o.s = [1, 2, 3]; out.push(o.kept, o.m({ k: 1, l: 2 }, 3)); try { throw { list: [1, 2, 3], code: 5 }; } catch ({ list: [h, ...t], ...e }) { out.push([h, t, e]); }
+     return out;`,
+  ],
+  [
+    'defaults and keys that use or change what is around a pattern with a rest element',
+    `const out = []; let s = { a: [undefined, 2], b: 3 }; const { a: [p = (s = { b: 99 }), ...q], b } = s; out.push(p, q, b);
+     let x, y = 1, z; [[z = y, ...x], y] = [[undefined], 5]; out.push(x, y, z); const { k, [k]: [v, ...vs], ...others } = { k: 'm', m: [1, 2, 3], n: 4 }; out.push(k, v, vs, others);
+     const { list: [f = () => 1, g = class {}, ...none] } = { list: [] }; out.push(f.name, g.name, none); const name = ([a, ...r], h = () => 1) => h.name; out.push(name([]));
+     let held; class Tree { constructor(n) { this.n = n; this.next = n > 0 ? new Tree(n - 1) : null; } all = ([held, ...this.rest] = [1, 2, 3]); }
+     const tree = new Tree(3); out.push(tree.all, tree.next.next.rest); const down = (n, m = ([held, ...s.rest] = [n, n > 0 ? down(n - 1) : 0])) => m; out.push(down(3));
+     const early = (run) => { try { return run(); } catch (error) { return error.name; } }; out.push(early(() => { const [a, ...r] = [r]; return a; }), early(() => { for (const [a, ...r] of [a]) { return r; } }), early(() => { const { a, ...r } = r; return a; }));
+     return out;`,
+  ],
+  [
+    'a source that is read by a pattern with a rest element',
+    `const log = []; const list = (name, items) => ({ [Object.getOwnPropertySymbols(Object.getPrototypeOf([])).find((s) => s.description === 'Symbol.iterator')]() { return { next() { log.push(name); return { done: items.length === 0, value: items.shift() }; }, return() { log.push(name + ' ends'); return {}; } }; } });
+     const source = { get b() { log.push('b'); return list('list', [1, 2, 3]); }, get a() { log.push('a'); return { get c() { log.push('c'); return 4; }, d: 5 }; }, e: 6 };
+     const { a: { c, ...inner }, b: [first = log.push('default'), ...items], ...left } = source; const [[one, ...ones], two] = list('outer', [list('inner', [7, 8]), 9, 10]);
+     return [c, inner, first, items, left, one, ones, two, log.join()];`,
+  ],
+  [
+    'errors of patterns',
+    `const messages = []; for (const f of [() => { const [a, ...b] = null; }, () => (([a, ...b]) => b)(5), () => (({ a, ...b }) => b)(null)]) {
+       try { f(); messages.push('none'); } catch (error) { messages.push(error.name); } } return messages;`,
+  ],
+  [
+    'a spread of anything into an object',
+    `const get = { get a() { return 1; }, b: 2 }; return [{ ...null, ...undefined, ...5, ...'ab', ...[7], ...get, c: 3 }, { b: 1, ...{ b: 2 } }];`,
+  ],
+  [
+    'generators',
+    `function* g(a, b = 2, ...c) { 'use ' + 'x'; const got = yield [a, b, c]; yield got; return arguments.length; }
+     const it = g(1, undefined, 3, 4); const h = function* named(...{ length }) { yield length; }; class K { *m(x) { yield* g(x); } }
+     return [g.length, g.name, it.next().value, it.next('in').value, it.next(), [...h(1, 2)], h.name, [...new K().m(9)].length];`,
+  ],
+  [
+    'iterators that are not read to their end',
+    `const log = []; function* g(name, last) { try { yield [1, 2]; yield [3]; yield [4]; } finally { log.push(name); if (last) { throw new Error(last); } } }
+     const attempt = (run) => { try { run(); } catch (error) { log.push(error.message); } }; attempt(() => { for (const x of g('break')) { break; } }); attempt(() => { for (const [x, ...r] of g('throw')) { throw new Error('t'); } });
+     attempt(() => { const [x] = g('pattern'); }); attempt(() => { const [x, ...r] = g('rest'); log.push(r.length); }); attempt(() => { (([[x, ...r]]) => log.push(r))(g('parameter')); }); attempt(() => { const [[x, ...r], ...s] = g('both'); log.push(r, s); });
+     attempt(() => { let q = {}; [[...q.r]] = g('assignment'); log.push(q); }); attempt(() => { for (const x of g('a', 'b')) { break; } }); attempt(() => { const [[x, ...r]] = g('c', 'd'); }); attempt(() => { Array.from(g('from'), () => { throw new Error('e'); }); }); try { (([a, [b, ...c]]) => c)([1, 5]); } catch (error) { log.push(error.name); }
+     return log.map(String);`,
+  ],
+  [
+    'names of functions',
+    `let a; a ??= () => 1; let b = null; b ||= function () {}; let c = 1; c &&= class {}; class F { f = () => 1; ['g'] = 2; #p = () => 3; p() { return this.#p.name; } }
+     const o = { k: () => 1 }; return [a.name, b.name, c.name, new F().f.name, new F().p(), o.k.name];`,
+  ],
+  [
+    'the order of evaluation',
+    `const log = []; const l = (x) => { log.push(x); return x; }; const o = { [l('k')]: l(1), ...(l('s') && { t: 1 }), [l('m')]: l(2) };
+     l(0) || l('or'); l(1) ? l('yes') : l('no'); switch (l(2)) { case l(1): l('one'); case l(2): l('two'); default: l('rest'); }
+     label: for (const x of [1, 2, 3]) { for (const y of [1, 2]) { if (y === 2) continue label; if (x === 3) break label; log.push(x * 10 + y); } }
+     const early = (x) => { if (x) return hoisted(); const later = { x }; function hoisted() { return 'h'; } return [later, hoisted()]; };
+     return [log.join(), Object.keys(o).join(), early(1), early(0)];`,
+  ],
+  [
+    'operators on BigInts',
+    `let a = 7n; const o = { v: 9n }; let i = 5n; const before = i++; ++i; a -= 2n; o.v %= 5n; const list = [8n]; list[0] /= 3n; let n = 5; n -= 2; n++;
+     const made = [new Array(5n)[0], new Array(3n, 4n).length, new Set([6n]).has(6n), new Map([[7n, 8n]]).get(7n), new (class { constructor(v) { this.v = v; } })(9n).v].map((v) => typeof v + v).join();
+     return [made, new String(5n).length, a, o.v, before, i, list[0], -a, ~a, 6n & 3n, 6n | 3n, 6n ^ 3n, 7n / 2n, 2n + 3n, n, -n, 7 % 4, 7 - 2, typeof (1n - 1n), 'x' + 1n].map(String).join();`,
+  ],
+  [
+    'exec and the methods that take a pattern',
+    `const re = /(a)(b)?/g; const first = re.exec('xab'); const { exec } = re; re.lastIndex = 0; const second = exec.call(re, 'xa'); const name = 'ex' + 'ec'; re.lastIndex = 0;
+     const third = re[name]('ab'); return [first.index, first[1], re.lastIndex, second.index, second[2] ?? 'none', third[0], 'abab'.replace(/b/g, 'c'), 'abab'.match(/a/g), 'a-b'.split(/-/),
+       [...'abab'.matchAll(/a(b)/g)].map((m) => m[1]), /b/.test('ab'), { exec: 1, then: 2 }[name]];`,
+  ],
+  [
+    'promises',
+    `const p = (async () => 1)(); const thenable = { then(resolve) { resolve(5); } };
+     return [await p.then((x) => x + 1), await p.then(), await (async () => { throw new Error('no'); })().catch((e) => e.message), await p.finally(() => 3), await thenable, p.then.name, p.then.length];`,
+  ],
+  [
+    'keys of every type',
+    `const o = {}; const m = Object.create(null); const words = ['then', 'exec', 'catch', 'then']; for (const w of words) { m[w] = (m[w] || 0) + 1; o[w] = (o[w] ?? 0) + 1; }
+     const key = { toString() { return 'k'; } }; o[key] = 1; o[1.5] = 2; o[-1] = 3; const l = [1, 2]; const i = 1; const { [i]: second, [key]: none } = l;
+     const same = Object.getOwnPropertySymbols(Object.getPrototypeOf([]))[0]; return [{ ...m }, o, l[i], l['length'], second, none === undefined, typeof l[same], /x/.source];`,
+  ],
+];
+
+/** What a program does with the rows of a tool or a file, with the default options */
+const ORDINARY: Array<[string, string]> = [
+  [
+    'copies made in a loop',
+    `const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i, team: 't' + (i % 7), price: i % 13 }));
+     const all = rows.reduce((list, row) => [...list, row.id], []); const byId = rows.reduce((map, row) => ({ ...map, [row.id]: row.price }), {});
+     let state = { count: 0, items: [] }; for (const row of rows.slice(0, 300)) { state = { ...state, count: state.count + 1, items: [...state.items, row] }; }
+     return [all.length, Object.keys(byId).length, state.count, state.items.length];`,
+  ],
+  [
+    'groups, joins and sorted lists',
+    `const rows = Array.from({ length: 5000 }, (_, i) => ({ id: i, team: 't' + (i % 40), price: (i * 7919) % 1000, tags: ['a' + (i % 3), 'b' + (i % 5)] }));
+     const teams = Array.from({ length: 40 }, (_, i) => ({ key: 't' + i, name: 'Team ' + i }));
+     const groups = {}; for (const row of rows) { (groups[row.team] ??= []).push(row); }
+     const joined = rows.map((row) => ({ ...row, team: teams.find((team) => team.key === row.team).name }));
+     const totals = Object.entries(groups).map(([team, list]) => ({ team, total: list.reduce((sum, { price }) => sum + price, 0) }));
+     const top = totals.toSorted((a, b) => b.total - a.total || (a.team < b.team ? -1 : 1)).slice(0, 5);
+     const words = joined.slice(0, 500).map(({ id, team, tags: [first, ...others] }) => [id, team, first, others.join('+')].join(';')).join('\\n');
+     return [top, joined[41], words.length, words.split('\\n').map((line) => line.split(';')).length, new Set(rows.flatMap((row) => row.tags)).size];`,
+  ],
+  [
+    'texts and JSON',
+    `const pages = []; for (let page = 0; page < 50; page++) { pages.push(JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ page, i, ok: i % 2 === 0 })))); }
+     const all = pages.flatMap((text) => JSON.parse(text)); const copy = JSON.parse(JSON.stringify(all.filter((row) => row.ok)));
+     const text = Array.from({ length: 2000 }, (_, i) => 'word' + (i % 90)).join(' '); const counts = new Map();
+     for (const word of text.split(' ')) { counts.set(word, (counts.get(word) ?? 0) + 1); }
+     return [all.length, copy.length, [...counts].slice(0, 3), text.toUpperCase().replaceAll('WORD', 'w').length];`,
+  ],
+  [
+    'functions made for each item',
+    `const add = (a) => (b) => a + b; const compose = (...all) => (x) => all.reduce((value, f) => f(value), x);
+     let sum = 0; for (let i = 0; i < 9000; i++) { sum += compose(add(i), (x) => x * 2, (x) => x - 1)(1); }
+     const memo = {}; const fib = (n) => (n < 2 ? n : (memo[n] ??= fib(n - 1) + fib(n - 2)));
+     const wait = async (x) => x; const waited = []; for (let i = 0; i < 500; i++) { waited.push(await wait(i)); };
+     return [sum, fib(70), waited.length];`,
+  ],
+];
+
+/** Ways to go through a list, each with the names of its rows */
+const ITERATIONS: Array<[string, (list: string) => string]> = [
+  ['for...of', (list) => `const names = []; for (const row of ${list}) { names.push(row.name); } return names;`],
+  ['a spread', (list) => `return [...${list}].map((row) => row.name);`],
+  ['a spread into a call', (list) => `return ((...rows) => rows.map((row) => row.name))(...${list});`],
+  ['Array.from', (list) => `return Array.from(${list}, (row) => row.name);`],
+  ['a rest element', (list) => `const [first, ...rows] = ${list}; return [first.name, rows.map((row) => row.name)];`],
+  ['a parameter', (list) => `return (([first, ...rows]) => [first.name, rows.map((row) => row.name)])(${list});`],
+  ['a pattern', (list) => `const [first, { name }] = ${list}; return [first.name, name];`],
+  ['a Set', (list) => `return [...new Set(${list})].map((row) => row.name);`],
+  [
+    'entries',
+    (list) => `const all = []; for (const [i, row] of ${list}.entries()) { all.push(i, row.name); } return all;`,
+  ],
+  ['values', (list) => `return [...${list}.values()].map((row) => row.name);`],
+  ['its keys', (list) => `return [...${list}.keys()];`],
+  ['a method', (list) => `return ${list}.map((row) => row.name);`],
+];
+
+const frozen = <T>(value: T): T => {
+  const inside = value instanceof Map || value instanceof Set ? [...value.values()] : Object.values(value as object);
+  for (const item of inside) if (typeof item === 'object' && item !== null) frozen(item);
+  return Object.freeze(value);
+};
+
+const ofEngine = (code: string, globals: Record<string, unknown> = {}): Promise<unknown> =>
+  (
+    new Function(...Object.keys(globals), `return (async () => { ${code} })();`) as (
+      ...all: unknown[]
+    ) => Promise<unknown>
+  )(...Object.values(globals));
+
+describe('many steps', () => {
+  describe.each(VMS)('%s', (_vm, vm) => {
+    const run = async (code: string, options: CreateEnclaveOptions = {}) => {
+      const enclave = new Enclave({ ...vm, ...options });
+      try {
+        return await enclave.run(code);
+      } finally {
+        enclave.dispose();
+      }
+    };
+
+    it.each(PROGRAMS)('%s', async (_name, code) => {
+      const expected = JSON.stringify(await ofEngine(code));
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(code, { preset: 'permissive', validate: false, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(JSON.stringify(result.value)).toBe(expected);
+      }
+    });
+
+    it.each(ORDINARY)('with the default options: %s', async (_name, code) => {
+      const result = await run(code, { maxSanitizeProperties: 100000 });
+
+      expect(result.error?.message).toBeUndefined();
+      expect(JSON.stringify(result.value)).toBe(JSON.stringify(await ofEngine(code)));
+    });
+
+    it('goes through a Map, a Set and bytes of the host like through its own', async () => {
+      const ann = { id: 1 };
+      const globals = { people: new Map([['ann', ann]]), team: new Set([ann]), bytes: new Uint8Array([7, 8]) };
+
+      const result = await run(
+        `const seen = []; for (const [name, person] of people) { seen.push(name, person.id); } for (const person of team) { seen.push(person.id); }
+         const values = people.values(); const first = values.next(); const end = values.next();
+         return [seen, first.value === people.get('ann'), [...team][0] === first.value, first.done, end.done, [...bytes], bytes.entries().toArray(),
+           people.keys().map((key) => key.length).toArray(), new Map(people).size, Object.fromEntries(people).ann.id, Array.from(team.entries()).length];`,
+        { globals },
+      );
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toEqual([
+        ['ann', 1, 1],
+        true,
+        true,
+        false,
+        true,
+        [7, 8],
+        [
+          [0, 7],
+          [1, 8],
+        ],
+        [3],
+        1,
+        1,
+        1,
+      ]);
+    });
+
+    it.each(ITERATIONS)('goes through a frozen list of the host by %s', async (_way, code) => {
+      const rows = () => [{ name: 'ann' }, { name: 'bob', tags: ['x'] }];
+      const globals = {
+        shallow: Object.freeze(rows()),
+        deep: frozen(rows()),
+        teams: frozen(new Map([['a', rows()]])),
+      };
+      const scripts = ['shallow', 'deep', 'list'].map(code);
+      scripts[2] = `const list = teams.get('a'); ${scripts[2]}`;
+
+      for (const script of scripts) {
+        const expected = await ofEngine(script, globals);
+        for (const options of [{}, { memoryLimit: 0 }]) {
+          const result = await run(script, { ...options, globals });
+
+          expect([script, result.error?.message]).toEqual([script, undefined]);
+          expect(result.value).toEqual(expected);
+        }
+      }
+    });
+
+    it('goes through a frozen Map and a frozen Set of frozen objects', async () => {
+      const ann = { name: 'ann' };
+      const globals = { people: frozen(new Map([['a', ann]])), team: frozen(new Set([ann])) };
+      const code = `const names = []; for (const [key, person] of people) { names.push(key, person.name); } for (const person of team) { names.push(person.name); }
+        people.forEach((person) => names.push(person.name)); const [[key, ...others]] = people; const [first, ...none] = team;
+        return [names, key, others[0].name, first.name, none, [...people.values()][0].name, [...team.entries()][0][1].name, new Map(people).size, Array.from(team).length];`;
+
+      for (const options of [{}, { memoryLimit: 0 }]) {
+        const result = await run(code, { ...options, globals });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(await ofEngine(code, globals));
+      }
+    });
+
+    it('reads a method of a value of the host as the same function each time', async () => {
+      const result = await run('return [Math.max === Math.max, names.slice === names.slice, names.at(0)];', {
+        globals: { names: ['a'] },
+      });
+
+      expect(result.value).toEqual([true, true, 'a']);
+    });
+  });
+});
