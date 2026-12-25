@@ -11,12 +11,27 @@
  *   and execute arbitrary host code (e.g. `process.env`, command execution).
  */
 
+const ReflectGet = Reflect.get;
+
 /** Every error {@link createSafeError} made. Membership cannot be forged from sandbox code. */
 const safeErrors = new WeakSet<object>();
 
 /**
+ * A member of something that code of the host threw, for a message about it: a text or a number, read once. Undefined
+ * for a member of any other type, which is not converted, for one that throws when it is read, and for a primitive.
+ */
+export function thrownMember(thrown: unknown, member: 'name' | 'message' | 'code'): string | number | undefined {
+  try {
+    const value: unknown = ReflectGet(thrown as object, member);
+    return typeof value === 'string' || typeof value === 'number' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Whether `value` is an error made by {@link createSafeError}: frozen, without a prototype chain
- * or a stack, carrying only strings. Such an error is inert and may be handed to sandbox code as
+ * or a stack, carrying only strings (its code may be a number). Such an error is inert and may be handed to sandbox code as
  * it is.
  */
 export function isSafeError(value: unknown): boolean {
@@ -31,12 +46,12 @@ export function isSafeError(value: unknown): boolean {
  * @param name Error name
  * @param code Optional error code (a read-only own property)
  */
-export function createSafeError(message: string, name = 'Error', code?: string): Error {
+export function createSafeError(message: string, name = 'Error', code?: string | number): Error {
   const error = new Error(message);
   safeErrors.add(error);
   error.name = name;
 
-  if (typeof code === 'string') {
+  if (typeof code === 'string' || typeof code === 'number') {
     Object.defineProperty(error, 'code', {
       value: code,
       writable: false,

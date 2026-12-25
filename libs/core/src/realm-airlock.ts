@@ -34,6 +34,7 @@ import {
   isRegExpMatchMethod,
 } from './global-function-gate';
 import type { RealmAccounting } from './memory-tracker';
+import { isList } from './object-shell';
 import { createSafeError, isSafeError } from './safe-error';
 
 /** The sandbox realm's half of the membrane: what INNER_REALM_GUARD_SOURCE evaluates to */
@@ -77,7 +78,6 @@ const ReflectHas = Reflect.has;
 const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const ReflectApply = Reflect.apply;
-const ArrayIsArray = Array.isArray;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const HostString = String;
 
@@ -348,7 +348,7 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         return counterpart;
       }
     }
-    const kind = callable ? 'function' : ArrayIsArray(hostProxy) ? 'array' : 'object';
+    const kind = callable ? 'function' : isList(hostProxy) ? 'array' : 'object';
     const method: unknown = callable ? unwrapSecureProxy(hostProxy) : undefined;
 
     // What a script reads for a key. The refusals apply on every read path: a method the get
@@ -445,8 +445,13 @@ export function createRealmAirlock(realm: RealmMembrane): RealmAirlock {
         // the host object behind it, and passes no other receiver on to host code.
         const receiver = toHost(thisArg);
         if (receiver !== thisArg || !isReference(thisArg)) {
-          // Not in the block below: what it throws is an error of the realm already
-          const own = realmMethodFor(method, receiver, thisArg, hostProxy);
+          let own: ((...args: unknown[]) => unknown) | undefined;
+          try {
+            own = realmMethodFor(method, receiver, thisArg, hostProxy);
+          } catch (thrown) {
+            throw thrownToRealm(thrown);
+          }
+          // Not in a block: what it throws is an error of the realm already
           if (own !== undefined) return ReflectApply(own, undefined, passed);
         }
         try {
