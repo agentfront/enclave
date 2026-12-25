@@ -1049,9 +1049,9 @@ export class VmAdapter implements SandboxAdapter {
               // Pre-check: estimate size BEFORE allocation (2 bytes per char, UTF-16)
               var estimatedSize = saneSize(this.length * saneSize(+count) * 2);
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('String.repeat would exceed memory limit: ' +
-                  Math.round(estimatedSize / 1024 / 1024) + 'MB > ' +
-                  Math.round(memoryLimit / 1024 / 1024) + 'MB');
+                throw new RangeErrorOf('String.repeat would exceed memory limit: ' +
+                  round(estimatedSize / 1024 / 1024) + 'MB > ' +
+                  round(memoryLimit / 1024 / 1024) + 'MB');
               }
               // Track cumulative memory BEFORE allocation (throws if limit exceeded)
               trackMemory(estimatedSize);
@@ -1060,20 +1060,24 @@ export class VmAdapter implements SandboxAdapter {
 
             // Patch array join - can create huge strings from large arrays
             var originalJoin = arrayProto.join;
+            // (Taken here: a value of the host can have the name of a built-in later)
+            var StringOf = String;
+            var RangeErrorOf = RangeError;
+            var round = Math.round;
             arrayProto.join = function(separator) {
               // Estimate: separator between each element + element string lengths
-              var sep = separator === undefined ? ',' : String(separator);
+              var sep = separator === undefined ? ',' : StringOf(separator);
               var estimatedSize = 0;
               for (var i = 0; i < this.length; i++) {
                 var item = this[i];
-                estimatedSize += (item === null || item === undefined) ? 0 : String(item).length;
+                estimatedSize += (item === null || item === undefined) ? 0 : StringOf(item).length;
                 if (i > 0) estimatedSize += sep.length;
               }
               estimatedSize = saneSize(estimatedSize * 2); // UTF-16
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('Array.join would exceed memory limit: ' +
-                  Math.round(estimatedSize / 1024 / 1024) + 'MB > ' +
-                  Math.round(memoryLimit / 1024 / 1024) + 'MB');
+                throw new RangeErrorOf('Array.join would exceed memory limit: ' +
+                  round(estimatedSize / 1024 / 1024) + 'MB > ' +
+                  round(memoryLimit / 1024 / 1024) + 'MB');
               }
               trackMemory(estimatedSize);
               return chargeActual(originalJoin.call(this, separator), estimatedSize, 'Array.join');
@@ -1086,7 +1090,7 @@ export class VmAdapter implements SandboxAdapter {
             stringProto.padStart = function(targetLength, padString) {
               var estimatedSize = saneSize(Math.max(saneSize(this.length), saneSize(+targetLength)) * 2);
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('String.padStart would exceed memory limit');
+                throw new RangeErrorOf('String.padStart would exceed memory limit');
               }
               trackMemory(estimatedSize);
               return chargeActual(originalPadStart.call(this, targetLength, padString), estimatedSize, 'String.padStart');
@@ -1095,7 +1099,7 @@ export class VmAdapter implements SandboxAdapter {
             stringProto.padEnd = function(targetLength, padString) {
               var estimatedSize = saneSize(Math.max(saneSize(this.length), saneSize(+targetLength)) * 2);
               if (estimatedSize > memoryLimit) {
-                throw new RangeError('String.padEnd would exceed memory limit');
+                throw new RangeErrorOf('String.padEnd would exceed memory limit');
               }
               trackMemory(estimatedSize);
               return chargeActual(originalPadEnd.call(this, targetLength, padString), estimatedSize, 'String.padEnd');
@@ -1268,6 +1272,7 @@ export class VmAdapter implements SandboxAdapter {
             var reflectApply = Reflect.apply;
             var defineProperty = Object.defineProperty;
             var isArray = Array.isArray;
+            var ErrorOf = Error;
             var StringOf = String;
             var stringValueOf = String.prototype.valueOf;
             var numberValueOf = Number.prototype.valueOf;
@@ -1335,7 +1340,7 @@ export class VmAdapter implements SandboxAdapter {
             }
 
             function makeError(message, name) {
-              var err = new Error(message);
+              var err = new ErrorOf(message);
               // Defined, not assigned: Error.prototype may be frozen
               if (name) defineProperty(err, 'name', { value: name, writable: true, enumerable: true, configurable: true });
               return err;
@@ -1432,7 +1437,7 @@ export class VmAdapter implements SandboxAdapter {
               if (typeof toolName !== 'string' || !toolName) {
                 throw makeError('Tool name must be a non-empty string', 'TypeError');
               }
-              if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+              if (typeof args !== 'object' || args === null || isArray(args)) {
                 throw makeError('Tool arguments must be an object', 'TypeError');
               }
               if (typeof startCall !== 'function' || typeof countCall !== 'function') {
@@ -1501,7 +1506,7 @@ export class VmAdapter implements SandboxAdapter {
                 throw makeError('Tool bridge returned invalid JSON', 'Error');
               }
 
-              if (!response || typeof response !== 'object' || Array.isArray(response) || response.v !== 1) {
+              if (!response || typeof response !== 'object' || isArray(response) || response.v !== 1) {
                 throw makeError('Tool bridge returned invalid response', 'Error');
               }
 
@@ -1613,7 +1618,9 @@ export class VmAdapter implements SandboxAdapter {
               : value;
           // Under its own name and under the name the transformer gives it
           for (const name of [key, `__safe_${key}`]) {
-            if (name in baseSandbox) continue;
+            // (A built-in that is measured makes room for a value of the host, like the realm's own)
+            const measured = name === key && Object.getOwnPropertyDescriptor(baseSandbox, name)?.configurable;
+            if (name in baseSandbox && !measured) continue;
             Object.defineProperty(baseSandbox, name, {
               value: wrappedValue,
               writable: false,

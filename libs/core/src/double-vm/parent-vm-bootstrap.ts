@@ -1786,11 +1786,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }), true));
   }
 
-  function growingListMethod(value, list) {
-    var name = growingMethods.get(value);
-    return name === 'toString' && growingMethods.get(list.join) !== 'join' ? undefined : name;
-  }
-
   const iteratorItems = __ag_ReflectGetPrototypeOf(__ag_ReflectGetPrototypeOf([].values()))[Symbol.iterator];
   const iteratorHelperPrototype = typeof Iterator === 'function' && typeof Iterator.prototype.map === 'function'
     ? __ag_ReflectGetPrototypeOf([].values().map(function() {})) : null;
@@ -1813,7 +1808,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         (value === iteratorItems && __ag_ReflectGetPrototypeOf(obj) === iteratorHelperPrototype)) {
       return accounting.onHelper(proxy);
     }
-    var name = ofRealm ? growingListMethod(value, obj) : hostName;
+    var name = ofRealm ? growingMethods.get(value) : hostName;
     if (name === undefined) return null;
     if (hostName === 'union' || hostName === 'symmetricDifference') {
       return accounting.onSet(hostName, value.length, proxy, hostMethod(value, obj));
@@ -1825,6 +1820,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     var collected = null;
     var fill = guarded(ofRealm ? function(copy, from, one, inside) {
+      // (Asked at the call: the script can give a list another 'join' at any time)
+      if (name === 'toString' && growingMethods.get(obj.join) !== 'join') return false;
       return copyItems(name, obj, copy, from, one, toScriptValue, inside);
     } :
       name === 'toArray' ? function(copy) {

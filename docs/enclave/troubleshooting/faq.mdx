@@ -76,7 +76,7 @@ With the default VM adapter, scripts run on the thread that calls `run()`: execu
 
 ### How much memory does each execution use?
 
-It depends on script data and tool responses. `memoryLimit` (1 MB by default) counts what a script builds: text and arrays that grow and, in a second total of 128 times the limit, copies, objects and other values it makes along the way. Both are estimates, not a limit of the engine's heap. With the worker pool each worker also has a heap limit (`memoryLimitPerWorker`): use it for scripts you do not trust.
+It depends on script data and tool responses. `memoryLimit` (1 MB by default) counts what a script builds: text and arrays that grow and, in a second total of 128 times the limit (4 MB at least), copies, objects and other values it makes along the way. `memoryLimit: 0` switches both off. Both are estimates, not a limit of the engine's heap. With the worker pool each worker also has a heap limit (`memoryLimitPerWorker`): use it for scripts you do not trust.
 
 ## Tools
 

@@ -508,7 +508,8 @@ export interface EnclaveConfig {
    * What one step makes (the arguments spread into a call, the lists in a parsed text) is checked
    * before it is made. Copies, objects, functions and the other values a script makes along the way
    * are added to a second total, which may reach 128 times the limit, and 4 MB at least. Tool results,
-   * the values in `globals` and most promises made by `then` are not counted. Both totals are estimates.
+   * the values in `globals` and most promises made by `then` are not counted, and with `transform: false`
+   * nor are the objects, functions and classes a script writes. Both totals are estimates.
    * The portable interpreter additionally charges copied host-function results and tool responses
    * by serialized size.
    * For the engine's own limit, use the worker_threads adapter.

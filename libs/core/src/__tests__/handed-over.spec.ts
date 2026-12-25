@@ -119,11 +119,13 @@ describe('the limit of the second memory total', () => {
 
 describe('the costs of a deadline check', () => {
   const { object, member, list, made, other, newMember, generator, variable, instance } = PRICES;
-  const costs = (source: string): string => {
+  const injected = (source: string): string => {
     const ast = parse(source);
     injectDeadlineChecks(ast, parse, true);
-    return text(ast).replace(/^const __ag_tick = .*?; (const __ag_costs = .*?; )?/, '');
+    return text(ast);
   };
+  const costs = (source: string): string =>
+    injected(source).replace(/^const __ag_tick = .*?; (const __ag_costs = .*? }; )?/, '');
 
   it.each<[what: string, source: string, expected: string]>([
     [
@@ -247,8 +249,31 @@ describe('the costs of a deadline check', () => {
   const started = () => {
     const context: Record<string, unknown> = {};
     const { payTo } = runInNewContext(realmTickSource(0), context) as RealmDeadlineChecks;
-    return { payTo, tick: context[REALM_TICK_FN] as Tick, costs: context['__safe_costs'] as { spent: number } };
+    const forProgram = context['__safe_costs'] as () => { spent: number };
+    return { payTo, tick: context[REALM_TICK_FN] as Tick, costs: forProgram(), forProgram };
   };
+
+  it('are noted in one place, which only the program gets: it asks first', () => {
+    const { costs, forProgram } = started();
+
+    expect(costs).toEqual({ spent: 0 });
+    expect(forProgram()).toBeUndefined();
+    expect(injected('f = () => [];')).toContain(
+      "const __ag_costs = typeof __safe_costs === 'function' ? __safe_costs() : { spent: 0 };",
+    );
+  });
+
+  it('are numbers, and nothing that is made one', () => {
+    const { payTo, tick, costs } = started();
+    const handed: number[] = [];
+    payTo((bytes) => void handed.push(bytes));
+    const odd: unknown[] = ['5000', '0x1', true, [5000], { valueOf: () => 5000 }, NaN, -5000];
+
+    for (const cost of odd) tick(cost as number);
+    expect(costs.spent).toBe(0);
+    tick(5000);
+    expect(handed).toEqual([5000]);
+  });
 
   it('are handed on in batches, and refuse for good once the sum is refused', () => {
     const { payTo, tick } = started();

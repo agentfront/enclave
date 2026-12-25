@@ -311,7 +311,7 @@ function costOfCall(node: any, costs: FixedCosts): any {
   if (node.type !== 'ArrowFunctionExpression' && readsOfArguments([node.body]).length > 0) lists.push('arguments');
   // (What starts a generator, and a parameter that reads `arguments`, pays before the body: see ./handed-over.transform)
   const started = node.async && !node.generator ? PRICES.made + variablesOf(node) * PRICES.variable : 0;
-  return costOf(costs.of(...node.params, node.body) + started + PRICES.list * lists.length, lists);
+  return costOf(costs.of(node.params, node.body) + started + PRICES.list * lists.length, lists);
 }
 
 /** What one pass of a loop makes by its syntax: what runs once, before the first, is not part of it. */
@@ -354,7 +354,7 @@ function guardLoop(node: any, cost?: any): boolean {
 function helperSource(withCosts: boolean): string {
   const tick = `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
   if (!withCosts) return tick;
-  return `${tick} const ${COSTS} = (typeof ${REALM_COSTS} === 'object') ? ${REALM_COSTS} : { spent: 0 };`;
+  return `${tick} const ${COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0 };`;
 }
 
 /**
@@ -407,7 +407,7 @@ export function injectDeadlineChecks(
       const fields = body.filter((node: any) => node.type === 'PropertyDefinition' && !node.static);
       const paying = fields.filter((field: any) => !isNamedByKey(field));
       const others = fields.filter(isNamedByKey).map(({ value }: any) => value);
-      let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(...others);
+      let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(others);
       if (bytes > 0 && paying.length === 0) {
         paying.push(privateField(unusedPrivateName(ast)));
         body.push(paying[0]);
@@ -474,6 +474,8 @@ export function realmTickSource(timeoutMs: number): string {
   var costs = { spent: 0 };
   Object.setPrototypeOf(costs, null);
   Object.seal(costs);
+  // (The program asks for it once, before the script runs: no value of the script is what the checks read)
+  var forProgram = costs;
   var message = 'Script execution timed out after ' + timeoutMs + 'ms';
   function pay(refusal) {
     if (refusal !== undefined) {
@@ -517,7 +519,7 @@ export function realmTickSource(timeoutMs: number): string {
   Object.defineProperty(globalThis, ${JSON.stringify(REALM_TICK_FN)}, {
     // (Small, so that the engine can put it into the function that calls it)
     value: function (cost, refusal) {
-      if (cost > 0) costs.spent += cost;
+      if (typeof cost === 'number' && cost > 0) costs.spent += cost;
       if (costs.spent >= ${COST_BATCH}) pay(refusal);
       if (expired || ended || readNext || ++count >= distance) check();
     },
@@ -526,7 +528,11 @@ export function realmTickSource(timeoutMs: number): string {
     enumerable: false
   });
   Object.defineProperty(globalThis, ${JSON.stringify(REALM_COSTS)}, {
-    value: costs,
+    value: function () {
+      var given = forProgram;
+      forProgram = undefined;
+      return given;
+    },
     writable: false,
     configurable: false,
     enumerable: false

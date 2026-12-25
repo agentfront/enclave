@@ -278,6 +278,92 @@ describe('many steps', () => {
       }
     });
 
+    // (More items than a call takes arguments)
+    it.each([
+      ['a list', (items: string[]) => `const list = [${items.join(',\n')}]; return list.length;`, 150000],
+      [
+        'an object',
+        (items: string[]) => `const o = {${items.map((i) => `k${i}: 1`).join(',\n')}}; return o.k149999;`,
+        1,
+      ],
+      ['a switch', (items: string[]) => `switch (149999) {${items.map((i) => `case ${i}:`).join('\n')} return 5; }`, 5],
+    ])('runs a script with 150,000 items in %s', async (_what, script, value) => {
+      const items = Array.from({ length: 150000 }, (_, i) => String(i));
+      const preScan: CreateEnclaveOptions['preScan'] = {
+        preset: 'permissive',
+        config: { maxInputSize: 1e7, maxLines: 1e6 },
+      };
+
+      const result = await run(script(items), { memoryLimit: 64 * 1024 * 1024, preScan });
+
+      expect(result.error?.message).toBeUndefined();
+      expect(result.value).toBe(value);
+    });
+
+    const WIDE: CreateEnclaveOptions = { validate: false, transform: false, securityLevel: 'PERMISSIVE' };
+
+    it('joins a list by the `join` it has when its toString is called', async () => {
+      const code = `async function __ag_main() {
+        const list = Object.keys({ a: 1, b: 2 }); const seen = [list.toString()]; const toString = list.toString;
+        Reflect.defineProperty(list, 'join', { value: () => 'mine', configurable: true }); seen.push(list.toString(), toString.call(list), String(list));
+        Reflect.defineProperty(list, 'join', { value: 5, configurable: true }); seen.push(list.toString());
+        Reflect.deleteProperty(list, 'join'); seen.push(list.toString()); return seen; }`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(code, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(['a,b', 'mine', 'mine', 'mine', '[object Array]', 'a,b']);
+      }
+    });
+
+    it('makes the text of a list of bytes, and buffers, as the engine does', async () => {
+      const code = `const error = (f) => { try { return f(); } catch (e) { return e.name; } }; const bytes = new Uint8Array([1, 20, 255]);
+        const shrinks = new ArrayBuffer(4, { maxByteLength: 8 }); const gone = new ArrayBuffer(4); const left = new Uint8Array(gone); gone.transfer();
+        return [bytes.join(), bytes.join(''), bytes.join(null), bytes.join({ toString: () => '-' }), bytes.toString(), String(bytes), new Uint8Array(0).join(),
+          new Float64Array([1.5, NaN, -0, Infinity]).join('|'), new BigInt64Array([1n, -5n]).join(), new Uint32Array([1234567, 1]).toLocaleString('de'),
+          new Float64Array([0.5]).toLocaleString('en', { minimumFractionDigits: 3 }), new Uint8Array(shrinks).join({ toString() { shrinks.resize(2); return '-'; } }),
+          error(() => bytes.join.call([1, 2])), error(() => bytes.join(Symbol('s'))), error(() => left.join()), bytes.join.name, bytes.join.length,
+          ...[undefined, null, '12', 3.9, [5], { valueOf: () => 7 }].map((size) => new ArrayBuffer(size).byteLength), error(() => new ArrayBuffer(-1)), error(() => new ArrayBuffer(5n))];`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(await ofEngine(code));
+      }
+    });
+
+    it('counts a match once, however the script came to `exec`', async () => {
+      const calls = 'for (let i = 0; i < 25000; i++) { n = n + p.exec("ab").length; } return n;';
+      for (const read of ['', "const key = ['ex', 'ec'].join(''); p[key]('ab');"]) {
+        const code = `const p = /a(b)/; let n = 0; ${read} ${calls}`;
+        const result = await run(code, { validate: false, memoryLimit: 64 * 1024, maxIterations: 1e6 });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toBe(50000);
+      }
+    });
+
+    it.each(['Error', 'RangeError', 'URIError', 'String', 'BigInt', 'Symbol', 'decodeURI', 'Array', 'escape'])(
+      'hands over a value of the host that has the name of a built-in, and goes on with its own: %s',
+      async (name) => {
+        const code = `let refusal = '';
+          try { await callTool('missing', {}); } catch (e) { refusal = e.message; }
+          return [${name}.of, await callTool('read', {}), [1, 2].join('-'), refusal];`;
+        const toolHandler = async (tool: string) => {
+          if (tool === 'missing') throw new Error('no such file');
+          return 'read';
+        };
+        for (const memoryLimit of [1024 * 1024, 0]) {
+          const result = await run(code, { memoryLimit, toolHandler, globals: { [name]: { of: 'the host' } } });
+
+          expect(result.error?.message).toBeUndefined();
+          expect(result.value).toEqual(['the host', 'read', '1-2', expect.stringContaining('no such file')]);
+        }
+      },
+    );
+
     it('reads a method of a value of the host as the same function each time', async () => {
       const result = await run('return [Math.max === Math.max, names.slice === names.slice, names.at(0)];', {
         globals: { names: ['a'] },

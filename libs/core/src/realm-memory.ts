@@ -216,6 +216,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   var arrayItems = arrayProto[Symbol.iterator];
   var iterators = { __proto__: null, values: arrayProto.values, keys: arrayProto.keys, entries: arrayProto.entries };
   var hasOwn = ObjectCtor.prototype.hasOwnProperty;
+  var objectText = ObjectCtor.prototype.toString;
   var stringProto = String.prototype;
   var ArrayCtor = Array;
   var iteratorSymbol = Symbol.iterator;
@@ -251,7 +252,8 @@ export const REALM_ACCOUNTING_SOURCE = `
 
   function hand(bytes) {
     if (!limited) return;
-    if (bytes > 0) handed += bytes;
+    // (A script can call the helpers itself, with anything)
+    if (typeof bytes === 'number' && bytes > 0) handed += bytes;
     if (handed > handedMost) {
       if (askAgain !== null) {
         askAgain();
@@ -2234,7 +2236,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         if (!isList && Ctor !== ArrayBuffer) return;
         var traps = objectCreate(null);
         traps.construct = function (target, given, newTarget) {
-          var source = isList ? known(given[0]) : given[0];
+          var source = isList ? known(given[0]) : toInteger(given[0]);
           var rest = [source];
           for (var i = 1; i < given.length; i++) rest[i] = given[i];
           if (!isObject(source)) checkBytes(toInteger(source) * (isList ? target.BYTES_PER_ELEMENT : 1), name);
@@ -2256,8 +2258,33 @@ export const REALM_ACCOUNTING_SOURCE = `
       patch(Bytes, 'from', function (original) {
         return { from(source, mapper, self) { return apply(original, this, [known(source), mapper, self]); } }.from;
       });
-      ['toReversed', 'toSorted', 'with'].forEach(function (name) {
+      // Their text: each item is converted once, and the text is checked as it grows
+      var itemsIn = getOwnPropertyDescriptor(Bytes.prototype, 'length').get;
+      ['join', 'toLocaleString'].forEach(function (name) {
         patch(Bytes.prototype, name, function (original) {
+          return { method(first, second) {
+            var length = 0;
+            try {
+              length = apply(itemsIn, this, []);
+            } catch (e) { /* no such list: the built-in says so */ }
+            if (length === 0) return apply(original, this, arguments);
+            var between = name === 'join' && first !== undefined ? toText(first) : ',';
+            var text = '';
+            for (var i = 0; i < length; i++) {
+              // (The conversions can make the list shorter)
+              var item = this[i];
+              if (i > 0) text += between;
+              if (item !== undefined) text += toText(name === 'join' ? item : item.toLocaleString(first, second));
+              checkText(text.length, 'TypedArray.' + name);
+            }
+            return handResult(text);
+          } }.method;
+        });
+      });
+      measureAnswer(Uint8Array.prototype, 'toHex');
+      measureAnswer(Uint8Array.prototype, 'toBase64');
+      ['toReversed', 'toSorted', 'with', 'fromHex', 'fromBase64'].forEach(function (name) {
+        patch(name in Uint8Array ? Uint8Array : Bytes.prototype, name, function (original) {
           return { method() {
             var made = apply(original, this, arguments);
             hand(PRICE.made + apply(viewSize, made, []));
@@ -2329,6 +2356,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   // which makes the text of a pattern out of a BigInt.
   var regExpProto = typeof RegExp === 'function' ? RegExp.prototype : undefined;
   var exec = regExpProto === undefined ? undefined : regExpProto.exec;
+  var execMeasured = false;
   function measureExec() {
     if (!limited || exec === undefined) return;
     var held = getOwnPropertyDescriptor(regExpProto, 'exec');
@@ -2339,6 +2367,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         return result === null ? result : handMatch(result);
       } }.exec;
     });
+    execMeasured = true;
     var traps = objectCreate(null);
     traps.apply = function (target, self, given) { return apply(target, self, [asText(given[0]), given[1]]); };
     traps.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
@@ -2528,6 +2557,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   var ITEMS = { list: true, rest: true, parts: [] };
   var shapes = objectCreate(null);
   function shapeFrom(text) {
+    text = StringCtor(text);
     return shapes[text] || (shapes[text] = parseJson(text));
   }
   var standsForSource = new WeakMap();
@@ -2739,9 +2769,9 @@ export const REALM_ACCOUNTING_SOURCE = `
     apply(addTo, countedErrors, [error]);
   }
 
-  /** What \`exec\` answered with, where it is the match of a pattern */
+  /** What \`exec\` answered with, where it is the match of a pattern that \`exec\` did not count itself */
   function matched(result) {
-    if (!limited || result === null || !isPlainList(result) || !apply(hasOwn, result, ['index'])) return result;
+    if (!limited || execMeasured || result === null || !isPlainList(result) || !apply(hasOwn, result, ['index'])) return result;
     return handMatch(result);
   }
 
@@ -2866,7 +2896,11 @@ export const REALM_ACCOUNTING_SOURCE = `
     onCopy: !limited ? null : function (name, arity, list, fill, fillNext, handOver) {
       return methodOf(name, arity, function (given) {
         var copy = [];
-        fill(copy, 0);
+        // (toString of a list is its \`join\`, and this one has another)
+        if (fill(copy, 0) === false) {
+          var join = list.join;
+          return typeof join === 'function' ? apply(join, list, []) : apply(objectText, list, []);
+        }
         var made = applied(name, copy, given, list, fillNext);
         handResult(made);
         return handOver && isObject(made) ? handOver(made) : made;

@@ -130,13 +130,13 @@ export function namesOf(pattern: any): any[] {
 
 /** The names a function declares, those of its blocks included, but for the functions in it. */
 function declaredIn(node: any): any[] {
-  const names = (node.params ?? []).flatMap(namesOf);
+  const found: any[][] = (node.params ?? []).map(namesOf);
   const visit = (inner: any): void => {
-    if (inner.type === 'VariableDeclarator' || inner.type === 'ClassDeclaration') names.push(...namesOf(inner.id));
-    else if (inner.type === 'CatchClause') names.push(...namesOf(inner.param));
+    if (inner.type === 'VariableDeclarator' || inner.type === 'ClassDeclaration') found.push(namesOf(inner.id));
+    else if (inner.type === 'CatchClause') found.push(namesOf(inner.param));
   };
   eachNode(node.body, visit, true);
-  return names;
+  return found.flat();
 }
 
 /** How many variables a function has: one that can wait keeps a place for each. */
@@ -254,9 +254,18 @@ export class FixedCosts {
     this.declarations = declarationsOf(program);
   }
 
-  /** What every pass through these nodes makes. (Adds the notes for what only some passes make) */
+  /**
+   * What every pass through these nodes makes, lists of nodes included. (Adds the notes for what only some passes
+   * make.) A list is given as it is: a literal can have more items than a call takes arguments
+   */
   of(...nodes: any[]): number {
-    return nodes.reduce((total: number, node) => total + this.cost(node), 0);
+    return this.all(nodes);
+  }
+
+  private all(nodes: any[]): number {
+    let bytes = 0;
+    for (const node of nodes) bytes += this.cost(node);
+    return bytes;
   }
 
   /** What the variables take that a declaration, or the head of a loop, makes anew for each pass. */
@@ -296,7 +305,7 @@ export class FixedCosts {
 
   private cost(node: any): number {
     if (!isNode(node)) return 0;
-    if (Array.isArray(node)) return this.of(...node);
+    if (Array.isArray(node)) return this.all(node);
     // (Of a loop, what runs once, before it)
     if (LOOPS.has(node.type)) return this.cost(node.type === 'ForStatement' ? node.init : node.right);
     if (FUNCTIONS.has(node.type)) return PRICES.function;
@@ -320,13 +329,16 @@ export class FixedCosts {
           const bytes = this.statements(consequent);
           if (bytes > 0) consequent.unshift(this.note.statement(bytes));
         }
-        return this.of(node.discriminant, ...node.cases.map(({ test }: any) => test));
+        return this.of(
+          node.discriminant,
+          node.cases.map(({ test }: any) => test),
+        );
       case 'CatchClause':
         node.body.body.unshift(this.note.statement(PRICES.made + this.of(node.param, node.body)));
         return 0;
       case 'ClassDeclaration':
       case 'ClassExpression':
-        return PRICES.class + this.of(node.id, node.superClass, ...node.body.body);
+        return PRICES.class + this.of(node.id, node.superClass, node.body.body);
       case 'PropertyDefinition':
         // (The value of a field that is not static is made by `new`, see injectDeadlineChecks)
         return PRICES.member + (node.computed ? this.cost(node.key) : 0) + (node.static ? this.cost(node.value) : 0);
@@ -339,17 +351,17 @@ export class FixedCosts {
             total +
             (computed ? PRICES.newMember : (key?.name ?? key?.value) === '__proto__' ? PRICES.made : PRICES.member) +
             (kind === 'init' ? 0 : PRICES.other),
-          PRICES.object + empty + this.of(...properties),
+          PRICES.object + empty + this.all(properties),
         );
       }
       case 'RestElement':
         return PRICES.object + this.cost(node.argument);
       case 'ArrayExpression':
-        return PRICES.list + this.of(...node.elements);
+        return PRICES.list + this.all(node.elements);
       case 'NewExpression':
         return (
           (this.declarations.classes.has(node.callee.name) ? PRICES.instance : PRICES.made) +
-          this.of(node.callee, ...node.arguments)
+          this.of(node.callee, node.arguments)
         );
       case 'YieldExpression':
         return PRICES.object + 2 * PRICES.member + this.cost(node.argument);
@@ -358,13 +370,13 @@ export class FixedCosts {
         const method = callee.type === 'MemberExpression' && !callee.computed ? callee.property.name : '';
         let made = method === 'next' ? PRICES.object + 2 * PRICES.member : 0;
         if (callee.type === 'Identifier' && MADE_BY_CALL.has(callee.name)) made = PRICES.other;
-        return made + this.of(callee, ...node.arguments);
+        return made + this.of(callee, node.arguments);
       }
       case 'AssignmentExpression':
         if (LOGICAL_ASSIGNMENTS.has(node.operator)) return this.cost(node.left) + this.branch(node, 'right');
         return (writesMember(node) ? this.member : 0) + this.of(node.left, node.right);
       default:
-        return this.of(...Object.keys(node).map((key) => (key === 'type' ? null : node[key])));
+        return this.all(Object.keys(node).map((key) => (key === 'type' ? null : node[key])));
     }
   }
 }
