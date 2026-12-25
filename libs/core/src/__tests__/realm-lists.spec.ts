@@ -35,18 +35,21 @@ const PROGRAMS: Array<[string, string]> = [
   ],
 ];
 
-/** What a script answers with in a realm of its own, as JSON text */
-async function answerOf(code: string, prepare: string): Promise<unknown> {
+/** What a script answers with in a realm of its own, with or without the accounting, as JSON text */
+async function answerOf(code: string, accounted: boolean): Promise<unknown> {
   const context = vm.createContext({});
-  vm.runInContext(`globalThis.__host_memory_track__ = function () {}; ${prepare}`, context);
+  if (accounted) {
+    vm.runInContext('globalThis.__host_memory_track__ = function () {};', context);
+    vm.runInContext(realmArrayAccountingSource(LIMIT), context);
+  }
   return vm.runInContext(`(async () => { ${code} })().then(JSON.stringify)`, context, { timeout: 20000 });
 }
 
 describe('lists in a realm with memory accounting', () => {
   it.each(PROGRAMS)('%s', async (_name, code) => {
-    const engine = await answerOf(code, '');
+    const engine = await answerOf(code, false);
 
     expect(engine).toEqual(expect.any(String));
-    expect(await answerOf(code, realmArrayAccountingSource(LIMIT))).toBe(engine);
+    expect(await answerOf(code, true)).toBe(engine);
   });
 });

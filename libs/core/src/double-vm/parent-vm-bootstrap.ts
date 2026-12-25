@@ -25,7 +25,7 @@ import { globalFunctionLimitMessage } from '../tool-bridge';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
-import { realmTickSource } from '../deadline-guard';
+import { REALM_TICK_FN, realmTickSource } from '../deadline-guard';
 import { CLOCK_FAILED, RANDOM_FAILED, REALM_CLOCK_SOURCE } from '../realm-clock';
 import { booleanLiteral, numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
@@ -62,6 +62,9 @@ export interface ParentVmBootstrapOptions {
 
   /** Timeout for the inner VM in milliseconds */
   innerTimeout: number;
+
+  /** See `ExecutionContext.withoutVmTimeout` */
+  withoutVmTimeout?: boolean;
 
   /** Maximum iterations allowed in loops */
   maxIterations: number;
@@ -1026,6 +1029,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const {
     userCode,
     innerTimeout,
+    withoutVmTimeout = false,
     maxIterations,
     maxToolCalls,
     toolBridgeMode = 'string',
@@ -1055,6 +1059,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   numericLiteral('toolBridgeMaxPayloadBytes', toolBridgeMaxPayloadBytes);
   numericLiteral('memoryLimit', memoryLimit);
   numericLiteral('maxGlobalFunctionCalls', maxGlobalFunctionCalls);
+  booleanLiteral('withoutVmTimeout', withoutVmTimeout);
   booleanLiteral('sanitizeStackTraces', sanitizeStackTraces);
   booleanLiteral('allowComposites', allowComposites);
   booleanLiteral('setsArrayConstructor', setsArrayConstructor);
@@ -3773,6 +3778,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
   function createSafeConsoleMethod(level) {
     return function() {
+      // One console call can follow another with no check in between: rows.forEach(console.log)
+      innerContext[${JSON.stringify(REALM_TICK_FN)}]();
       consoleStats.callCount++;
       if (consoleStats.callCount > maxConsoleCalls) {
         throw createSafeError('Console call limit exceeded (max: ' + maxConsoleCalls + '). This limit prevents I/O flood attacks.');
@@ -3814,9 +3821,15 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (consoleStats.totalBytes > maxConsoleBytes) {
         throw createSafeError('Console output size limit exceeded (max: ' + maxConsoleBytes + ' bytes). This limit prevents I/O flood attacks.');
       }
-      // false: the host refused to start its console with the stack nearly full
-      if (hostConsoleWrite(level, output) === false) {
-        throw createSafeError('Maximum call stack size exceeded', 'RangeError');
+      __ag_deadlineChecks.consoleCallStarts();
+      try {
+        // false: the host refused to start its console with the stack nearly full
+        if (hostConsoleWrite(level, output) === false) {
+          throw createSafeError('Maximum call stack size exceeded', 'RangeError');
+        }
+      } finally {
+        // (Also when the console of the host throws: it has had the thread all the same)
+        __ag_deadlineChecks.consoleCallReturned();
       }
     };
   }
@@ -3834,7 +3847,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var installHandlerConsole;
   function createHandlerConsole() {
     var installConsole = installHandlerConsole;
-    var writeToSink = createSecureProxy(function(level, line) { hostConsoleSink(level, line); });
+    var writeToSink = createSecureProxy(function(level, line) {
+      __ag_deadlineChecks.consoleCallStarts();
+      hostConsoleSink(level, line);
+      __ag_deadlineChecks.consoleCallReturned();
+    });
     return installConsole(writeToSink, maxConsoleCalls, maxConsoleBytes);
   }
 
@@ -3928,10 +3945,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 
   // The script's cooperative deadline (see ../deadline-guard): the inner realm's __safe_tick,
   // which the transformed script calls at every function entry and loop iteration. vm's timeout
-  // below only covers the script up to its first await.
-  // What that script evaluates to ends the checks: called when the script has settled, it makes
-  // whatever the script left behind stop at its next function entry or loop iteration.
-  var __ag_endDeadlineChecks = new vm.Script(${JSON.stringify(realmTickSource(innerTimeout))}, {
+  // below only covers the script up to its first await, and is not set where the script can call
+  // the application.
+  // What that script evaluates to also ends the checks: called when the script has settled, end()
+  // makes whatever the script left behind stop at its next function entry or loop iteration.
+  var __ag_deadlineChecks = new vm.Script(${JSON.stringify(realmTickSource(innerTimeout))}, {
     filename: 'inner-deadline.js'
   }).runInContext(innerContext);
 
@@ -3940,7 +3958,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var hostReading = function(read, failure) {
       return read && __ag_innerMembrane.wrap(function() {
         var value = read();
-        if (typeof value !== 'number') throw createSafeError(failure);
+        if (typeof value !== 'number') throw createSafeError(hostAbortCheck() ? 'Execution aborted' : failure);
         return value;
       }, false);
     };
@@ -4736,13 +4754,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Note: codeGeneration is set in createContext(), not runInContext()
   var result;
   try {
-    result = await script.runInContext(innerContext, {
-      timeout: ${innerTimeout},
+    ${withoutVmTimeout ? '__ag_deadlineChecks.scriptStarts();' : ''}
+    var started = script.runInContext(innerContext, {
+      timeout: ${withoutVmTimeout ? 'undefined' : innerTimeout},
       breakOnSigint: true
     });
+    __ag_deadlineChecks.startIsOver();
+    result = await started;
   } finally {
     // The execution is over, whichever way: nothing the script left behind runs on from here
-    try { __ag_endDeadlineChecks(); } catch (e) { /* the realm is gone */ }
+    try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
   }
 
   return result;

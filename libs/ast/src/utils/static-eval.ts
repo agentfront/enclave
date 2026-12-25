@@ -69,7 +69,8 @@
  * - **A limit that is reached is an unresolved value.** Never a shorter list of values. Where a
  *   variable is given more than is built here, a key that is read from it is evaluated a second
  *   time, for names only: a list that is too long is then the set of what it holds, in no known
- *   order, and an expression that costs too much is any text that is written in it. That adds
+ *   order, a built-in function that is not followed and is given such a list may give anything that
+ *   is in it, and an expression that costs too much is any text that is written in it. That adds
  *   names to the answer, and takes nothing from it.
  *
  * And one rule on top of these, so that none of them is the only thing between a script and a
@@ -775,21 +776,26 @@ const STRING_ARRAY_METHODS: ReadonlySet<string> = new Set(['split', 'match', 'ma
 
 const NUMBER_METHODS: ReadonlySet<string> = new Set(['toExponential', 'toFixed', 'toPrecision', 'toString', 'valueOf']);
 
-/** Methods of an array that give the same answer whether a slot is empty or holds `undefined`. */
+/** Methods of an array that read an empty slot as `undefined`, give it on as it is, or drop it (`flat`). */
 const HOLE_NEUTRAL_METHODS: ReadonlySet<string> = new Set([
   'at',
   'concat',
+  'copyWithin',
   'fill',
+  'flat',
   'join',
   'pop',
   'push',
   'reverse',
   'shift',
   'slice',
+  'splice',
   'toReversed',
+  'toSpliced',
   'toString',
   'unshift',
   'valueOf',
+  'with',
 ]);
 
 /** Methods of an array that change it. */
@@ -807,6 +813,9 @@ const MUTATING_ARRAY_METHODS: ReadonlySet<string> = new Set([
 
 /** Those of them that write the elements a list has, and neither add one nor take one away. */
 const SHAPE_KEEPING_METHODS: ReadonlySet<string> = new Set(['copyWithin', 'fill', 'reverse', 'sort']);
+
+/** Methods of an array whose result holds arguments of the call next to elements of the array. */
+const ADDING_METHODS: ReadonlySet<string> = new Set(['fill', 'toSpliced', 'with']);
 
 /** Methods of an array whose result is an array. */
 const ARRAY_RETURNING_METHODS: ReadonlySet<string> = new Set([
@@ -830,6 +839,7 @@ const ARRAY_RETURNING_METHODS: ReadonlySet<string> = new Set([
 const ARRAY_METHODS: ReadonlySet<string> = new Set([
   'at',
   'concat',
+  'copyWithin',
   'every',
   'fill',
   'filter',
@@ -854,11 +864,14 @@ const ARRAY_METHODS: ReadonlySet<string> = new Set([
   'slice',
   'some',
   'sort',
+  'splice',
   'toReversed',
   'toSorted',
+  'toSpliced',
   'toString',
   'unshift',
   'valueOf',
+  'with',
 ]);
 
 /** Methods of an array that call their first argument with the elements of the array. */
@@ -900,6 +913,10 @@ const TELLING_METHODS: ReadonlySet<string> = new Set([
   'test',
   'unshift',
 ]);
+
+/** Built-in functions whose result holds nothing of what they are given: a number, an answer, a text of codes. */
+const TELLING_BUILTINS =
+  /^(?:Math|Number|Boolean|BigInt|Symbol|Date|isNaN|isFinite|parseInt|parseFloat)(?:\.|$)|\.(?:is|isArray|isFrozen|isSealed|isExtensible|hasOwn|fromCharCode|fromCodePoint)$/;
 
 /** Methods that give a callback what it returned before. */
 const REDUCING_METHODS: ReadonlySet<string> = new Set(['reduce', 'reduceRight']);
@@ -4904,6 +4921,8 @@ class StaticEvaluator {
         if (receiver.bag && !ARRAY_METHODS.has(name)) {
           // A call on what a variable holds (`map.get(key)`): one of what was stored into it
           this.skipped();
+          // (Of a list of no known order, or all of it: `values()`)
+          if (receiver.unordered && name !== 'next') return this.unorderedMethod(receiver, name, args, node, env);
           // (An iterator of it gives them one by one)
           if (name === 'next') {
             return [
@@ -5005,21 +5024,16 @@ class StaticEvaluator {
     if (this.depth >= MAX_DEPTH) throw new OutOfBudget();
 
     // Two parameters of one name, or one named like the function: which one a name stands for
-    // depends on rules that are not followed here. A parameter that is a pattern is not either.
+    // depends on rules that are not followed here. A parameter that is a pattern is not either,
+    // except in the search for names.
     const params: AnyNode[] = definition.params ?? [];
     const names = new Set<string>();
     if (definition.type === 'FunctionExpression' && definition.id) names.add(definition.id.name);
     for (const param of params) {
-      const identifier =
-        param.type === 'Identifier'
-          ? param
-          : param.type === 'AssignmentPattern'
-            ? param.left
-            : param.type === 'RestElement'
-              ? param.argument
-              : undefined;
-      if (identifier?.type !== 'Identifier' || names.has(identifier.name)) return this.giveUp(node, env);
-      names.add(identifier.name);
+      const target: AnyNode = targetOf(param);
+      if (this.forNames && target.type !== 'Identifier') continue;
+      if (target.type !== 'Identifier' || names.has(target.name)) return this.giveUp(node, env);
+      names.add(target.name);
     }
 
     const isArrow = definition.type === 'ArrowFunctionExpression';
@@ -5038,7 +5052,17 @@ class StaticEvaluator {
     for (let index = 0; index < params.length; index++) {
       const param = params[index];
       const given = args[index];
-      if (unordered && param.type !== 'RestElement') {
+      if (targetOf(param).type !== 'Identifier') {
+        // (A pattern: only in the search for names)
+        const taken = unordered ? args : param.type === 'RestElement' ? args.slice(index) : [given ?? UNDEFINED];
+        for (const name of this.namesOfPattern(param)) {
+          const source = this.sourceOf(name);
+          const byDefault = isAstNode(param.right) ? this.ev(param.right, scope) : [];
+          const from = param.type === 'RestElement' ? [this.arrayOf(taken, node)] : taken.concat(byDefault);
+          const own = 'defaultNode' in source && source.defaultNode ? this.ev(source.defaultNode, scope) : [];
+          bindings.set(name, [...('path' in source ? this.project(from, source.path) : []), ...own, DYNAMIC]);
+        }
+      } else if (unordered && param.type !== 'RestElement') {
         // (Any argument may be the one of any parameter)
         const byDefault = param.type === 'AssignmentPattern' ? this.ev(param.right, scope) : [];
         bindings.set(param.left ?? param, args.concat(byDefault));
@@ -5095,6 +5119,19 @@ class StaticEvaluator {
     } finally {
       this.depth--;
     }
+  }
+
+  /** The variables a pattern declares. */
+  private namesOfPattern(pattern: AnyNode): AnyNode[] {
+    const found: AnyNode[] = [];
+    const stack: AnyNode[] = [pattern];
+    while (stack.length > 0) {
+      const node = stack.pop() as AnyNode;
+      this.tick();
+      if (node.type === 'Identifier' && this.declared.has(node)) found.push(node);
+      forEachChild(node, (child) => stack.push(child));
+    }
+    return found;
   }
 
   /**
@@ -5353,6 +5390,20 @@ class StaticEvaluator {
     return [...found];
   }
 
+  /** Whether one of these is a list of no known order, or holds one. */
+  private holdsUnordered(values: readonly Value[]): boolean {
+    const found = new Set(values);
+    for (const value of found) {
+      this.tick();
+      if (value === UNORDERED) return true;
+      if (value.kind === 'array') for (const item of value.items) found.add(item);
+      else if (value.kind === 'object') {
+        for (const slot of value.properties.values()) for (const item of slot.values ?? []) found.add(item);
+      }
+    }
+    return false;
+  }
+
   /**
    * A method of a list of no known order, or one that is given the elements of one: the elements it
    * may give, or a list of all of them, whatever it does with their order. `tellsList`: whether its
@@ -5374,7 +5425,7 @@ class StaticEvaluator {
       values.flatMap((value) => (value.kind === 'array' ? value.items : [value]));
     let found: Value[] = [];
     if (!WALKING_METHODS.has(name) || name === 'sort' || name === 'toSorted') {
-      const added = name === 'concat' ? flattened(args) : name === 'fill' ? args : [];
+      const added = name === 'concat' ? flattened(args) : ADDING_METHODS.has(name) ? args : [];
       found = [...array.items, ...added];
     } else if (callback && isCallable(callback)) {
       // (What was returned so far is the start, or anything)
@@ -5393,6 +5444,8 @@ class StaticEvaluator {
     if (reducing || (name === 'flat' && args.length > 0)) found = this.contentsOf(found);
     else if (name === 'flat' || name === 'flatMap') found = flattened(found);
     const list = this.unordered(found);
+    // (Pairs of a number and an element: any of them may be read off a pair)
+    if (name === 'entries') return [DYNAMIC, this.unordered([list])];
     return ARRAY_RETURNING_METHODS.has(name) ? [list] : [DYNAMIC, list, ...found];
   }
 
@@ -5415,11 +5468,12 @@ class StaticEvaluator {
     if (hasHole(items) && !HOLE_NEUTRAL_METHODS.has(name)) return this.giveUp(node, env, givesArray);
 
     const integer = (value: Value | undefined, fallback: number): number | null => {
-      if (value === undefined) return fallback;
-      if (value.kind !== 'primitive' || value.boxed) return null;
-      if (value.value === undefined) return fallback;
-      if (typeof value.value !== 'number') return null;
-      return Number.isNaN(value.value) ? 0 : Math.trunc(value.value);
+      if (value === undefined || isUndefined(value)) return fallback;
+      // (An object is converted by its own methods, and a bigint is a TypeError)
+      if (value.kind !== 'primitive' || value.boxed || typeof value.value === 'bigint') return null;
+      this.read(value.value);
+      const number = Number(value.value);
+      return Number.isNaN(number) ? 0 : Math.trunc(number);
     };
     const position = (index: number, length: number): number =>
       index < 0 ? Math.max(0, length + index) : Math.min(index, length);
@@ -5442,6 +5496,18 @@ class StaticEvaluator {
       if (through(unknown).kind !== 'dynamic') return [UNRESOLVED];
       const held = dense(items).filter(isResolved);
       return givesArray ? [DYNAMIC, this.bagWith(held)] : [DYNAMIC, ...held];
+    };
+    /**
+     * A position is not known: some of the elements and of what is added to them, one of them or a
+     * list. Where the position is a constant that is not converted, that is not all of it.
+     */
+    const oneOf = (added: readonly Value[]): Value[] => {
+      const unknown = args.filter((arg) => !isResolved(arg));
+      const rest = unknown.length === 0 && !array.bag ? this.giveUp(node, env, givesArray) : [DYNAMIC];
+      this.skipped();
+      if (unknown.some((arg) => through(arg).kind !== 'dynamic')) return [UNRESOLVED];
+      const held = dense([...items, ...added]).filter(isResolved);
+      return givesArray ? [...rest, this.bagWith(held)] : [...rest, ...held];
     };
 
     switch (name) {
@@ -5482,14 +5548,46 @@ class StaticEvaluator {
       case 'slice': {
         const start = integer(args[0], 0);
         const end = integer(args[1], items.length);
-        if (start === null || end === null) return failed();
+        if (start === null || end === null) return oneOf([]);
         return listOf(items.slice(position(start, items.length), position(end, items.length)));
       }
 
       case 'at': {
         const index = integer(args[0], 0);
-        if (index === null) return failed();
+        if (index === null) return oneOf([]);
         return [dense(items)[index < 0 ? items.length + index : index] ?? UNDEFINED];
+      }
+
+      case 'with': {
+        const index = integer(args[0], 0);
+        if (index === null || array.bag) return oneOf([args[1] ?? UNDEFINED]);
+        const at = index < 0 ? items.length + index : index;
+        if (at < 0 || at >= items.length) return this.giveUp(node, env, true); // a RangeError
+        const copy = dense(items);
+        copy[at] = args[1] ?? UNDEFINED;
+        return listOf(copy);
+      }
+
+      case 'copyWithin': {
+        const target = integer(args[0], 0);
+        const start = integer(args[1], 0);
+        const end = integer(args[2], items.length);
+        if (target === null || start === null || end === null || array.bag) return oneOf([]);
+        return listOf([...items].copyWithin(target, start, end));
+      }
+
+      case 'splice':
+      case 'toSpliced': {
+        const added = args.slice(2);
+        const start = integer(args[0], 0);
+        const count = args.length === 1 ? items.length : args.length === 0 ? 0 : integer(args[1], 0);
+        if (start === null || count === null || array.bag) return oneOf(name === 'splice' ? [] : added);
+        const from = position(start, items.length);
+        const to = Math.min(items.length, from + Math.max(0, count));
+        // (What `splice` gives is what it took out)
+        if (name === 'splice') return listOf(items.slice(from, to));
+        const copied = dense(items);
+        return listOf([...copied.slice(0, from), ...added, ...copied.slice(to)]);
       }
 
       case 'reverse':
@@ -5509,21 +5607,24 @@ class StaticEvaluator {
         return [primitive(items.length + args.length)];
 
       case 'fill': {
-        if (args.length !== 1) return failed();
-        return listOf(items.map(() => args[0]));
+        const value = args[0] ?? UNDEFINED;
+        const start = integer(args[1], 0);
+        const end = integer(args[2], items.length);
+        if (start === null || end === null || (array.bag && args.length > 1)) return oneOf([value]);
+        return listOf([...items].fill(value, start, end));
       }
 
       case 'flat': {
         const depth = integer(args[0], 1);
         if (depth === null || depth > 16) return failed();
-        // An empty slot of an array that is flattened is dropped: such an array is not evaluated
         let unknown = false;
         const flatten = (values: readonly Value[], level: number): Value[] => {
           const out: Value[] = [];
           for (const value of values) {
             this.tick();
+            if (value === HOLE) continue;
             if (value.kind === 'array' && level > 0) {
-              if (hasHole(value.items) || !this.fresh(value)) unknown = true;
+              if (!this.fresh(value)) unknown = true;
               out.push(...flatten(value.items, level - 1));
             } else out.push(value);
             if (!this.forNames && out.length > MAX_ITEMS) throw new TooLong(node);
@@ -5663,6 +5764,14 @@ class StaticEvaluator {
   // --- built-in functions ---------------------------------------------------------------------
 
   private callBuiltin(path: string, args: Value[], node: AnyNode, env: Env | undefined, isNew: boolean): Value[] {
+    const values = this.builtinValues(path, args, node, env, isNew);
+    if (!this.forNames || values.some(isResolved) || TELLING_BUILTINS.test(path)) return values;
+    // In the search for names, a function that is not followed may give what it was given, and
+    // anything that is in it, where a list in it is too long to be known
+    return this.holdsUnordered(args) ? values.concat(this.contentsOf(args).filter(isResolved)) : values;
+  }
+
+  private builtinValues(path: string, args: Value[], node: AnyNode, env: Env | undefined, isNew: boolean): Value[] {
     this.tick();
     // The clock, and a date in the time zone of the host: not in the script
     if (path === 'Date' || path.startsWith('Date.')) return [DYNAMIC];
@@ -5675,6 +5784,7 @@ class StaticEvaluator {
         for (const entry of first?.kind === 'array' ? this.elements(first) : []) {
           // (Of a map, the values: they are what `get` gives)
           if (path === 'Map') {
+            if (entry.kind === 'array' && entry.unordered) for (const item of this.elements(entry)) items.push(item);
             const value = entry.kind === 'array' ? elementAt(entry.items, 1) : undefined;
             if (value && isResolved(value)) items.push(value);
           } else if (isResolved(entry)) items.push(entry);
@@ -6312,6 +6422,12 @@ function ownKeys(object: ObjectValue): string[] {
   for (const key of object.properties.keys()) (isArrayIndex(key) ? indices : names).push(key);
   indices.sort((a, b) => Number(a) - Number(b));
   return [...indices, ...names];
+}
+
+/** What a parameter declares, without its default or its dots: a name, or a pattern. */
+function targetOf(param: AnyNode): AnyNode {
+  if (param.type === 'AssignmentPattern') return param.left;
+  return param.type === 'RestElement' ? param.argument : param;
 }
 
 function parameterCount(fn: AnyNode): number {
