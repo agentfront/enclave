@@ -263,7 +263,11 @@ export function guardSandboxRejections(): void {
  * its own `unhandledRejection` listener, the promises for which {@link isHostPromise} is false,
  * without touching their reason: it is a value of the script.
  *
- * @param disabled True to leave every rejection to Node.js and the host
+ * Some rejections reach nobody also then, since the adapters handle them themselves: those of what a script chains on
+ * a promise from `globals`, of a promise that a getter or a proxy there gives for a property the script reads itself
+ * and, depending on the VM and `toolBridge.mode`, of its tool calls.
+ *
+ * @param disabled True to leave every other rejection to Node.js and the host
  */
 export function disableSandboxRejectionGuard(disabled = true): void {
   optedOut = disabled;
