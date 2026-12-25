@@ -1155,9 +1155,12 @@ export class Enclave {
           };
           return review ? await review.finish(timedOut, stats) : timedOut;
         }
-        const result = review
-          ? await review.finish(outcome as ExecutionResult<T> | typeof REVIEW_HALTED, stats)
-          : (outcome as ExecutionResult<T>);
+        let ended = outcome as ExecutionResult<T> | typeof REVIEW_HALTED;
+        // The memory limit too can end a run that waits for the host: its error says how many calls are still running
+        if (ended !== REVIEW_HALTED && ended.error?.code === 'MEMORY_LIMIT_EXCEEDED' && pendingHostCalls > 0) {
+          ended = { ...ended, error: { ...ended.error, data: { ...ended.error.data, pendingHostCalls } } };
+        }
+        const result = review ? await review.finish(ended, stats) : (ended as ExecutionResult<T>);
 
         // Include scoring result in successful execution
         if (scoringResult) {

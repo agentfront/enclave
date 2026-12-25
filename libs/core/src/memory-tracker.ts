@@ -11,6 +11,7 @@
 import { handedOverLimit } from './handed-over';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
 import { describeThrown, isMemoryLimitPayload, type ThrownDescription } from './thrown-value';
+import type { ExecutionError } from './types';
 
 /**
  * Configuration for memory tracking
@@ -491,6 +492,11 @@ export function chargeAtEnd(tracker: MemoryTracker | undefined, accounting: unkn
   const refusal = tracker.getHandedOverRefusal();
   if (refusal !== undefined) return refusal;
   return !refusedBefore && tracker.hasExceededLimit() ? tracker.getRefusal() : undefined;
+}
+
+/** The error of a run that a refusal ends, as the host gets it. */
+export function memoryLimitFailure({ message, usedBytes, limitBytes }: MemoryLimitError): ExecutionError {
+  return { name: 'MemoryLimitError', message, code: 'MEMORY_LIMIT_EXCEEDED', data: { usedBytes, limitBytes } };
 }
 
 /**

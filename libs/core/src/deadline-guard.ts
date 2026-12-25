@@ -436,7 +436,7 @@ function helperSource(withCosts: boolean): string {
  * @param ast Program AST to transform
  * @param parse Acorn parse function, used to build the injected helper statement
  * @param withCosts Whether each check is told what the pass it stands for makes (see ./handed-over)
- * @returns Number of bodies guarded
+ * @returns Number of bodies guarded, and of fields and constructors that only got a cost
  */
 export function injectDeadlineChecks(
   ast: acorn.Node,
@@ -473,11 +473,12 @@ export function injectDeadlineChecks(
     let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(others);
     if (bytes > 0 && (paying.length === 0 || (node.superClass && paying[0] !== fields[0]))) {
       guardConstructor(node, spend(bytes), parse);
+      count(true);
       bytes = 0;
     }
     for (const field of paying) {
       bytes += costs.of(field.value);
-      if (bytes > 0) guardField(field, spend(bytes));
+      if (bytes > 0) count(guardField(field, spend(bytes)));
       bytes = 0;
     }
   };

@@ -28,6 +28,7 @@ import {
   chargeAtEnd,
   connectRealmAccounting,
   describeFailure,
+  memoryLimitFailure,
   type RealmAccounting,
 } from '../memory-tracker';
 import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } from '../tool-bridge';
@@ -1784,12 +1785,7 @@ export class VmAdapter implements SandboxAdapter {
       if (endRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: endRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(endRefusal),
           stats,
         };
       }
@@ -1823,13 +1819,17 @@ export class VmAdapter implements SandboxAdapter {
         });
 
         if (!sizeCheck.ok) {
+          // Measuring reads the result too: a getter that was refused then is what the run fails with
+          const refusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
           return {
             success: false,
-            error: {
-              name: 'MemoryLimitError',
-              message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
-              code: 'SERIALIZATION_LIMIT_EXCEEDED',
-            },
+            error: refusal
+              ? memoryLimitFailure(refusal)
+              : {
+                  name: 'MemoryLimitError',
+                  message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
+                  code: 'SERIALIZATION_LIMIT_EXCEEDED',
+                },
             stats,
           };
         }
@@ -1859,12 +1859,7 @@ export class VmAdapter implements SandboxAdapter {
       if (readRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: readRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(readRefusal),
           stats,
         };
       }

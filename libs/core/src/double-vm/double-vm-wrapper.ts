@@ -23,6 +23,7 @@ import {
   chargeAtEnd,
   connectRealmAccounting,
   describeFailure,
+  memoryLimitFailure,
 } from '../memory-tracker';
 import { createHostToolBridge } from '../tool-bridge';
 import { sanitizeStackTrace } from '../stack-trace';
@@ -180,12 +181,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       if (endRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: endRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: endRefusal.usedBytes, limitBytes: endRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(endRefusal),
           stats,
         };
       }
@@ -216,13 +212,17 @@ export class DoubleVmWrapper implements SandboxAdapter {
         const sizeCheck = checkSerializedSize(value, maxSerializedBytes, { mapsAsEntries: true });
 
         if (!sizeCheck.ok) {
+          // Measuring reads the result too: a getter that was refused then is what the run fails with
+          const refusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
           return {
             success: false,
-            error: {
-              name: 'MemoryLimitError',
-              message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
-              code: 'SERIALIZATION_LIMIT_EXCEEDED',
-            },
+            error: refusal
+              ? memoryLimitFailure(refusal)
+              : {
+                  name: 'MemoryLimitError',
+                  message: `Return value serialization would exceed memory limit: ${sizeCheck.error}`,
+                  code: 'SERIALIZATION_LIMIT_EXCEEDED',
+                },
             stats,
           };
         }
@@ -243,12 +243,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       if (readRefusal !== undefined) {
         return {
           success: false,
-          error: {
-            name: 'MemoryLimitError',
-            message: readRefusal.message,
-            code: 'MEMORY_LIMIT_EXCEEDED',
-            data: { usedBytes: readRefusal.usedBytes, limitBytes: readRefusal.limitBytes },
-          },
+          error: memoryLimitFailure(readRefusal),
           stats,
         };
       }

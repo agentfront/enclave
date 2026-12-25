@@ -127,6 +127,13 @@ describe('the costs of a deadline check', () => {
   const costs = (source: string): string =>
     injected(source).replace(/^const __ag_tick = .*?; (const __ag_costs = .*? }; )?/, '');
 
+  it.each(['x = class { a = {}; };', 'const k = g; x = class { [k] = () => 1; };'])(
+    'declares the counter also where nothing but a field has a cost: %s',
+    (source) => {
+      expect(injected(source)).toMatch(/^const __ag_tick = .*?; const __ag_costs = /);
+    },
+  );
+
   it.each<[what: string, source: string, expected: string]>([
     [
       'an object, by its members',

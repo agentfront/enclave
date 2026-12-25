@@ -558,6 +558,44 @@ describe('Memory Limit in Enclave', () => {
       expect((result.error?.data as { limitBytes: number }).limitBytes).toBe(1 * 1024 * 1024);
     });
 
+    describe.each([true, false])('a run whose second total is passed (double VM: %s)', (enabled) => {
+      const list = `const list = Array.from({ length: 50000 }, () => 1);`;
+      const passIt = `for (let i = 0; i < 400; i++) { list.slice(); }`;
+      const enclave = (options: Partial<ConstructorParameters<typeof Enclave>[0]>) =>
+        new Enclave({ memoryLimit: 1024 * 1024, timeout: 30000, doubleVm: { enabled }, ...options });
+
+      it('fails with that also when a getter passed it while the size of the result was measured', async () => {
+        const vm = enclave({ validate: false });
+        try {
+          const large = `const text = 'x'.repeat(200000); const large = Array.from({ length: 8 }, () => text);`;
+          const run = async (getter: string) =>
+            (await vm.run(`${list} ${large} return { get early() { ${getter} return 1; }, large };`)).error?.code;
+
+          expect(await run('')).toBe('SERIALIZATION_LIMIT_EXCEEDED');
+          expect(await run(passIt)).toBe('MEMORY_LIMIT_EXCEEDED');
+        } finally {
+          vm.dispose();
+        }
+      });
+
+      it('says how many host calls were still running', async () => {
+        let settle: (() => void) | undefined;
+        const vm = enclave({ toolHandler: () => new Promise((resolve) => (settle = () => resolve(1))) });
+        const pass = `${list} const work = async () => { await null; ${passIt} };`;
+        try {
+          const waiting = await vm.run(`${pass} const slow = callTool('slow', {}); await work(); return await slow;`);
+          expect(waiting.error).toMatchObject({ code: 'MEMORY_LIMIT_EXCEEDED', data: { pendingHostCalls: 1 } });
+          settle?.();
+
+          const alone = await vm.run(`${pass} await work();`);
+          expect(alone.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+          expect(alone.error?.data).not.toHaveProperty('pendingHostCalls');
+        } finally {
+          vm.dispose();
+        }
+      });
+    });
+
     it.each([true, false])(
       'is what a run ends with that was refused a name before (double VM: %s)',
       async (enabled) => {
