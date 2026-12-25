@@ -52,6 +52,13 @@ const PROGRAMS: Array<[string, string]> = [
      return [c, inner, first, items, left, one, ones, two, log.join()];`,
   ],
   [
+    'the value of an assignment to a pattern with a rest element, whatever its source is',
+    `let a, b, c, d; const out = []; const seen = (value) => out.push([typeof value, String(value), a, b, c, d]);
+     seen({ q: [a, ...b] = [1, 2], ...c } = 0); seen({ q: [a, ...b] = [3, 4], ...c } = -0); seen({ q: [a, ...b] = 'xy', ...c } = NaN); seen({ q: [a, ...b] = [5], ...c } = false);
+     seen({ q: [a, ...b] = [6, 7], ...c } = ''); seen([[a, ...b] = [8, 9], ...d] = ''); seen([{ length: a, ...b } = [1], ...d] = ''); seen({ q: [a, ...b] = [1, 2], ...c } = true); seen({ q: [a, ...b] = [1, 2], ...c } = 5);
+     const kept = {}; seen(kept.x = { q: [a, ...b] = [1, 2], ...c } = 0); out.push(kept, Object.is(({ q: [a, ...b] = [1], ...c } = -0), -0)); return out;`,
+  ],
+  [
     'errors of patterns',
     `const messages = []; for (const f of [() => { const [a, ...b] = null; }, () => (([a, ...b]) => b)(5), () => (({ a, ...b }) => b)(null)]) {
        try { f(); messages.push('none'); } catch (error) { messages.push(error.name); } } return messages;`,
@@ -314,6 +321,25 @@ describe('many steps', () => {
 
         expect(result.error?.message).toBeUndefined();
         expect(result.value).toEqual(['a,b', 'mine', 'mine', 'mine', '[object Array]', 'a,b']);
+      }
+    });
+
+    it('makes an error of what it is given', async () => {
+      const code = `const error = (f) => { try { return f(); } catch (e) { return e.name; } }; const types = (list) => list.map((item) => typeof item);
+        const one = new AggregateError([1n, 'b'], 5n); const two = AggregateError(new Set([1, 2])); class Mine extends AggregateError {} const mine = new Mine('ab', 'm');
+        const out = [types(one.errors), one.message, two.errors, two.message, mine.errors, mine.message, mine.name, error(() => new AggregateError(5n)), error(() => new AggregateError()), new Error(5n).message, RangeError(6n, 7n).message];
+        const log = []; const items = { get [Symbol.iterator]() { log.push('items'); return function* () { yield this === items; yield 2; }; } };
+        out.push(new AggregateError(items, { toString: () => (log.push('message'), 'm') }).errors, log, new AggregateError('\\u{1F600}'.repeat(5000)).errors.length);
+        const none = [{}, null, 5, { [Symbol.iterator]: 5 }, { [Symbol.iterator]: () => 5 }, { [Symbol.iterator]: () => ({ next: () => 5 }) }];
+        out.push(none.map((errors) => error(() => new AggregateError(errors))));
+        if (typeof SuppressedError === 'function') { const last = new SuppressedError(5n, 6n, 7n); out.push(types([last.error, last.suppressed]), last.message, types([SuppressedError(1n).error])); }
+        return out;`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(await ofEngine(code));
       }
     });
 

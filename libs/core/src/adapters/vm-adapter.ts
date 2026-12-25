@@ -1144,7 +1144,7 @@ export class VmAdapter implements SandboxAdapter {
         handedOverLimit(accountedLimit),
         executionContext.setsArrayConstructor === true,
       );
-      connectRealmAccounting(memoryTracker, realmAccounting);
+      connectRealmAccounting(memoryTracker, realmAccounting, checks.payNoted);
       airlock.chargeTo(realmAccounting as RealmAccounting);
       checks.payTo((realmAccounting as RealmAccounting).hand);
       realmRuntime.accountWith(realmAccounting as RealmAccounting);

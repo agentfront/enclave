@@ -4343,7 +4343,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
-  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting);
+  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted);
   __ag_deadlineChecks.payTo(__ag_realmAccounting.hand);
 
   noteListIterators(new vm.Script('[]').runInContext(innerContext));

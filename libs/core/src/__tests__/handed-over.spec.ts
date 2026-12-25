@@ -239,6 +239,73 @@ describe('the costs of a deadline check', () => {
     expect(names(source)).toContain('["computed","computed"]');
   });
 
+  it.each([
+    ['a function', ['() => 1', 'async () => 1', 'function () {}', 'function own() {}']],
+    ['a class', ['class {}', 'class extends Array {}', 'class { x = {}; static y = {}; }', 'class Own {}']],
+    [
+      'a class with a static member `name`',
+      [
+        'class { static name() {} }',
+        "class { static 'name'() {} }",
+        "class { static ['name']() {} }",
+        'class { static [k]() {} }',
+        "class { static get name() { return 'own'; } }",
+        'class { static set name(value) {} }',
+        "class { static name = 'own'; }",
+        'class Own { static name() {} }',
+      ],
+    ],
+    [
+      'a class that reads its name, or changes it',
+      [
+        'class { static n = this.name; }',
+        'class { static { this.n = this.name; } }',
+        "class { static { Object.defineProperty(this, 'name', { value: 'own' }); } }",
+        'class { static { delete this.name; } }',
+      ],
+    ],
+    ['anything else', ['5', '{ b: 2 }', 'null']],
+  ])('leave %s what it is where the field or the parameter is named `__proto__`', (_what, values) => {
+    const places = values.flatMap((value) => [
+      `held(new (class { a; b; c; d; e; __proto__ = ${value}; })())`,
+      `held(new (class { __proto__ = ${value}; })())`,
+      `held(new (class { '__proto__' = ${value}; b = {}; })())`,
+      `seen(((__proto__ = ${value}) => __proto__)())`,
+      `seen((({ a: [__proto__ = ${value}] = [] }) => __proto__)({}))`,
+    ]);
+    const source = `const k = ['na', 'me'].join('');
+      const seen = (value) => { if (typeof value !== 'function') return value; const { value: name, get, set } = Object.getOwnPropertyDescriptor(value, 'name') ?? {};
+        return [typeof name === 'function' ? 'method' : name, typeof get, typeof set, value.n, Reflect.ownKeys(value)]; };
+      const held = (object) => [Object.getPrototypeOf(object) === Object.prototype, Object.keys(object), seen(object['__proto__'])];
+      [${places.join(', ')}];`;
+
+    for (const withCosts of [true, false]) {
+      const ast = parse(source);
+      injectDeadlineChecks(ast, parse, withCosts);
+      expect(JSON.stringify(runInNewContext(generate(ast)))).toBe(JSON.stringify(runInNewContext(source)));
+    }
+  });
+
+  it('stand in front of what a class evaluates first that is the default of a parameter `__proto__`', () => {
+    const inClass = (written: string): string =>
+      /__proto__ = (class.*)\) => \{/.exec(injected(`f = (__proto__ = ${written}) => 1;`))?.[1] ?? '';
+    expect(inClass('class extends g() { static [k()] = 1; }')).toBe(
+      'class extends (__ag_tick(), g()) { static [k()] = 1; }',
+    );
+    expect(inClass('class { a = 1; [k()]() {} static [l()] = 1; }')).toMatch(
+      /^class \{ a = 1; \[\(__ag_tick\(\), k\(\)\)\]\(\) .* static \[l\(\)\] = 1; \}$/,
+    );
+    expect(inClass('class { a = 1; static { g(); } }')).toBe(
+      'class { static { __ag_tick(); } a = 1; static { g(); } }',
+    );
+    const source = `const log = []; const seen = (value) => (log.push(String(value)), value);
+      const f = (a = seen(1), __proto__ = class extends seen(Object) { static [seen('key')] = seen('static'); static { seen('block'); } }, b = seen(2)) => __proto__.name;
+      [f(), f.length, log.join()];`;
+    const ast = parse(source);
+    injectDeadlineChecks(ast, parse, true);
+    expect(JSON.stringify(runInNewContext(generate(ast)))).toBe(JSON.stringify(runInNewContext(source)));
+  });
+
   it('are left out without a memory limit', () => {
     const ast = parse('f = () => [];');
     injectDeadlineChecks(ast, parse);
@@ -248,9 +315,9 @@ describe('the costs of a deadline check', () => {
   type Tick = (cost?: number, refusal?: unknown) => void;
   const started = () => {
     const context: Record<string, unknown> = {};
-    const { payTo } = runInNewContext(realmTickSource(0), context) as RealmDeadlineChecks;
+    const { payTo, payNoted, end } = runInNewContext(realmTickSource(0), context) as RealmDeadlineChecks;
     const forProgram = context['__safe_costs'] as () => { spent: number };
-    return { payTo, tick: context[REALM_TICK_FN] as Tick, costs: forProgram(), forProgram };
+    return { payTo, payNoted, end, tick: context[REALM_TICK_FN] as Tick, costs: forProgram(), forProgram };
   };
 
   it('are noted in one place, which only the program gets: it asks first', () => {
@@ -308,6 +375,22 @@ describe('the costs of a deadline check', () => {
     tick(-1e15);
     tick(4096);
     expect(handed).toEqual([5000, 4096]);
+  });
+
+  it('are paid where the host asks, however few they are, and also once the script is over', () => {
+    const { payTo, payNoted, end, tick, costs } = started();
+    const handed: number[] = [];
+    payTo((bytes) => void handed.push(bytes));
+
+    tick(100);
+    costs.spent += 50;
+    payNoted();
+    expect(handed).toEqual([150]);
+    end();
+    costs.spent += 70;
+    payNoted();
+    payNoted();
+    expect(handed).toEqual([150, 70, 0]);
   });
 
   it('stay to be paid where the accounting could not be asked, which refuses nothing', () => {

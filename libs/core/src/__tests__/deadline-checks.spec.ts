@@ -188,4 +188,36 @@ describe.each([
       enclave.dispose();
     }
   }, 60_000);
+
+  // (Without a check in front of it, each takes twenty seconds: a call sorts a list and makes two more, thirteen deep)
+  const work = 'words.slice().sort(), f(n - 1).catch(String), f(n - 1).catch(String)';
+  it.each([
+    ['extends something', `class extends (n > 0 ? (${work}, null.x) : null.x) {}`],
+    ['has a computed key', `class { static [n > 0 ? (${work}, null.x) : null.x] = 1; }`],
+    ['extends another class', `class extends (n > 0 ? (${work}, Set) : Set) {}`],
+  ])(
+    'ends calls whose parameter `__proto__` has a class as its default that %s',
+    async (_what, written) => {
+      const enclave = new Enclave({ preset: 'permissive', memoryLimit: 0, timeout: 100, ...options });
+      const started = Date.now();
+      const result = await enclave.run(`
+      let word = 'xxxxxxxxxxxxxxxxxxxx';
+      ${'word = word + word; '.repeat(9)}
+      let words = [word + '3', word + '1', word + '2', word + '9', word + '5', word + '7', word + '8', word + '4'];
+      ${'words = words.concat(words); '.repeat(7)}
+      const f = async (n, __proto__ = ${written}) => 1;
+      await 0;
+      await f(13).catch(String);
+      return 1;
+    `);
+      enclave.dispose();
+
+      // (No other error: with the calls ended, the script itself can still come to its last statement)
+      expect(result.error?.message ?? 'Script execution timed out after 100ms').toBe(
+        'Script execution timed out after 100ms',
+      );
+      expect(Date.now() - started).toBeLessThan(5000);
+    },
+    60_000,
+  );
 });

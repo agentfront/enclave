@@ -102,6 +102,11 @@ export interface RealmDeadlineChecks {
    */
   payTo(hand: (bytes: number) => void): void;
   /**
+   * Hands the accounting what is noted and in no batch yet, and asks it for the total: for the host, where no check may
+   * follow (the end of the script, the start of a tool, after a getter of the result).
+   */
+  payNoted(): void;
+  /**
    * Called right before a script that is started without the `timeout` of `vm`. Until its first
    * `await` these checks stand in for it: the time counts from here, as it does for `vm`, and the
    * clock is read at least every `MAX_TICKS_PER_CLOCK_CHECK_AT_START` checks.
@@ -217,7 +222,7 @@ function namedByField({ key, value, computed }: any): any {
       prefix: true,
       argument: { type: 'Literal', value: 0, raw: '0' },
     };
-  if (computed || !/^(Arrow)?Function|^Class/.test(value.type)) return value;
+  if (computed || value.id || !/^(Arrow)?Function|^Class/.test(value.type)) return value;
   const name =
     key.type === 'PrivateIdentifier' ? { type: 'Literal', value: `#${key.name}`, raw: `'#${key.name}'` } : key;
   return {
@@ -235,11 +240,13 @@ function namedByField({ key, value, computed }: any): any {
 }
 
 /**
- * Whether the value of a field is a function or a class that gets its name from a computed key. Nothing can stand
- * before it then: it only has the name where it is written directly, and the key is evaluated once for all objects.
+ * Whether the value of a field, or of a parameter, is a function or a class that only has its name where it is written
+ * directly, so that nothing can stand before it: the name comes from a computed key, which is evaluated once for all
+ * objects, or it is `__proto__`, which in an object literal sets the prototype (see `namedByField`).
  */
-function isNamedByKey({ value, computed }: any): boolean {
-  return computed && !!value && !value.id && /^(Arrow)?Function|^Class/.test(value.type);
+function isNamedInPlace({ key, value, computed }: any): boolean {
+  const byKey = computed || (key.name ?? key.value) === '__proto__';
+  return byKey && !!value && !value.id && /^(Arrow)?Function|^Class/.test(value.type);
 }
 
 /** `#name;` in a class: a field that no code sees. */
@@ -264,6 +271,58 @@ function unusedPrivateName(program: any): string {
   return name;
 }
 
+/** Put the check in front of what a class evaluates first: what it extends, its first computed key, or its static part. */
+function guardClass(node: any): void {
+  const keyed = node.body.body.find((member: any) => member.computed);
+  if (node.superClass) node.superClass = precede(node.superClass);
+  else if (keyed) keyed.key = precede(keyed.key);
+  else node.body.body.unshift({ type: 'StaticBlock', body: [tickStatement()] });
+}
+
+/** Whether an expression is a plain value that is no object. */
+function isPlainPrimitive(node: any): boolean {
+  return node.type === 'Literal' ? !node.regex : /^(Unary|Binary)Expression$/.test(node.type) && isPlainValue(node);
+}
+
+/** Whether an expression is a plain value: evaluating it runs no other code, also not by reading or converting an object. */
+function isPlainValue(node: any): boolean {
+  switch (node?.type) {
+    case undefined:
+    case 'Literal':
+    case 'Identifier':
+    case 'ThisExpression':
+    case 'FunctionExpression':
+    case 'ArrowFunctionExpression':
+      return true;
+    case 'TemplateLiteral':
+      return node.expressions.length === 0;
+    case 'ArrayExpression':
+      return node.elements.every(isPlainValue);
+    case 'ObjectExpression':
+      return node.properties.every(({ type, computed, value }: any) => {
+        return type === 'Property' && !computed && isPlainValue(value);
+      });
+    case 'UnaryExpression':
+      return /^(!|void|typeof)$/.test(node.operator) ? isPlainValue(node.argument) : isPlainPrimitive(node.argument);
+    case 'BinaryExpression':
+      return isPlainPrimitive(node.left) && isPlainPrimitive(node.right);
+    case 'LogicalExpression':
+      return isPlainValue(node.left) && isPlainValue(node.right);
+    case 'ConditionalExpression':
+      return isPlainValue(node.test) && isPlainValue(node.consequent) && isPlainValue(node.alternate);
+    case 'ClassExpression':
+      return (
+        !node.superClass &&
+        node.body.body.every((member: any) => {
+          if (member.type === 'StaticBlock' || member.computed) return false;
+          return member.type === 'MethodDefinition' || !member.static || isPlainValue(member.value);
+        })
+      );
+    default:
+      return false;
+  }
+}
+
 /**
  * Put the check in front of everything a parameter evaluates before the function body starts:
  * a default value (`(a = expr) => ...`, also inside a destructuring pattern) and a computed key
@@ -276,7 +335,11 @@ function guardParameter(pattern: any): void {
       // (A function that is written there runs later, and has a check of its own)
       if (!/^(Arrow)?Function/.test(pattern.right.type)) {
         const { left, right } = pattern;
-        pattern.right = precede(namedByField({ key: left, value: right, computed: left.type !== 'Identifier' }));
+        if (left.type === 'Identifier' && isNamedInPlace({ key: left, value: right, computed: false })) {
+          guardClass(right);
+        } else {
+          pattern.right = precede(namedByField({ key: left, value: right, computed: left.type !== 'Identifier' }));
+        }
       }
       guardParameter(pattern.left);
       break;
@@ -301,6 +364,13 @@ function guardParameter(pattern: any): void {
     default:
       break;
   }
+}
+
+function guardField(field: any): boolean {
+  if (!field) return false;
+  if (isNamedInPlace(field)) guardClass(field.value);
+  else field.value = precede(namedByField(field));
+  return true;
 }
 
 /** What a call of the function makes by its syntax, and by the lists of arguments it asks for. */
@@ -392,6 +462,23 @@ export function injectDeadlineChecks(
   // (The walk is from the inside out: the functions and loops inside of a body have their checks when it is measured)
   const onFunction = (node: any): void => count(guardFunction(node, costs && costOfCall(node, costs)));
   const onLoop = (node: any): void => count(guardLoop(node, costs && costOfPass(node, costs)));
+  const noteFields = (body: any[]): void => {
+    if (!costs) return;
+    // What a field holds is made for each object of the class, which has room for some. The first pays for the rest
+    const fields = body.filter((node: any) => node.type === 'PropertyDefinition' && !node.static);
+    const paying = fields.filter((field: any) => !isNamedInPlace(field));
+    const others = fields.filter(isNamedInPlace).map(({ value }: any) => value);
+    let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(others);
+    if (bytes > 0 && paying.length === 0) {
+      paying.push(privateField(unusedPrivateName(ast)));
+      body.push(paying[0]);
+    }
+    for (const field of paying) {
+      bytes += costs.of(field.value);
+      if (bytes > 0) field.value = precede(namedByField(field), spend(bytes));
+      bytes = 0;
+    }
+  };
   walk.simple(ast, {
     ArrowFunctionExpression: onFunction,
     FunctionExpression: onFunction,
@@ -402,21 +489,14 @@ export function injectDeadlineChecks(
     WhileStatement: onLoop,
     DoWhileStatement: onLoop,
     ClassBody: ({ body }: any) => {
-      if (!costs) return;
-      // What a field holds is made for each object of the class, which has room for some. The first pays for the rest
-      const fields = body.filter((node: any) => node.type === 'PropertyDefinition' && !node.static);
-      const paying = fields.filter((field: any) => !isNamedByKey(field));
-      const others = fields.filter(isNamedByKey).map(({ value }: any) => value);
-      let bytes = Math.max(0, fields.length - FREE_MEMBERS) * PRICES.member + costs.of(others);
-      if (bytes > 0 && paying.length === 0) {
-        paying.push(privateField(unusedPrivateName(ast)));
-        body.push(paying[0]);
-      }
-      for (const field of paying) {
-        bytes += costs.of(field.value);
-        if (bytes > 0) field.value = precede(namedByField(field), spend(bytes));
-        bytes = 0;
-      }
+      const [field, ofClass] = [false, true].map((isStatic) =>
+        body.find((node: any) => {
+          return node.type === 'PropertyDefinition' && node.static === isStatic && !isPlainValue(node.value);
+        }),
+      );
+      noteFields(body);
+      count(guardField(field));
+      count(guardField(ofClass));
     },
   });
 
@@ -484,15 +564,12 @@ export function realmTickSource(timeoutMs: number): string {
       message = refusal;
       return;
     }
-    var bytes = costs.spent;
-    costs.spent = 0;
-    if (hand === null) return;
+    // (Paid off after the call: at a full stack it can fail, and the next check pays)
+    if (hand !== null) hand(typeof costs.spent === 'number' ? costs.spent : 0);
     try {
-      hand(bytes);
+      costs.spent = 0;
     } catch (error) {
-      // (At a full stack it can be the call that failed: the next check pays)
-      costs.spent += bytes;
-      throw error;
+      // A script that runs without the transform can take the counter, and freeze it
     }
   }
   function check() {
@@ -547,6 +624,9 @@ export function realmTickSource(timeoutMs: number): string {
     },
     payTo: function (accounting) {
       hand = accounting;
+    },
+    payNoted: function () {
+      pay();
     },
     scriptStarts: function () {
       starting = true;

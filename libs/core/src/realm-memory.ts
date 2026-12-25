@@ -625,6 +625,12 @@ export const REALM_ACCOUNTING_SOURCE = `
     return snapshot(receiver, length, true);
   }
 
+  /** Whether an object holds a member itself, as a value: reading it runs no code. */
+  function holdsValue(holder, key) {
+    var held = getOwnPropertyDescriptor(holder, key);
+    return held !== undefined && 'value' in held;
+  }
+
   /**
    * Whether a built-in that moves the slots of its receiver can be given the receiver itself:
    * an array, or an object whose length is a number it holds (checked here) or that has none.
@@ -2005,7 +2011,8 @@ export const REALM_ACCOUNTING_SOURCE = `
             var refusal = null;
             var plain = false;
             try {
-              plain = isPlainList(items);
+              // (The engine reads \`resolve\` before the list: a getter there, or another class, can be code of the script)
+              plain = isPlainList(items) && (typeof items === 'string' || (this === PromiseCtor && holdsValue(PromiseCtor, 'resolve')));
               if (plain) {
                 var length = itemsOf(items, 0);
                 checkLength(length, label);
@@ -2092,19 +2099,39 @@ export const REALM_ACCOUNTING_SOURCE = `
         cannotInstall(Ctor.name);
       }
     }
-    // An error is paid for where it is made, whoever calls its constructor. (Its text can be one of a BigInt)
+    // An error is paid for where it is made, whoever calls its constructor. (Its message can be the text of a BigInt)
     function measuredError(name) {
       var Ctor = globalThis[name];
       if (typeof Ctor !== 'function') return;
+      var message = name === 'AggregateError' ? 1 : name === 'SuppressedError' ? 2 : 0;
       var ofError = function (given) {
         hand(PRICE.error);
         var list = [];
-        for (var i = 0; i < given.length; i++) list[i] = asText(given[i]);
+        for (var i = 0; i < given.length; i++) list[i] = i === message ? asText(given[i]) : given[i];
+        if (name === 'AggregateError' && list.length > 0) list[0] = errorsOf(list[0]);
         return list;
       };
+      // The errors an AggregateError is given are copied into one list, held to the limit like that of \`Array.from\`. The
+      // engine reads their Symbol.iterator after the message, the options and \`prototype\`, each of which can be code of
+      // the script: what they are goes through is only known then, for a list and a text too
+      var errorsOf = function (items) {
+        if (items === null || items === undefined) return items;
+        var counted = {};
+        counted[iteratorSymbol] = { get: function () {
+          var iterate = items[iteratorSymbol];
+          if (typeof iterate !== 'function') throw new TypeErrorCtor(labelOf(items) + ' is not iterable (cannot read property Symbol(Symbol.iterator))');
+          return function () { return countedSteps(apply(iterate, items, []), oneList(name)); };
+        } };
+        return objectCreate(null, counted);
+      };
+      // (That list is new, and counts toward the second total)
+      var made = function (error) {
+        if (name === 'AggregateError') handResult(error.errors);
+        return error;
+      };
       var traps = objectCreate(null);
-      traps.apply = function (target, self, given) { return apply(target, self, ofError(given)); };
-      traps.construct = function (target, given, newTarget) { return construct(target, ofError(given), newTarget); };
+      traps.apply = function (target, self, given) { return made(apply(target, self, ofError(given))); };
+      traps.construct = function (target, given, newTarget) { return made(construct(target, ofError(given), newTarget)); };
       standsFor(Ctor, traps, globalThis);
     }
     var errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'SuppressedError'];
@@ -2569,7 +2596,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   }
   /** The value of an assignment to a pattern */
   function sourceOf(value) {
-    return (isObject(value) && apply(getSource, standsForSource, [value])) || value;
+    var source = isObject(value) ? apply(getSource, standsForSource, [value]) : undefined;
+    return source === undefined ? value : source;
   }
   function partFor(shape, index) {
     return index < shape.parts.length ? shape.parts[index] : null;

@@ -462,11 +462,18 @@ function isRealmAccounting(value: unknown): value is RealmAccounting {
   return typeof accounting.chargePending === 'function' && typeof accounting.noteRefusal === 'function';
 }
 
-/** Tells a realm's accounting of each refusal: after one it still charges in batches, after two it refuses before adding. */
-export function connectRealmAccounting(tracker: MemoryTracker | undefined, accounting: unknown): void {
+/**
+ * Tells a realm's accounting of each refusal: after one it still charges in batches, after two it refuses before adding.
+ * `payNoted` is that of the realm's checks (see ./deadline-guard).
+ */
+export function connectRealmAccounting(
+  tracker: MemoryTracker | undefined,
+  accounting: unknown,
+  payNoted: () => void,
+): void {
   if (tracker === undefined || !isRealmAccounting(accounting)) return;
   tracker.onRefusal((count) => accounting.noteRefusal(count));
-  tracker.onAsk(() => accounting.hand(0));
+  tracker.onAsk(payNoted);
 }
 
 /** Charges what a realm still holds back at the end of a run; returns the refusal where it is the run's first. */

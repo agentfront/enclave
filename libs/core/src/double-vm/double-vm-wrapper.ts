@@ -130,9 +130,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
         (type: string) => {
           if (!policyViolation.type) policyViolation.type = String(type);
         },
-        (accounting: unknown) => {
+        (accounting: unknown, payNoted: () => void) => {
           realmAccounting = accounting;
-          connectRealmAccounting(memoryTracker, accounting);
+          connectRealmAccounting(memoryTracker, accounting, payNoted);
         },
       );
       this.parentContext = parentContext;
@@ -341,7 +341,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     executionContext: ExecutionContext,
     memoryTracker: MemoryTracker | undefined,
     reportViolation: (type: string) => void,
-    receiveRealmAccounting: (accounting: unknown) => void,
+    receiveRealmAccounting: (accounting: unknown, payNoted: () => void) => void,
   ): vm.Context {
     const { stats, config } = executionContext;
 

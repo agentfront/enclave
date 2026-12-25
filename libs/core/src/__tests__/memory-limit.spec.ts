@@ -184,12 +184,21 @@ describe('MemoryTracker', () => {
         const tracker = new MemoryTracker({ memoryLimit: 1000 });
         tracker.start();
         const realm = accounting(tracker, 0);
-        connectRealmAccounting(tracker, realm);
+        connectRealmAccounting(tracker, realm, () => undefined);
         expect(realm.refusals()).toBe(0);
         expect(() => tracker.track(1500)).toThrow(MemoryLimitError);
         expect(realm.refusals()).toBe(1);
         expect(() => tracker.track(8)).toThrow(MemoryLimitError);
         expect(realm.refusals()).toBe(2);
+      });
+
+      it('is that of the second total where what is still noted passes it', () => {
+        const tracker = new MemoryTracker({ memoryLimit: 1000 });
+        tracker.start();
+        const realm = accounting(tracker, 0);
+        connectRealmAccounting(tracker, realm, () => tracker.refuseHandedOver());
+        expect(chargeAtEnd(tracker, realm)).toBe(tracker.getHandedOverRefusal());
+        expect(tracker.getHandedOverRefusal()).toBeInstanceOf(MemoryLimitError);
       });
     });
 

@@ -30,7 +30,6 @@ import { createSafeError } from './safe-error';
 import { globalFunctionLimitMessage } from './tool-bridge';
 import { GROWING_TEXT_METHODS } from './realm-memory';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
-import type { HostActivity } from './execution-deadline';
 
 const ReflectApply = Reflect.apply;
 const ReflectOwnKeys = Reflect.ownKeys;
@@ -876,8 +875,8 @@ function invokeGlobalFunction(
   thisArg: unknown,
   args: unknown,
   limits: ResultLimits,
+  context: ExecutionContext,
   unwrap?: UnwrapSandboxValue,
-  activity?: HostActivity,
 ): GlobalCallOutcome | Promise<GlobalCallOutcome> {
   if (typeof fn !== 'function') {
     return { ok: false, name: 'TypeError', message: 'Global is not a function' };
@@ -896,16 +895,23 @@ function invokeGlobalFunction(
   // Not started unless it has room to finish and to hand back what it returns (./stack-reserve).
   // Asked here, after the arguments are copied and right before the call, so that the answer
   // holds for the function itself, whatever lies between the script and this frame.
+  // The copy ran the getters of the script: the run can be over since, and starts nothing then.
   let room = false;
+  let over = false;
   try {
+    over = context.aborted;
     room = hasHostStackReserve();
   } catch {
     // No room even to ask
+  }
+  if (over) {
+    return { ok: false, name: 'Error', message: 'Execution aborted' };
   }
   if (!room) {
     return { ok: false, name: 'RangeError', message: STACK_EXHAUSTED_MESSAGE };
   }
 
+  const activity = context.hostActivity;
   let result: unknown;
   try {
     // In the async context of the caller of run(), not in the script's (see ./async-context)
@@ -954,7 +960,7 @@ export function createHostGlobalFunctionInvoker(
 ): (fn: unknown, thisArg: unknown, args: unknown) => string | Promise<string> {
   const limits = resultLimits(context);
   return (fn, thisArg, args) => {
-    const outcome = invokeGlobalFunction(fn, thisArg, args, limits, undefined, context.hostActivity);
+    const outcome = invokeGlobalFunction(fn, thisArg, args, limits, context);
     return outcome instanceof Promise ? outcome.then(toEnvelope) : toEnvelope(outcome);
   };
 }
@@ -1052,7 +1058,7 @@ export function createGlobalFunctionGate(
       refuseByPolicy(context);
 
       const receiver = isHostValue(thisArg) ? thisArg : undefined;
-      const outcome = invokeGlobalFunction(target, receiver, args, limits, unwrap, context.hostActivity);
+      const outcome = invokeGlobalFunction(target, receiver, args, limits, context, unwrap);
       if (outcome instanceof Promise) {
         return realm.adoptPromise(outcome.then(settle));
       }
