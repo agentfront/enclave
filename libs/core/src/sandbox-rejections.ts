@@ -156,7 +156,8 @@ const handedOn = new WeakSet<object>();
  * Takes what a script read from an object of the host, and hands it on.
  *
  * A promise that a getter gives, or a proxy of the host, is made for whoever reads it, like the result of a function: when a
- * script reads it, it is the script's. A promise that is stored in the object is the application's and is left as it is.
+ * script reads it, it is the script's. A promise that is stored in the object is the application's and is left as it is, and so
+ * is what a built-in method reads from a list of the host: the engine reads it, and no value passes here.
  *
  * @param holder The object it was read from
  * @param property The property that was read
