@@ -1645,6 +1645,8 @@ export class VmAdapter implements SandboxAdapter {
           executionContext.toolNamespaces,
         )) {
           for (const name of [binding.name, `__safe_${binding.name}`]) {
+            // (A function of the runtime keeps its name: the script reads the namespace under its plain one)
+            if (name !== binding.name && name in baseSandbox) continue;
             Object.defineProperty(baseSandbox, name, {
               value: binding.value,
               writable: false,

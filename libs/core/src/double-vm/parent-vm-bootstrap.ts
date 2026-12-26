@@ -4622,6 +4622,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         configurable: false,
         enumerable: false
       });
+      // (A function of the runtime keeps its name: the script reads the namespace under its plain one)
+      if (__ag_getOwnPropertyDescriptor(innerContext, '__safe_' + toolNamespaceName)) continue;
       __ag_defineProperty(innerContext, '__safe_' + toolNamespaceName, {
         value: toolNamespace,
         writable: false,
