@@ -29,8 +29,8 @@ const CONFLICT_STATES = {
   DD: 'deleted on both sides',
 };
 
-/** The first and the last line of a conflict. Git writes a label behind both; `=======` can also underline a heading. */
-const CONFLICT_MARKERS = /^(<{7}|>{7})( .*)?$/gm;
+/** The lines of a conflict that Git writes a label behind. The fourth, `=======`, can also underline a heading. */
+const CONFLICT_MARKERS = /^(<{7}|\|{7}|>{7})( .*)?$/gm;
 
 const ANSWER_SCHEMA = {
   type: 'object',

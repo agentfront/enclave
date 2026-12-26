@@ -161,7 +161,7 @@ const SWITCHED_OFF_WARNINGS = {
   validate:
     "[SECURITY WARNING] validate: false: scripts are not validated or pre-scanned before they run, and the realm keeps the standard globals the security level does not remove (realmGlobals defaults to 'security-level'). Run code you do not trust with validation on.",
   transform:
-    '[SECURITY WARNING] transform: false: loops are not counted against maxIterations, Set and Map entries are not charged to memoryLimit, and timeout does not stop the script after its first await. Run code you do not trust with the transform on.',
+    '[SECURITY WARNING] transform: false: loops are not counted against maxIterations, the objects, lists and functions a script writes are not counted toward memoryLimit, and timeout does not stop the script after its first await. Run code you do not trust with the transform on.',
 } as const;
 
 const warnedSwitches = new Set<keyof typeof SWITCHED_OFF_WARNINGS>();

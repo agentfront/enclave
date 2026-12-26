@@ -22,6 +22,7 @@
 
 import { parentPort } from 'worker_threads';
 import crypto from 'crypto';
+import { getHeapStatistics } from 'v8';
 import { TOOL_NAMESPACE_TOOL_NAME_PATTERN } from '@enclave-vm/ast';
 import type {
   MainToWorkerMessage,
@@ -339,12 +340,14 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
  * long as they keep running, this thread cannot start the next script. The confirmation is sent
  * from the next turn of the event loop, which is only reached when every job the script queued
  * has run and queued nothing more. The pool gives this worker to nobody before it arrives, and
- * ends the worker when it does not.
+ * ends the worker when it does not. It says what this worker still holds, too: with much of its
+ * memory taken, the worker is replaced.
  */
 function confirmIdle(requestId: string): void {
   nextEventLoopTurn(() => {
     try {
-      sendMessage({ type: 'idle', requestId });
+      const { used_heap_size: heapUsed, external_memory: external } = getHeapStatistics();
+      sendMessage({ type: 'idle', requestId, held: { heapUsed, external } });
     } catch {
       // Without the confirmation the pool replaces this worker
     }

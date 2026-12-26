@@ -45,14 +45,15 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
       if ((',' + blocked + ',').indexOf(',' + names[i] + ',') < 0) safe[names[i]] = RealmReflect[names[i]];
     }
     if (safe.apply) {
-      safe.apply = function apply(target, self, args) {
+      // (Written as members: like the built-ins they have no prototype)
+      safe.apply = { apply(target, self, args) {
         return realmApply(target, self, typeof target === 'function' ? argumentList(args, 'Reflect.apply') : args);
-      };
+      } }.apply;
     }
     if (safe.ownKeys) {
-      safe.ownKeys = function ownKeys(target) {
+      safe.ownKeys = { ownKeys(target) {
         return accounting.nameList(realmOwnKeys(target));
-      };
+      } }.ownKeys;
     }
     safe.construct = function construct(target, args) {
       if (

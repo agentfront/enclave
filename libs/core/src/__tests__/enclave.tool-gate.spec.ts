@@ -18,6 +18,8 @@
  * @packageDocumentation
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { Enclave } from '../enclave';
 import type { CreateEnclaveOptions, ToolHandler } from '../types';
 
@@ -42,6 +44,26 @@ const ALL_ADAPTERS = [DOUBLE_VM, SINGLE_VM, WORKER_POOL];
 
 /** Anything that looks like a host file location: an absolute path or `file.ext:line:col`. */
 const HOST_LOCATION = /(\/[\w.@-]+){2,}|\\[\w.@-]+\\|\.[cm]?[jt]s:\d+|:\d+:\d+/;
+
+/** The names of the runtime's functions in a script, without their prefix, that a tool namespace may have as well */
+const RUNTIME_NAMES = (() => {
+  const src = path.join(__dirname, '..');
+  const files = (fs.readdirSync(src, { recursive: true }) as string[]).filter(
+    (file) => file.endsWith('.ts') && !file.includes('__tests__'),
+  );
+  const names = files.flatMap((file) =>
+    [...fs.readFileSync(path.join(src, file), 'utf8').matchAll(/\b__safe_([a-zA-Z]\w*)/g)].map(([, name]) => name),
+  );
+  return [...new Set(names)].sort().filter((name) => {
+    try {
+      new Enclave({ toolNamespaces: { [name]: ['list'] } }).dispose();
+      return true;
+    } catch {
+      // (A reserved word, or a global of the sandbox)
+      return false;
+    }
+  });
+})();
 
 const created: Enclave[] = [];
 
@@ -160,6 +182,30 @@ describe('toolNamespaces', () => {
 
       expect(result.error).toBeUndefined();
       expect(result.value).toEqual({ keys: ['add', 'multiply'], proto: true, frozen: true, kind: 'function' });
+    });
+
+    it('allows namespaces with the names of functions of the runtime', async () => {
+      expect(RUNTIME_NAMES).toEqual(expect.arrayContaining(['concat', 'costs', 'refusedKey', 'set', 'times']));
+      const enclave = makeEnclave(adapter, {
+        toolHandler: async (name) => name,
+        toolNamespaces: Object.fromEntries(RUNTIME_NAMES.map((name) => [name, ['list']])),
+        maxToolCalls: RUNTIME_NAMES.length,
+      });
+
+      const result = await enclave.run(`
+        const called = [${RUNTIME_NAMES.map((name) => `await ${name}.list()`).join(', ')}];
+        // What the runtime does under these names goes on
+        const items = [1, 2, 3];
+        const key = 'k' + items.length;
+        const collect = ({ a, ...others }, ...more) => [a, others, more];
+        let text = '';
+        for (const item of items) { text += item + \`-\${item};\`; }
+        return [called, text, collect({ a: 1, [key]: 2 }, 3), [...items, ...items].map((item) => item * 2).length];
+      `);
+
+      expect(result.error).toBeUndefined();
+      const called = RUNTIME_NAMES.map((name) => `${name}.list`);
+      expect(result.value).toEqual([called, '1-1;2-2;3-3;', [1, { k3: 2 }, [3]], 6]);
     });
 
     it('allows methods named like string and regex methods', async () => {
