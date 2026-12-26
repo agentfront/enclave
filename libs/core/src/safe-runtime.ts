@@ -148,15 +148,13 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     args: Record<string, unknown>,
     options?: CallToolOptions,
   ): Promise<unknown> {
-    const throwOnError = readThrowOnError(options);
-
     // Check if aborted
     // SECURITY: Use createSafeError to prevent prototype chain escape attacks
     if (context.aborted) {
       throw createSafeError('Execution aborted');
     }
 
-    // Increment tool call count
+    // Count the call before anything is done with it: one that is refused below counts as well
     stats.toolCallCount++;
 
     // Check tool call limit
@@ -166,6 +164,8 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
         `Maximum tool call limit exceeded (${config.maxToolCalls}). ` + `This limit prevents runaway script execution.`,
       );
     }
+
+    const throwOnError = readThrowOnError(options);
 
     // Validate inputs
     if (typeof toolName !== 'string' || !toolName) {

@@ -259,7 +259,7 @@ The security level sets the defaults of the limits, the globals a script may use
 | A refused `constructor`                      | throws   | throws   | throws               | allowed             |
 | Other refused properties                     | throw    | throw    | throw                | read as `undefined` |
 
-The values are exported as `SECURITY_LEVEL_CONFIGS`.
+The values are exported as `SECURITY_LEVEL_CONFIGS`. Where a refused property reads as `undefined`, a write to it is a `TypeError` and changes nothing.
 
 ```typescript
 import { Enclave } from '@enclave-vm/core';
@@ -419,7 +419,7 @@ const result = await enclave.run(script, undefined, {
 ```
 
 - A listed call skips the rate limit and the suspicious-sequence detectors (the first run passed them there), and on the worker pool `maxMessagesPerSecond`; the operation-name patterns still apply. It enters their history at its original time, moved so that the latest replayed call is now, and the live calls after the replay are judged against that history: a delete right after the replay is a delete after access when the replayed read was less than 30 seconds before the latest replayed call in the first run.
-- A call is replayed only while it is the next one listed: the same `callIndex` and the same tool. The first call that is not, and every call after it, is live and checked in full.
+- A call is replayed only while it is the next one listed: the same `callIndex` and the same tool. A call that is not is live and checked in full. The first live call that passes the checks ends the replay, and every call after it is live too. A call the enclave refuses (for its size or its name, by the rate limit or a detector) is not recorded: it does not end the replay, and it does not count toward the rate limit or the detectors. `maxToolCalls` counts it.
 - `replayedCallsResumeAtMs` (optional) is when the first run reached the call this run continues live with, the call it paused at, in milliseconds from its start. Without it the latest replayed call is placed at now, so the time between it and the paused call is lost: a list, a call that took 5 seconds, then a send that paused, is refused on resume as a list followed at once by a send. With it, that moment is placed at now at the first live operation after the replay (a tool call or a call into a function in `globals`), and the replayed calls keep their original distance to it. It applies only when every listed call was replayed; a run that leaves the list early keeps the latest replayed call at now. It needs `replayedCalls` and must be a finite number not below the last `elapsedMs`, otherwise `run()` throws a `TypeError`.
 - Calls to functions in `globals` are not listed: they run again, under the rate limit.
 - The list is checked when `run()` is called: at most `maxToolCalls` entries, `callIndex` an integer from 0 that increases, `toolName` of 1 to 256 characters, `elapsedMs` a finite number from 0 that does not decrease. Anything else is a `TypeError`, and the script does not run. The script cannot see or change the list.
@@ -429,7 +429,9 @@ const result = await enclave.run(script, undefined, {
 ```typescript
 import * as enclaveCore from '@enclave-vm/core';
 
-const canReplay = enclaveCore.ENCLAVE_RUN_FEATURES?.includes('replayed-calls') ?? false;
+// The types of an older version have no such export either, so it is read as an optional one
+const { ENCLAVE_RUN_FEATURES } = enclaveCore as { ENCLAVE_RUN_FEATURES?: readonly string[] };
+const canReplay = ENCLAVE_RUN_FEATURES?.includes('replayed-calls') ?? false;
 ```
 
 #### Calls the Enclave Refused

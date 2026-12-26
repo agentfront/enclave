@@ -251,6 +251,41 @@ describe('cherry-pick-conflict', () => {
     assert.equal(git('rev-parse', 'HEAD'), shas.main);
   });
 
+  test('finish looks for markers in every file the resolution changes, not only in those that conflicted', async () => {
+    const resolve = async (files) => {
+      await start([shas.second]);
+      await fs.writeFile(path.join(repo, 'shared.txt'), 'one\ntwo, merged\nthree\n');
+      await fs.rm(path.join(repo, 'helper.txt'));
+      for (const [file, content] of Object.entries(files)) await fs.writeFile(path.join(repo, file), content);
+      await answer({ resolved: true, summary: 'Merged.', files: [] });
+      return script('finish');
+    };
+
+    const marked = 'ours\n=======\ntheirs\n>>>>>>> the change\n';
+    assert.equal((await resolve({ 'notes.txt': marked, 'plain.txt': 'plain\n' })).status, 1);
+    assert.match(await note(), /conflict markers are left in `notes\.txt`\.\n$/);
+    assert.equal(git('rev-parse', 'HEAD'), shas.main);
+    assert.equal(git('status', '--porcelain'), '');
+
+    // The underline of a heading is no conflict
+    const heading = await resolve({ 'heading.md': 'Heading\n=======\n' });
+    assert.equal(heading.status, 0, heading.stderr);
+    assert.equal(git('rev-parse', 'HEAD~1'), shas.main);
+
+    // Marker lines a file had before can stay, and do not stand in for those of a conflict
+    git('checkout', '-q', '-f', '-B', 'cherry-pick', shas.main);
+    const guide = '<<<<<<< mine\none\n=======\ntwo\n>>>>>>> yours\n';
+    const withGuide = await commit('docs: conflicts', { 'guide.md': guide });
+    const kept = await resolve({ 'guide.md': `${guide}\nmore\n` });
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.equal(git('rev-parse', 'HEAD~1'), withGuide);
+
+    git('checkout', '-q', '-f', '-B', 'cherry-pick', withGuide);
+    const conflict = '<<<<<<< HEAD\none\n=======\ntwo\n>>>>>>> the change\n';
+    assert.equal((await resolve({ 'guide.md': conflict })).status, 1);
+    assert.match(await note(), /conflict markers are left in `guide\.md`\.\n$/);
+  });
+
   test('verify keeps a resolution that passes the checks, and drops one that fails them', async () => {
     const resolve = async () => {
       await start([shas.second]);

@@ -114,6 +114,8 @@ const enclave = new Enclave({
 });
 ```
 
+At this level a refused property such as `__proto__` reads as `undefined` instead of ending the access with an error. A write to it is a `TypeError` and changes nothing, and a `delete` with such a key removes nothing.
+
 <Warning>
   Use `STRICT` for any untrusted code, including AI-generated scripts from external sources or user-submitted scripts.
 </Warning>

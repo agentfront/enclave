@@ -16,7 +16,7 @@ export const ENCLAVE_RUN_FEATURES: readonly string[] = Object.freeze([
 ]);
 
 export interface ReplayedCallOptions {
-  /** The replayed calls, in call order: exempt from the rate limit and the sequence detectors, kept in their history at their original times */
+  /** The replayed calls, in call order: exempt from the rate limit and the sequence detectors, kept in their history at their original distances, moved so that the latest one is at now */
   replayedCalls?: readonly ReplayedCall[];
   /** When the first run reached the call this run continues live with, in ms from its start: that moment maps to now */
   replayedCallsResumeAtMs?: number;
@@ -84,15 +84,15 @@ export class ReplayedCallCursor {
     return this.nextListedCall < this.listedCalls.length;
   }
 
+  /** The listed call this one replays, if it does. Changes nothing: the call may still be refused. */
   match(toolName: string): ReplayedCall | undefined {
     const listed = this.listedCalls[this.nextListedCall];
-    if (listed && listed.callIndex === this.passedCalls && listed.toolName === toolName) return listed;
-    this.nextListedCall = this.listedCalls.length;
-    return undefined;
+    return listed?.callIndex === this.passedCalls && listed.toolName === toolName ? listed : undefined;
   }
 
+  /** A call that no check refused: the first one that is not a replayed call ends the replay */
   pass(replayed: ReplayedCall | undefined): void {
-    if (replayed) this.nextListedCall++;
+    this.nextListedCall = replayed ? this.nextListedCall + 1 : this.listedCalls.length;
     this.passedCalls++;
   }
 }

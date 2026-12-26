@@ -31,8 +31,8 @@
  *   node scripts/cherry-pick-stack.mjs branch <pr-number> <branch> <base>
  *
  * `branch` says, as JSON, what the single-PR job does with its cherry-pick branch when origin has it already (see
- * `decideExistingBranch`): it never deletes a branch an open PR uses, and prints the comment for a branch it leaves
- * alone. `<base>` is the branch the pick is made onto, fetched as origin/<base>.
+ * `decideExistingBranch`): it never deletes a branch an open PR uses or is based on, and prints the comment for a
+ * branch it leaves alone. `<base>` is the branch the pick is made onto, fetched as origin/<base>.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -399,18 +399,22 @@ export const WORKFLOW_COMMITTER = 'github-actions[bot]@users.noreply.github.com'
 
 /**
  * What the single-PR job does with its cherry-pick branch when origin may have it already. `sha` is the branch's
- * head on origin ('' for none), `pullRequests` the PRs from it (`gh pr list --head <branch> --state all --json
- * url,state,headRefOid`) and `committers` the committer emails of its commits the base lacks.
+ * head on origin ('' for none), `pullRequests` the PRs from it, `basedOnBranch` the open PRs onto it (`gh pr list
+ * --json url,state,headRefOid`) and `committers` the committer emails of its commits the base lacks.
  *
- * `create`: no such branch. `keep`: an open PR uses it (a cherry-pick opened by hand, or by an earlier run), so the
- * run leaves it and its PR alone. `replace`: nothing on it would be lost, as the base has its commits, its merged PR
- * carried them, or they are all the workflow's own leftover picks, so the run deletes it and starts over, as it
- * always did. `leave`: it holds someone else's commits and no open PR, so the run leaves it alone too.
+ * `create`: no such branch. `keep`: an open PR uses it (a cherry-pick opened by hand, or by an earlier run) or is
+ * stacked on it, so the run leaves it and that PR alone. `replace`: nothing on it would be lost, as the base has its
+ * commits, its merged PR carried them, or they are all the workflow's own leftover picks, so the run deletes it and
+ * starts over, as it always did. `leave`: it holds someone else's commits and no open PR, so the run leaves it alone
+ * too.
  */
-export function decideExistingBranch({ sha = '', pullRequests = [], committers = [] }) {
+export function decideExistingBranch({ sha = '', pullRequests = [], basedOnBranch = [], committers = [] }) {
   if (!sha) return { action: 'create' };
   const open = pullRequests.find((pullRequest) => pullRequest.state === 'OPEN');
   if (open) return { action: 'keep', reason: 'open-pull-request', pullRequest: open.url };
+  if (basedOnBranch.length > 0) {
+    return { action: 'keep', reason: 'base-of-pull-request', pullRequest: basedOnBranch[0].url };
+  }
   if (committers.length === 0) return { action: 'replace', reason: 'on-base' };
   if (pullRequests.some((pullRequest) => pullRequest.state === 'MERGED' && pullRequest.headRefOid === sha)) {
     return { action: 'replace', reason: 'merged' };
@@ -420,8 +424,17 @@ export function decideExistingBranch({ sha = '', pullRequests = [], committers =
 }
 
 /** The comment a run that left the branch alone posts on the merged PR. */
-export function renderBranchLeftAlone({ action, pullRequest = null }, { number, branch, base }) {
+export function renderBranchLeftAlone({ action, reason, pullRequest = null }, { number, branch, base }) {
   const rerun = `re-run the **${WORKFLOW_NAME}** run of #${number}`;
+  if (reason === 'base-of-pull-request') {
+    return [
+      '## Cherry-pick branch left as it is',
+      '',
+      `${pullRequest} is open against \`${branch}\`, and deleting that branch would close it, so this run left the branch alone: it did not cherry-pick #${number}, push, or open an issue.`,
+      '',
+      `If \`${base}\` still needs #${number}, merge or close that PR first, or give it another base, then ${rerun}.`,
+    ].join('\n');
+  }
   if (action === 'keep') {
     return [
       '## Cherry-pick PR already open',
@@ -449,6 +462,13 @@ function remoteHead(branch) {
   return line ? line.split('\t')[0] : '';
 }
 
+/** The PRs from a branch (`--head`) or onto it (`--base`) in one state, the newest 100. */
+function listPullRequests(side, branch, state) {
+  const fields = 'url,state,headRefOid';
+  const listed = run('gh', ['pr', 'list', side, branch, '--state', state, '--limit', '100', '--json', fields]);
+  return JSON.parse(listed || '[]');
+}
+
 /** What `decideExistingBranch` needs, read from origin and GitHub. Any failure stops the run before it deletes. */
 function existingBranchFacts(branch, base) {
   const sha = remoteHead(branch);
@@ -457,19 +477,13 @@ function existingBranchFacts(branch, base) {
   const committers = run('git', ['log', '--format=%ce', `origin/${base}..${sha}`])
     .split('\n')
     .filter(Boolean);
-  const listed = run('gh', [
-    'pr',
-    'list',
-    '--head',
-    branch,
-    '--state',
-    'all',
-    '--limit',
-    '100',
-    '--json',
-    'url,state,headRefOid',
-  ]);
-  return { sha, committers, pullRequests: JSON.parse(listed || '[]') };
+  return {
+    sha,
+    committers,
+    // The open ones are asked for on their own: a page of every PR ever made from the branch may lack one of them
+    pullRequests: [...listPullRequests('--head', branch, 'open'), ...listPullRequests('--head', branch, 'all')],
+    basedOnBranch: listPullRequests('--base', branch, 'open'),
+  };
 }
 
 function readJson(file) {

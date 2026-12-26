@@ -10,7 +10,14 @@
 import { z } from 'zod';
 import { sha256Hex } from './hash-utils';
 import { credentialsOf, longestWriting, redactCredentials } from './credential-redaction';
-import { fetchOriginBound, parseJson, readBodyStart, readBodyText, sameOrigin } from './http-utils';
+import {
+  fetchOriginBound,
+  parseJson,
+  readBodyStart,
+  readBodyText,
+  sameOrigin,
+  withoutTrailingSlashes,
+} from './http-utils';
 import { timerDelay } from '../limits';
 import type { ToolDefinition, ToolContext } from '../tool-registry';
 
@@ -508,15 +515,14 @@ export class OpenApiToolLoader {
         })
         .join('/');
 
-      let normalizedBase = baseUrl;
-      while (normalizedBase.endsWith('/')) normalizedBase = normalizedBase.slice(0, -1);
+      const normalizedBase = withoutTrailingSlashes(baseUrl);
       let url = `${normalizedBase}${path}`;
 
       // The URL that is requested has the path that was built: same number of segments
       let basePath: string;
       let requestPath: string;
       try {
-        basePath = new URL(normalizedBase).pathname.replace(/\/+$/, '');
+        basePath = withoutTrailingSlashes(new URL(normalizedBase).pathname);
         requestPath = new URL(url).pathname;
       } catch {
         throw new Error(`Invalid request URL for ${op.method.toUpperCase()} ${op.path}`);

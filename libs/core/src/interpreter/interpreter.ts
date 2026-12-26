@@ -82,6 +82,12 @@ const BLOCKED_KEYS = new Set([
   '__lookupSetter__',
 ]);
 
+/**
+ * The key of no property. The key guard (`guardComputedMemberKeys`) gives it to a read or a `delete` it
+ * refuses without throwing; it is never used on a value (see `evalMemberTarget`).
+ */
+export const REFUSED_KEY = Symbol('refused key');
+
 /** Whether a property key is one a script may never use. */
 export function isBlockedKey(key: string): boolean {
   return key === '__proto__' || BLOCKED_KEYS.has(key);
@@ -2220,14 +2226,14 @@ export class Interpreter {
     const object = await this.evalExpr(node.object, scope);
     if (node.optional && (object === null || object === undefined)) throw new ChainShortCircuit();
     if (node.property.type === 'PrivateIdentifier') throw new InterpreterError('Private names are not supported');
-    const key = node.computed
-      ? this.keyText(await this.evalExpr(node.property, scope))
-      : (node.property as ESTree.Identifier).name;
+    const name = node.computed ? await this.evalExpr(node.property, scope) : undefined;
+    const key = node.computed ? this.keyText(name) : (node.property as ESTree.Identifier).name;
     if (BLOCKED_KEYS.has(key)) throw new InterpreterError(`Forbidden property access: ${key}`);
     if ((object === null || object === undefined) && !isWritten) {
       throw new TypeError(notReadableText(object, key));
     }
-    return { object, key };
+    // A refused key names no property: an object that has none stands in for the value
+    return { object: name === REFUSED_KEY ? Object.create(null) : object, key };
   }
 
   /** A variable or a member as something that can be read and assigned. */
