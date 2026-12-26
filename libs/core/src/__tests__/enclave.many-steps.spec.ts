@@ -397,6 +397,21 @@ describe('many steps', () => {
       }
     });
 
+    it('answers a call that adds nothing to a collection as the engine does, however often it is made', async () => {
+      const code = `const error = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } }; const names = new Set();
+        const weak = new WeakSet(); const keyed = new WeakMap(); const { add } = Set.prototype; const { set } = Map.prototype;
+        const calls = [() => weak.add(1), () => keyed.set('a', 1), () => add.call({}, 1), () => set.call(new Set(), 1, 2)];
+        for (let i = 0; i < 20000; i++) { names.add(error(calls[i % 4])); }
+        weak.add(names); return [[...names], weak.has(names), weak.has(1), keyed.has('a')];`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual([['TypeError'], true, false, false]);
+      }
+    });
+
     it('counts a match once, however the script came to `exec`', async () => {
       const calls = 'for (let i = 0; i < 25000; i++) { n = n + p.exec("ab").length; } return n;';
       for (const read of ['', "const key = ['ex', 'ec'].join(''); p[key]('ab');"]) {

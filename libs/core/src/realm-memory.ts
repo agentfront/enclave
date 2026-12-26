@@ -2468,7 +2468,9 @@ export const REALM_ACCOUNTING_SOURCE = `
         defineProperty(holder, 'format', held);
       }
       // The texts of a list are gone through once and checked as they come, and one text of them is charged like that of
-      // \`join\`. (Between two parts there is one more)
+      // \`join\`. (Between two parts there is one more. What a language puts between two items has at most 7 characters, as
+      // far as ICU knows them; only before the last item and after it there can be a few more)
+      var BETWEEN = 8;
       function measureList(name, slots) {
         var label = 'ListFormat.' + name;
         patch(Intl.ListFormat.prototype, name, function (original) {
@@ -2477,7 +2479,7 @@ export const REALM_ACCOUNTING_SOURCE = `
             var characters = 0;
             var result = apply(original, this, [askedLate(list, function (item) {
               checkLength(++count * slots, label);
-              if (typeof item === 'string') checkText(characters += item.length, label);
+              if (typeof item === 'string') checkText(characters += item.length + BETWEEN, label);
             })]);
             if (typeof result === 'string') chargeBytes(result.length * 2);
             return result;
@@ -3200,8 +3202,13 @@ export const REALM_ACCOUNTING_SOURCE = `
         return { method(key) {
           var there = false;
           try { there = apply(has, this, [key]); } catch (e) { /* no such collection: the method says so */ }
-          if (!there) chargeBytes(ENTRY);
-          return apply(original, this, arguments);
+          if (there) return apply(original, this, arguments);
+          chargeBytes(ENTRY);
+          try { return apply(original, this, arguments); } catch (e) {
+            // (No such collection, or a key that a weak one does not take: nothing was added)
+            pending -= ENTRY;
+            throw e;
+          }
         } }.method;
       });
     }

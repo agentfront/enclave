@@ -94,9 +94,20 @@ export function isMemoryLimitPayload(thrown: unknown): boolean {
   }
 }
 
-/** How a limit of the run refuses, wherever it does: what a `catch` of the script finds as the message */
-const LIMIT_REFUSAL =
-  /^(?:Script execution timed out after |Maximum [a-z ]+ limit exceeded|Console [a-z ]+ limit exceeded|Operation rate limit exceeded|Memory limit exceeded|[\w. ]+ would exceed memory limit)/;
+/**
+ * How a limit of the run refuses, wherever it does: what a `catch` of the script finds as the message, from its first
+ * character to its last, as an error of the script or of a function of the host can begin with the same words. What the
+ * memory tracker refused is not here: it counts its refusals, and the caller asks it (see `chargeAfterRead`).
+ */
+const LIMIT_REFUSAL = new RegExp(
+  `^(?:${[
+    'Script execution timed out after \\S+ms',
+    'Maximum (?:iteration|tool call|global function call) limit exceeded(?: \\(\\S+\\)|(?: \\(\\S+\\))?\\. This limit prevents [\\w ]+\\.)',
+    'Console (?:call|output size) limit exceeded \\(max: \\S+(?: bytes)?\\)\\. This limit prevents I/O flood attacks\\.',
+    'Operation rate limit exceeded \\(\\S+ operations/second\\)',
+    '(?:Array\\.join|JSON\\.stringify|String\\.\\w+) would exceed memory limit(?:: \\S+MB > \\S+MB)?',
+  ].join('|')})$`,
+);
 
 /** How many values are asked for their message where reading it throws the next one */
 const MOST_THROWN = 8;

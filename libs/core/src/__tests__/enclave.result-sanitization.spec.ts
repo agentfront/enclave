@@ -167,6 +167,39 @@ describe.each<[string, CreateEnclaveOptions]>([
     }
   });
 
+  it('leaves out a getter that fails with an error of its own, whatever the text begins with', async () => {
+    const withGetters = new Enclave({
+      timeout: 5000,
+      preset: 'permissive',
+      ...adapterOptions,
+      globals: {
+        lookup: () => {
+          throw new Error('Memory limit exceeded in upstream service');
+        },
+      },
+      allowFunctionsInGlobals: true,
+    });
+    try {
+      const result = await withGetters.run(
+        `const fails = (message) => ({ get a() { throw new Error(message); }, b: 2 });
+         return [
+           { get a() { return lookup(); }, b: 2 },
+           fails('Memory limit exceeded in upstream service'),
+           fails('Script execution timed out after a retry'),
+           fails('Maximum retry limit exceeded for the order'),
+           fails('Console log limit exceeded'),
+           fails('Operation rate limit exceeded by the vendor'),
+           fails('The upload would exceed memory limit'),
+         ];`,
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual(Array(7).fill({ b: 2 }));
+    } finally {
+      withGetters.dispose();
+    }
+  });
+
   it('marks only what contains itself as circular', async () => {
     const result = await enclave.run(
       'const unit = { id: 1 }; const loop = { unit }; loop.self = loop; return { unit, loop, after: unit };',
