@@ -267,6 +267,10 @@ describe('cherry-pick-conflict', () => {
     assert.equal(git('rev-parse', 'HEAD'), shas.main);
     assert.equal(git('status', '--porcelain'), '');
 
+    // The line above the text both sides started from is a marker too, also where the first and the last are gone
+    assert.equal((await resolve({ 'notes.txt': 'ours\n||||||| 1a2b3c4\nboth\n=======\ntheirs\n' })).status, 1);
+    assert.match(await note(), /conflict markers are left in `notes\.txt`\.\n$/);
+
     // The underline of a heading is no conflict
     const heading = await resolve({ 'heading.md': 'Heading\n=======\n' });
     assert.equal(heading.status, 0, heading.stderr);

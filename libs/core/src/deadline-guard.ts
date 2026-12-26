@@ -214,7 +214,7 @@ function precede(expression: any, first: any = tickStatement().expression): any 
 }
 
 /** The value of a field of a class, or of a parameter. A function gets its name from it where it is written directly in it. */
-function namedByField({ key, value, computed }: any): any {
+export function namedByField({ key, value, computed }: any): any {
   if (!value)
     return {
       type: 'UnaryExpression',
@@ -273,7 +273,7 @@ function isPlainPrimitive(node: any): boolean {
 }
 
 /** Whether an expression is a plain value: evaluating it runs no other code, also not by reading or converting an object. */
-function isPlainValue(node: any): boolean {
+export function isPlainValue(node: any): boolean {
   switch (node?.type) {
     case undefined:
     case 'Literal':
@@ -366,7 +366,9 @@ function guardField(field: any, first?: any): boolean {
 function guardConstructor({ superClass, body }: any, first: any, parse: (source: string) => acorn.Node): void {
   let own = body.body.find((member: any) => member.kind === 'constructor');
   if (!own) {
-    const source = superClass ? 'extends null { constructor() { super(...arguments); } }' : '{ constructor() {} }';
+    const source = superClass
+      ? `extends null { constructor() { super(...${PROGRAM_COSTS}.passedOn(arguments)); } }`
+      : '{ constructor() {} }';
     own = (parse(`(class ${source});`) as any).body[0].expression.body.body[0];
     body.body.push(own);
   }
@@ -378,8 +380,10 @@ function costOfCall(node: any, costs: FixedCosts): any {
   const rest = node.params.at(-1);
   const lists: string[] = [];
   if (rest?.type === 'RestElement' && rest.argument.type === 'Identifier') lists.push(rest.argument.name);
-  if (node.type !== 'ArrowFunctionExpression' && readsOfArguments([node.body]).length > 0) lists.push('arguments');
-  // (What starts a generator, and a parameter that reads `arguments`, pays before the body: see ./handed-over.transform)
+  // (What starts a generator, its `arguments` included, and a parameter that reads them, pays before the body: see
+  // ./handed-over.transform)
+  const own = node.type !== 'ArrowFunctionExpression' && !node.generator;
+  if (own && readsOfArguments([...node.params, node.body]).length > 0) lists.push('arguments');
   const started = node.async && !node.generator ? PRICES.made + variablesOf(node) * PRICES.variable : 0;
   return costOf(costs.of(node.params, node.body) + started + PRICES.list * lists.length, lists);
 }
@@ -424,7 +428,7 @@ function guardLoop(node: any, cost?: any): boolean {
 function helperSource(withCosts: boolean): string {
   const tick = `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
   if (!withCosts) return tick;
-  return `${tick} const ${PROGRAM_COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0 };`;
+  return `${tick} const ${PROGRAM_COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0, passedOn: (list) => list };`;
 }
 
 /**
@@ -554,12 +558,32 @@ export function realmTickSource(timeoutMs: number): string {
   var hand = null;
   // What the script made by its syntax since it paid the last time
   // (Not \`{ __proto__: null }\`: the engine keeps such an object as a dictionary, and every check reads this one)
-  var costs = { spent: 0 };
+  var costs = { spent: 0, passedOn: passedOn };
   Object.setPrototypeOf(costs, null);
   Object.seal(costs);
   // (The program asks for it once, before the script runs: no value of the script is what the checks read)
   var forProgram = costs;
   var message = 'Script execution timed out after ' + timeoutMs + 'ms';
+  // A constructor that is not written passes its arguments on as they are. One that is written spreads them: the iterator
+  // it uses yields as many as there are
+  var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var iteratorSymbol = Symbol.iterator;
+  var listSteps = Object.getPrototypeOf([][iteratorSymbol]());
+  var listStep = listSteps.next;
+  function passedOn(list) {
+    var held = getOwnPropertyDescriptor(listSteps, 'next');
+    if (held !== undefined && held.value === listStep) return list;
+    var at = 0;
+    var items = { __proto__: null };
+    items[iteratorSymbol] = function () {
+      return {
+        next: function () {
+          return at < list.length ? { done: false, value: list[at++] } : { done: true, value: undefined };
+        }
+      };
+    };
+    return items;
+  }
   function pay(refusal) {
     if (refusal !== undefined) {
       // From here on every check refuses, also that of a pass that makes nothing
