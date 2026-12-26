@@ -1775,7 +1775,7 @@ export class VmAdapter implements SandboxAdapter {
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
-      const read = new ReadOfResult();
+      const read = new ReadOfResult((config.memoryLimit ?? 0) > 0);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1822,7 +1822,7 @@ export class VmAdapter implements SandboxAdapter {
         const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
           mapsAsEntries: true,
           unwrap: unwrapHostValue,
-          onFailedRead: read.failed,
+          read: read.member,
         });
 
         if (!sizeCheck.ok) {
@@ -1860,7 +1860,7 @@ export class VmAdapter implements SandboxAdapter {
         // A value of the host that the script returns is read through its target.
         unwrap: unwrapHostValue,
         mapsAsEntries: true,
-        onFailedRead: read.failed,
+        read: read.member,
       });
 
       const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);

@@ -151,6 +151,22 @@ describe.each<[string, CreateEnclaveOptions]>([
     });
   });
 
+  it('calls a getter of the result once', async () => {
+    const withGetters = new Enclave({ timeout: 5000, preset: 'permissive', ...adapterOptions });
+    try {
+      const result = await withGetters.run(
+        `let calls = 0;
+         const once = { get a() { calls++; return calls; }, get failed() { calls++; throw new Error('mine'); } };
+         return [once, { get calls() { return calls; } }];`,
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual([{ a: 1 }, { calls: 2 }]);
+    } finally {
+      withGetters.dispose();
+    }
+  });
+
   it('marks only what contains itself as circular', async () => {
     const result = await enclave.run(
       'const unit = { id: 1 }; const loop = { unit }; loop.self = loop; return { unit, loop, after: unit };',

@@ -214,7 +214,7 @@ function precede(expression: any, first: any = tickStatement().expression): any 
 }
 
 /** The value of a field of a class, or of a parameter. A function gets its name from it where it is written directly in it. */
-function namedByField({ key, value, computed }: any): any {
+export function namedByField({ key, value, computed }: any): any {
   if (!value)
     return {
       type: 'UnaryExpression',
@@ -273,7 +273,7 @@ function isPlainPrimitive(node: any): boolean {
 }
 
 /** Whether an expression is a plain value: evaluating it runs no other code, also not by reading or converting an object. */
-function isPlainValue(node: any): boolean {
+export function isPlainValue(node: any): boolean {
   switch (node?.type) {
     case undefined:
     case 'Literal':
@@ -380,8 +380,10 @@ function costOfCall(node: any, costs: FixedCosts): any {
   const rest = node.params.at(-1);
   const lists: string[] = [];
   if (rest?.type === 'RestElement' && rest.argument.type === 'Identifier') lists.push(rest.argument.name);
-  if (node.type !== 'ArrowFunctionExpression' && readsOfArguments([node.body]).length > 0) lists.push('arguments');
-  // (What starts a generator, and a parameter that reads `arguments`, pays before the body: see ./handed-over.transform)
+  // (What starts a generator, its `arguments` included, and a parameter that reads them, pays before the body: see
+  // ./handed-over.transform)
+  const own = node.type !== 'ArrowFunctionExpression' && !node.generator;
+  if (own && readsOfArguments([...node.params, node.body]).length > 0) lists.push('arguments');
   const started = node.async && !node.generator ? PRICES.made + variablesOf(node) * PRICES.variable : 0;
   return costOf(costs.of(node.params, node.body) + started + PRICES.list * lists.length, lists);
 }

@@ -168,7 +168,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
-      const read = new ReadOfResult();
+      const read = new ReadOfResult((config.memoryLimit ?? 0) > 0);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -214,7 +214,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         const maxSerializedBytes = Math.min(config.memoryLimit, 50 * 1024 * 1024); // Cap at 50MB
         const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
           mapsAsEntries: true,
-          onFailedRead: read.failed,
+          read: read.member,
         });
 
         if (!sizeCheck.ok) {
@@ -243,7 +243,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         allowDates: true,
         allowErrors: true,
         mapsAsEntries: true,
-        onFailedRead: read.failed,
+        read: read.member,
       });
 
       const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);

@@ -6,9 +6,11 @@ import { sizeOfBuiltinResult } from '../global-function-gate';
 import { HANDED_OVER_FACTOR, handedOverLimit, PRICES } from '../handed-over';
 import { measureHandedOver, namesBigInts, type Shape } from '../handed-over.transform';
 import { MemoryLimitError, MemoryTracker } from '../memory-tracker';
-import { REST_SOURCE_FN } from '../realm-memory';
+import { LONG_TEXT, REST_SOURCE_FN } from '../realm-memory';
 
 const parse = (source: string): acorn.Node => acorn.parse(source, { ecmaVersion: 'latest' });
+/** A name that is long enough to be counted in the text of an error */
+const LONG = 'n'.repeat(LONG_TEXT + 1);
 const text = (ast: acorn.Node): string => generate(ast).replace(/\s+/g, ' ').trim();
 
 describe('the limit of the second memory total', () => {
@@ -482,6 +484,9 @@ describe('what the syntax of a program copies', () => {
     measureHandedOver(ast, { bigInts: namesBigInts(ast) });
     return text(ast);
   };
+  /** How an error that leaves is measured, from a part of that number on */
+  const leaves = (n: number): string =>
+    `catch (__ag_part${n}) { try { __ag_caught(__ag_part${n}); } catch (__ag_part${n + 1}) { __ag_part${n} = __ag_part${n + 1}; } throw __ag_part${n}; }`;
   const names = (...used: string[]): string => {
     const runtime = (name: string): string =>
       name === '__ag_rest' ? REST_SOURCE_FN : name.replace('__ag_', '__safe_');
@@ -518,7 +523,7 @@ describe('what the syntax of a program copies', () => {
     [
       'the items that are left, in a parameter',
       'f = ([a, ...b], c) => b;',
-      `${names('__ag_given', '__ag_values', '__ag_none')}f = (__ag_part0, __ag_part1, ...{[__ag_none()]: {[__ag_given(__ag_part0, ${shape(items)})]: [a, ...b], [__ag_given(__ag_part1)]: c} = __ag_values()}) => b;`,
+      `${names('__ag_given', '__ag_values', '__ag_counted')}f = (__ag_part0, __ag_part1, ...{length: __ag_part2, [__ag_counted(__ag_part2)]: {[__ag_given(__ag_part0, ${shape(items)})]: [a, ...b], [__ag_given(__ag_part1)]: c} = __ag_values()}) => b;`,
     ],
     [
       'a parameter with a default, beside a rest parameter',
@@ -528,7 +533,7 @@ describe('what the syntax of a program copies', () => {
     [
       'a setter, which has one parameter',
       'x = { set a([b, ...c]) { this.b = c; } };',
-      `${names('__ag_given', '__ag_values', '__ag_none')}x = { set a(__ag_part1) { ((__ag_part0, ...{[__ag_none()]: {[__ag_given(__ag_part0, ${shape(items)})]: [b, ...c]} = __ag_values()}) => { this.b = c; })(__ag_part1); } };`,
+      `${names('__ag_given', '__ag_values', '__ag_counted')}x = { set a(__ag_part2) { ((__ag_part0, ...{length: __ag_part1, [__ag_counted(__ag_part1)]: {[__ag_given(__ag_part0, ${shape(items)})]: [b, ...c]} = __ag_values()}) => { this.b = c; })(__ag_part2); } };`,
     ],
     [
       'patterns in the head of a loop and in a catch',
@@ -558,7 +563,17 @@ describe('what the syntax of a program copies', () => {
     [
       'the start of a generator, with its variables',
       "function* f(a) { 'use strict'; let b; }",
-      `${names('__ag_started')}function* f(a, ...{[__ag_started(${PRICES.generator + 2 * PRICES.variable})]: {}}) { let b; }`,
+      `${names('__ag_started')}function* f(a, ...{length: __ag_part0, [__ag_started(${PRICES.generator + 2 * PRICES.variable}, 1, __ag_part0)]: {}}) { let b; }`,
+    ],
+    [
+      'the start of one that collects and reads its arguments',
+      'function* f([...a]) { return arguments; }',
+      `${names('__ag_given', '__ag_values', '__ag_counted', '__ag_started')}function* f(__ag_part0, ...{length: __ag_part2, [__ag_started(${PRICES.generator + PRICES.variable}, 1, __ag_part2)]: {}, length: __ag_part1, [__ag_counted(__ag_part1)]: {[__ag_given(__ag_part0, ${shape(items)})]: [...a]} = __ag_values()}) { return arguments; }`,
+    ],
+    [
+      'the start of one with a rest parameter',
+      'function* f(...a) {}',
+      `${names('__ag_noted', '__ag_parts', '__ag_none', '__ag_started')}function* f(...{[__ag_started(${PRICES.generator + PRICES.variable})]: {}, [__ag_noted()]: {}, [__ag_none()]: {list: a} = __ag_parts()}) {}`,
     ],
     [
       'an error, where it is caught and where it leaves an async function',
@@ -566,9 +581,34 @@ describe('what the syntax of a program copies', () => {
       `${names('__ag_caught')}f = async () => { try { try { g(); } catch (__ag_part0) { try { __ag_caught(__ag_part0); } catch (__ag_part1) { __ag_part0 = __ag_part1; } h(); } } catch (__ag_part2) { try { __ag_caught(__ag_part2); } catch (__ag_part3) { __ag_part2 = __ag_part3; } throw __ag_part2; } };`,
     ],
     [
+      'an error in what a parameter of an async function evaluates',
+      'f = async (a = b.c, d = b, { [g()]: h = {} } = 1) => a;',
+      `${names('__ag_caught')}f = async (a = (() => { try { return b.c; } ${leaves(0)} })(), d = b, {[(() => { try { return g(); } ${leaves(2)} })()]: h = {}} = 1) => { try { return a; } ${leaves(4)} };`,
+    ],
+    [
+      'the same with a class, which has the name of the parameter',
+      'f = async (a = class extends b.c {}) => a;',
+      `${names('__ag_caught')}f = async (a = (() => { try { return ({ a: class extends b.c {} }).a; } ${leaves(0)} })()) => { try { return a; } ${leaves(2)} };`,
+    ],
+    [
+      'a long name among the parameters of an async function, which the text of an error does not get',
+      `f = async ({ ${LONG}: a, b }, { c = ${LONG} }) => a;`,
+      `${names('__ag_caught')}f = async ({["${LONG}"]: a, b}, {c = (() => { try { return ${LONG}; } ${leaves(0)} })()}) => { try { return a; } ${leaves(2)} };`,
+    ],
+    [
+      'an async function with two functions of one name',
+      'f = async function () { a(); function a() {} var b; function a() { b(); } };',
+      `${names('__ag_caught')}f = async function () { try { var a = function () {}; var a = function () { b(); }; a(); var b; } ${leaves(0)} };`,
+    ],
+    [
+      'no parameter of another function',
+      'f = (a = b.c, { [g()]: h }) => a; async function* i(a = b.c) {}',
+      `${names('__ag_started', '__ag_caught')}f = (a = b.c, {[g()]: h}) => a; async function* i(a = b.c, ...{length: __ag_part0, [__ag_started(${PRICES.generator + PRICES.variable}, 1, __ag_part0)]: {}}) { try {} ${leaves(1)} }`,
+    ],
+    [
       'names of its own, which the program does not have',
       'f = (__ag_part0, [...a]) => a;',
-      `${names('__ag_given', '__ag_values', '__ag_none')}f = (__ag_part0, __ag_part1, ...{[__ag_none()]: {[__ag_given(__ag_part1, ${shape(items)})]: [...a]} = __ag_values()}) => a;`,
+      `${names('__ag_given', '__ag_values', '__ag_counted')}f = (__ag_part0, __ag_part1, ...{length: __ag_part2, [__ag_counted(__ag_part2)]: {[__ag_given(__ag_part1, ${shape(items)})]: [...a]} = __ag_values()}) => a;`,
     ],
     [
       'operators, in a program that has BigInts',

@@ -14,6 +14,8 @@
  * @packageDocumentation
  */
 
+import { types } from './value-brands';
+
 /** The longest `name` reported for a thrown value. */
 export const MAX_THROWN_NAME_LENGTH = 256;
 
@@ -24,6 +26,7 @@ export const MAX_THROWN_MESSAGE_LENGTH = 16 * 1024;
 export const MAX_THROWN_STACK_LENGTH = 64 * 1024;
 
 const ReflectGet = Reflect.get;
+const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 
 /** What {@link describeThrown} could read. A member that was not a string is absent. */
 export interface ThrownDescription {
@@ -93,21 +96,80 @@ export function isMemoryLimitPayload(thrown: unknown): boolean {
 
 /** How a limit of the run refuses, wherever it does: what a `catch` of the script finds as the message */
 const LIMIT_REFUSAL =
-  /^(?:Script execution timed out after |Maximum [a-z ]+ limit exceeded|Console [a-z ]+ limit exceeded|Memory limit exceeded|[\w. ]+ would exceed memory limit)/;
+  /^(?:Script execution timed out after |Maximum [a-z ]+ limit exceeded|Console [a-z ]+ limit exceeded|Operation rate limit exceeded|Memory limit exceeded|[\w. ]+ would exceed memory limit)/;
+
+/** How many values are asked for their message where reading it throws the next one */
+const MOST_THROWN = 8;
+
+/** Whether an object holds a member itself, as a value: reading it runs no code. */
+function holdsValue(target: object, key: string | number): boolean {
+  if (types.isProxy(target)) return false;
+  const held = ReflectGetOwnPropertyDescriptor(target, key);
+  return held !== undefined && 'value' in held;
+}
 
 /**
  * Reading the result runs the script's getters. A property whose getter throws is left out; one that a limit refused is
  * no such property: the run fails with what it threw, as it does where the script is refused outside a getter.
+ *
+ * A result that is measured before it is copied is gone through twice, and its getters are called once: the copy gets
+ * the answer that was measured, and a call a getter makes counts once.
  */
 export class ReadOfResult {
   private refusal: { thrown: unknown } | undefined;
+  /** What getters answered (or threw), by the object and the name */
+  private readonly answers: WeakMap<object, Map<string | number, { value: unknown } | { thrown: unknown }>> | undefined;
 
-  /** For `onFailedRead` of the sanitizer. Keeps the first refusal */
-  readonly failed = (thrown: unknown): void => {
-    if (this.refusal !== undefined) return;
-    const message = describeThrown(thrown).message;
-    if (message !== undefined && LIMIT_REFUSAL.test(message)) this.refusal = { thrown };
+  /** @param twice Whether the result is gone through twice */
+  constructor(twice: boolean) {
+    if (twice) this.answers = new WeakMap();
+  }
+
+  /** For `read` of the sanitizer */
+  readonly member = (target: object, key: string | number): unknown => {
+    if (this.answers === undefined || holdsValue(target, key)) return this.ask(target, key);
+    let ofTarget = this.answers.get(target);
+    if (ofTarget === undefined) this.answers.set(target, (ofTarget = new Map()));
+    let answer = ofTarget.get(key);
+    if (answer === undefined) {
+      try {
+        answer = { value: this.ask(target, key) };
+      } catch (thrown) {
+        answer = { thrown };
+      }
+      ofTarget.set(key, answer);
+    }
+    if ('thrown' in answer) throw answer.thrown;
+    return answer.value;
   };
+
+  private ask(target: object, key: string | number): unknown {
+    try {
+      return ReflectGet(target, key);
+    } catch (thrown) {
+      this.failed(thrown);
+      throw thrown;
+    }
+  }
+
+  /**
+   * Keeps the first refusal. The message of what was thrown can be a getter too, and what a limit refused that one with
+   * is thrown in its place. (One after the other that throws is no error of its own: it is taken for a refusal)
+   */
+  private failed(thrown: unknown): void {
+    if (this.refusal !== undefined) return;
+    for (let asked = 0; asked < MOST_THROWN; asked++) {
+      try {
+        const isObject = (typeof thrown === 'object' && thrown !== null) || typeof thrown === 'function';
+        const message: unknown = isObject ? ReflectGet(thrown as object, 'message') : thrown;
+        if (typeof message !== 'string' || !LIMIT_REFUSAL.test(bounded(message, MAX_THROWN_MESSAGE_LENGTH))) return;
+        break;
+      } catch (next) {
+        thrown = next;
+      }
+    }
+    this.refusal = { thrown };
+  }
 
   /** Throws what a limit refused a getter with, if one did */
   throwRefusal(): void {

@@ -117,7 +117,7 @@ export const ARRAY_SET_FN = '__safe_set';
 export const ARRAY_SLOT_FN = '__safe_slot';
 
 /** Characters of a name, or of the text of an error, from which on it is counted: a short one is part of the price of what it is in. */
-const LONG_TEXT = 100;
+export const LONG_TEXT = 100;
 
 /** Source of a list of pairs: a name of the realm's global object and the function defined under it. */
 function helperTable(helpers: readonly (readonly [name: string, implementation: string])[]): string {
@@ -723,7 +723,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   function countedItems(source, another, known) {
     var iterate = source === null || source === undefined ? undefined : source[iteratorSymbol];
     if (typeof iterate !== 'function') {
-      throw new TypeErrorCtor((isObject(source) ? typeof source : StringCtor(source)) + ' is not iterable');
+      throw new TypeErrorCtor((isObject(source) ? typeof source : StringCtor(asText(source))) + ' is not iterable');
     }
     var hasItsItems = iterate === arrayItems && ownArray(source) && stepsAsBuilt(arrayIteratorProto, arrayNext);
     if (hasItsItems) known(source.length);
@@ -2416,15 +2416,14 @@ export const REALM_ACCOUNTING_SOURCE = `
     }
 
     // Languages: how long a text is, or a list of its parts, is up to what the script gives. A script reaches Intl where
-    // its globals keep their names, too. (Not measured: \`select\` and \`compare\`, whose answers were there before, and
-    // what a Locale answers for its members, which is short)
+    // its globals keep their names, too. (Not measured: \`select\` and \`compare\`, whose answers were there before)
     if (setConstructor && typeof Intl === 'object') measureLanguages();
     function measureLanguages() {
       // A part is an object of up to four members, one of them a new text
       var PART = PRICE.object + 4 * PRICE.member + PRICE.text;
       function handParts(result, label) {
         if (!isArray(result)) return handResult(result, PRICE.other);
-        makes(result.length, label);
+        checkLength(result.length, label);
         var bytes = 0;
         for (var i = 0; i < result.length; i++) {
           var part = isObject(result[i]);
@@ -2439,12 +2438,19 @@ export const REALM_ACCOUNTING_SOURCE = `
           var held = getOwnPropertyDescriptor(holder, name);
           var label = of + '.' + name;
           if (typeof held.get === 'function' && name === 'format') measureFormat(holder, held, label);
+          else if (typeof held.get === 'function' && name !== 'compare') measureMember(holder, name, held, label);
           else if (typeof held.value === 'function' && held.value.prototype === undefined && name !== 'select' && name !== 'selectRange') {
             patch(holder, name, function (original) {
               return { method() { return handParts(apply(original, this, arguments), label); } }.method;
             });
           }
         });
+      }
+      // A member of a Locale is a text or a list, made anew each time it is read
+      function measureMember(holder, name, held, label) {
+        var read = held.get;
+        held.get = getOwnPropertyDescriptor({ get [name]() { return handParts(apply(read, this, []), label); } }, name).get;
+        defineProperty(holder, name, held);
       }
       // For a number or a date \`format\` is read, and each formatter has one function of its own for it
       function measureFormat(holder, held, label) {
@@ -2461,8 +2467,8 @@ export const REALM_ACCOUNTING_SOURCE = `
         } }, 'format').get;
         defineProperty(holder, 'format', held);
       }
-      // The texts of a list are gone through once, checked as they come and charged like those of \`join\`. (Between two
-      // parts there is one more)
+      // The texts of a list are gone through once and checked as they come, and one text of them is charged like that of
+      // \`join\`. (Between two parts there is one more)
       function measureList(name, slots) {
         var label = 'ListFormat.' + name;
         patch(Intl.ListFormat.prototype, name, function (original) {
@@ -2473,7 +2479,7 @@ export const REALM_ACCOUNTING_SOURCE = `
               checkLength(++count * slots, label);
               if (typeof item === 'string') checkText(characters += item.length, label);
             })]);
-            chargeBytes((typeof result === 'string' ? result.length : characters) * 2);
+            if (typeof result === 'string') chargeBytes(result.length * 2);
             return result;
           } }.method;
         });
@@ -2579,7 +2585,7 @@ export const REALM_ACCOUNTING_SOURCE = `
       var keys = getOwnPropertyDescriptor(setProto, 'keys');
       return keys !== undefined && keys.value === setValues && getOwnPropertyDescriptor(other, 'keys') === undefined;
     }
-    function countSets(name, addsKeys) {
+    function countSets(name, addsKeys, copiesSet) {
       patch(setProto, name, function (original) {
         return { method(other) {
           var set = this;
@@ -2597,13 +2603,15 @@ export const REALM_ACCOUNTING_SOURCE = `
           }
           var made = apply(original, set, given);
           var size = apply(setSize, made, []);
-          hand(PRICE.made + size * BYTES * 2);
+          // (\`difference\` and \`symmetricDifference\` take keys out of a copy of the set, which keeps the room for them)
+          var room = copiesSet ? apply(setSize, set, []) : 0;
+          hand(PRICE.made + (room > size ? room : size) * BYTES * 2);
           if (size > counted) chargeBytes((size - counted) * ENTRY);
           return made;
         } }.method;
       });
     }
-    for (var f = 0; f < ofSets.length; f++) countSets(ofSets[f], f === 0 || f === 3);
+    for (var f = 0; f < ofSets.length; f++) countSets(ofSets[f], f === 0 || f === 3, f >= 2);
   }
 
   // \`exec\` of a pattern is paid for where the script calls it by its name. With a function of its own in the
@@ -2933,7 +2941,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   }));
   function labelOf(value) {
     var type = typeof value;
-    return isObject(value) || type === 'symbol' || value === undefined ? type : value === null ? 'null' : type + ' ' + StringCtor(value);
+    // (The text of a BigInt is a new one, and the error can end in a promise)
+    return isObject(value) || type === 'symbol' || value === undefined ? type : value === null ? 'null' : type + ' ' + asText(value);
   }
 
   function restSource(source) {
@@ -2968,11 +2977,11 @@ export const REALM_ACCOUNTING_SOURCE = `
   var noting = builtProto === undefined ? Symbol('itself') : '__proto__';
   // (Nothing has a value under it, so that a pattern takes its default)
   var noneSymbol = Symbol('none');
-  var nothing = ObjectCtor.freeze(objectCreate(null));
+  var emptyAnswer = ObjectCtor.freeze(objectCreate(null));
   var notedList;
   var protoGetter = getOwnPropertyDescriptor({ get __proto__() {
-    if (!isArray(this)) return builtProto === undefined ? nothing : apply(builtProto.get, this, []);
-    var answer = builtProto === undefined ? nothing : getPrototypeOf(this);
+    if (!isArray(this)) return builtProto === undefined ? emptyAnswer : apply(builtProto.get, this, []);
+    var answer = builtProto === undefined ? emptyAnswer : getPrototypeOf(this);
     notedList = this;
     return answer;
   } }, '__proto__').get;
@@ -3037,6 +3046,11 @@ export const REALM_ACCOUNTING_SOURCE = `
   function values() {
     return withoutList;
   }
+  /** The name nothing has, for a list of that length that has no name: the engine keeps it as long as the call, which can wait */
+  function counted(length) {
+    hand(PRICE.list + length * BYTES);
+    return none();
+  }
   /** With the list noted last */
   function parts() {
     var list = notedList;
@@ -3054,9 +3068,9 @@ export const REALM_ACCOUNTING_SOURCE = `
     toldValue = text === undefined ? value : given(value, shapeFrom(text));
     return 'value';
   }
-  /** (A generator exists before its body runs, so its parameters pay for it. Every list has a length to read) */
-  function started(bytes) {
-    hand(PRICE.list + bytes);
+  /** (A generator exists before its body runs, so its parameters pay for it, and for the lists of arguments that long) */
+  function started(bytes, lists, length) {
+    hand(bytes + (lists > 0 ? lists * (PRICE.list + length * BYTES) : 0));
     return 'length';
   }
   function argumentsOf(list) {
@@ -3111,6 +3125,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     ['__safe_none', 'none'],
     ['__safe_parts', 'parts'],
     ['__safe_values', 'values'],
+    ['__safe_counted', 'counted'],
     ['__safe_given', 'parameter'],
     ['__safe_rested', 'rested'],
     ['__safe_started', 'started'],

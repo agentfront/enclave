@@ -54,6 +54,16 @@ const PROGRAMS: Array<[string, string]> = [
      return out;`,
   ],
   [
+    'classes that are the default of a parameter of an async function',
+    `const from = { base: class {} }; const key = () => 'at'; const out = [];
+     const read = async (a = class extends from.base { static m() { return typeof a; } }) => { const kept = a; a = 5; return [kept.m(), kept.name]; };
+     const write = async (a = class extends from.base { static m() { a = 7; } }) => { a.m(); return a; };
+     const inside = async ({ [key()]: b = class extends from.base { m() { return typeof b; } } }, [c = class extends b { static own = () => c; }] = []) => { const kept = [b, c]; b = c = 5; return [new kept[1]().m(), kept[1].own(), kept.map((item) => item.name)]; };
+     const named = async (a = class Own extends from.base { static m() { return [Own.name, typeof a]; } }, b = class extends from.base { static name = 'mine'; }) => { const kept = a; a = 5; return [kept.m(), b.name]; };
+     const early = async (a = class extends from.base { static at = typeof a; }) => a; out.push(await read(), await write(), await inside({}), await named());
+     try { await early(); } catch (error) { out.push(error.name); } return out;`,
+  ],
+  [
     'a source that is read by a pattern with a rest element',
     `const log = []; const list = (name, items) => ({ [Object.getOwnPropertySymbols(Object.getPrototypeOf([])).find((s) => s.description === 'Symbol.iterator')]() { return { next() { log.push(name); return { done: items.length === 0, value: items.shift() }; }, return() { log.push(name + ' ends'); return {}; } }; } });
      const source = { get b() { log.push('b'); return list('list', [1, 2, 3]); }, get a() { log.push('a'); return { get c() { log.push('c'); return 4; }, d: 5 }; }, e: 6 };
