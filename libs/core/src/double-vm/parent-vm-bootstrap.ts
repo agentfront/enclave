@@ -3439,7 +3439,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     replayResumeAtMs = null;
     nextReplayedCall = replayedCalls.length;
-    operationHistory.push({ operationName: toolName, timestamp: Date.now(), argKeys: Object.keys(args) });
+    // (Only the detectors look at names and arguments: the rate needs no more than the times)
+    var looksBack = validationConfig.blockSuspiciousSequences;
+    operationHistory.push({ operationName: looksBack ? toolName : '', timestamp: Date.now(), argKeys: looksBack ? Object.keys(args) : [] });
   }
 
   function replayedEntry(listed, args) {
