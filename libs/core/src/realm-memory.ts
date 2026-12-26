@@ -2020,7 +2020,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         if (source.length * (BYTES / 2) > memoryLimit) checkListsIn(source);
         // (What a text makes is estimated by its length and by the lists and objects in it)
         hand(source.length * 3 + (occurrences(source, '[') + occurrences(source, '{')) * (PRICE.list + BYTES));
-        return apply(original, JSON, [source, reviver]);
+        return apply(original, this, [source, reviver]);
       } }.parse;
     });
 
@@ -2619,31 +2619,57 @@ export const REALM_ACCOUNTING_SOURCE = `
   // \`exec\` of a pattern is paid for where the script calls it by its name. With a function of its own in the
   // place of the built-in every method that takes a pattern leaves the engine's fast path, so it gets one only
   // when a script reads it in another way (see ./handed-over.transform). The same goes for \`constructor\`,
-  // which makes the text of a pattern out of a BigInt.
-  var regExpProto = typeof RegExp === 'function' ? RegExp.prototype : undefined;
+  // which makes the text of a pattern out of a BigInt: with another one there, \`split\` leaves that path in every realm
+  // of the thread, the host's included.
+  // That is after the set-up, when STRICT and SECURE have no \`globalThis\` any more: all it needs is taken here.
+  var realm = globalThis;
+  var PatternCtor = typeof RegExp === 'function' ? RegExp : undefined;
+  var regExpProto = PatternCtor === undefined ? undefined : PatternCtor.prototype;
   var exec = regExpProto === undefined ? undefined : regExpProto.exec;
   var execMeasured = false;
-  function measureExec() {
-    if (!limited || exec === undefined) return;
-    var held = getOwnPropertyDescriptor(regExpProto, 'exec');
-    if (held === undefined || held.value !== exec) return;
-    patch(regExpProto, 'exec', function (original) {
-      return { exec(text) {
-        var result = apply(original, this, [text]);
-        return result === null ? result : handMatch(result);
-      } }.exec;
+  var PatternStandIn;
+  if (limited && PatternCtor !== undefined) {
+    if (ProxyCtor === undefined) cannotInstall('RegExp');
+    var ofPattern = objectCreate(null);
+    ofPattern.apply = function (target, self, given) {
+      var pattern = given[0];
+      // (Called without \`new\`, it answers with a pattern of its own as it is)
+      if (given[1] === undefined && isObject(pattern) && pattern[matchSymbol] && pattern.constructor === PatternStandIn) return pattern;
+      return apply(target, self, [asText(pattern), given[1]]);
+    };
+    ofPattern.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
+    PatternStandIn = new ProxyCtor(PatternCtor, ofPattern);
+    patch(regExpProto, 'compile', function (original) {
+      return { compile(pattern, flags) { return apply(original, this, [asText(pattern), flags]); } }.compile;
     });
-    execMeasured = true;
-    var traps = objectCreate(null);
-    traps.apply = function (target, self, given) { return apply(target, self, [asText(given[0]), given[1]]); };
-    traps.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
+  }
+  var patternsLeft = PatternStandIn !== undefined;
+  function measureExec() {
+    if (!patternsLeft) return;
+    // (Whole or not at all: where a step fails, it fails at the next read too)
     try {
-      var standIn = { value: new ProxyCtor(regExpProto.constructor, traps), writable: true, enumerable: false, configurable: true };
-      if (globalThis.RegExp === regExpProto.constructor) defineProperty(globalThis, 'RegExp', standIn);
-      defineProperty(regExpProto, 'constructor', standIn);
+      constructsPatterns(regExpProto, 'constructor');
+      constructsPatterns(realm, 'RegExp');
     } catch (e) {
       cannotInstall('RegExp');
     }
+    var held = getOwnPropertyDescriptor(regExpProto, 'exec');
+    if (held !== undefined && held.value === exec) {
+      patch(regExpProto, 'exec', function (original) {
+        return { exec(text) {
+          var result = apply(original, this, [text]);
+          return result === null ? result : handMatch(result);
+        } }.exec;
+      });
+      execMeasured = true;
+    }
+    patternsLeft = false;
+  }
+  /** (What a script has put in that place stays) */
+  function constructsPatterns(holder, name) {
+    var held = getOwnPropertyDescriptor(holder, name);
+    if (held === undefined || held.value !== PatternCtor) return;
+    defineProperty(holder, name, { value: PatternStandIn, writable: true, enumerable: false, configurable: true });
   }
   /** A key that is only known at run time */
   function named(key) {
@@ -3256,6 +3282,8 @@ export const REALM_ACCOUNTING_SOURCE = `
     noteRefusal: function (count) {
       refusals = count;
     },
+    // What a script is given for \`RegExp\`, where it is given one (undefined without a limit)
+    patterns: PatternStandIn,
     // For the membrane, which knows the lists of another realm. With a limit, \`onCopy\` answers for
     // a method that makes a longer list or a text: this realm's method of the name, on a copy of
     // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
@@ -3342,6 +3370,10 @@ export const REALM_ACCOUNTING_SOURCE = `
       countEntries(mapProto, ['set', 'getOrInsert', 'getOrInsertComputed']);
       countEntries(weakSetProto, ['add']);
       countEntries(weakMapProto, ['set', 'getOrInsert', 'getOrInsertComputed']);
+      // Where patterns do not run, their prototype is frozen by now (see ./realm-regex-backstop), and \`measureExec\` does
+      // nothing there. It is not called before the freeze either: another \`constructor\` on that prototype ends what V8
+      // assumes about patterns, for the whole thread, and \`split\` with a pattern is slower from then on, the host's too.
+      if (exec !== undefined && regExpProto.exec !== exec) patternsLeft = false;
     },
     argumentList: argumentList,
     checkEntries: checkEntries,

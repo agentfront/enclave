@@ -412,6 +412,34 @@ describe('many steps', () => {
       }
     });
 
+    it.each(['STRICT', 'SECURE', 'STANDARD', 'PERMISSIVE'] as const)(
+      'reads a member of a pattern under a key made at run time: %s',
+      async (securityLevel) => {
+        const options: CreateEnclaveOptions = { ...WIDE, realmGlobals: 'security-level', securityLevel };
+        const code = `const exec = ['ex', 'ec'].join(''); const maker = ['constr', 'uctor'].join(''); const p = /a(b)/g;
+          const Pattern = p[maker]; const made = new Pattern(12n, 'i'); const same = Pattern(made) === made; const { compile } = p;
+          return [p[exec]('xab')[1], p.lastIndex, String(made), same, made instanceof RegExp, String(compile.call(p, 'c')), compile.length];`;
+        for (const memoryLimit of [64 * 1024, 0]) {
+          const result = await run(`async function __ag_main() { ${code} }`, { ...options, memoryLimit });
+
+          expect(result.error?.message).toBeUndefined();
+          expect(result.value).toEqual(['b', 3, '/12/i', true, true, '/c/', 2]);
+        }
+      },
+    );
+
+    it('goes on with the built-ins a script holds after the script deleted their names', async () => {
+      const code = `const { parse } = JSON; const { from } = Array; const P = Promise; const key = ['ex', 'ec'].join('');
+        for (const name of ['JSON', 'Array', 'Promise', 'Reflect', 'Symbol', 'RegExp']) { try { delete globalThis[name]; } catch { /* it stays */ } }
+        return [parse('[1,[2]]', (k, v) => v), from({ length: 2 }, (x, i) => i), await P.all([1, 2]), /b/[key]('ab').index, [...'ab']];`;
+      for (const memoryLimit of [1024 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual([[1, [2]], [0, 1], [1, 2], 1, ['a', 'b']]);
+      }
+    });
+
     it('counts a match once, however the script came to `exec`', async () => {
       const calls = 'for (let i = 0; i < 25000; i++) { n = n + p.exec("ab").length; } return n;';
       for (const read of ['', "const key = ['ex', 'ec'].join(''); p[key]('ab');"]) {

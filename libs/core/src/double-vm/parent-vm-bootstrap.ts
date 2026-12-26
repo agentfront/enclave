@@ -4773,6 +4773,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var script = new vm.Script(getIntrinsicsCode);
     return script.runInContext(innerContext);
   })();
+  // The one that counts the text of a BigInt: the inner realm gets it under this name only once a script reads a member
+  // of a pattern by name, which is too late for the proxies below.
+  if (__ag_realmAccounting.patterns !== undefined) innerIntrinsics.RegExp = __ag_realmAccounting.patterns;
 
   // Object.assign is the inner realm's: where memory is accounted for, that one keeps an array
   // within what the limit holds (see ../realm-memory); this realm's own would write to an
