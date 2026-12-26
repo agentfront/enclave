@@ -369,6 +369,24 @@ describe('many steps', () => {
       }
     });
 
+    it('formats and cuts texts with Intl as the engine does', async () => {
+      const code = `const error = (f) => { try { return f(); } catch (e) { return e.name; } }; const list = new Intl.ListFormat('en'); const number = new Intl.NumberFormat('en');
+        const day = new Intl.DateTimeFormat('en', { timeZone: 'UTC' }); const words = new Intl.Segmenter('en', { granularity: 'word' }); const log = [];
+        const items = { get [Symbol.iterator]() { log.push('items'); return function* () { try { yield 'a'; yield 5; } finally { log.push('closed'); } }; } };
+        return [list.format(['a', 'b', 'c']), list.format(new Set('xy')), list.format(), list.formatToParts(['a', 'b']), error(() => list.format(items)), log, error(() => list.format(5)),
+          number.format === number.format, [1, 2000.5].map(number.format), number.format(10n ** 20n), number.formatToParts(1234n), number.formatRange(1, 5000), number.format.name, number.format.length,
+          day.format(0), day.formatToParts(0), new Intl.RelativeTimeFormat('en').format(-1, 'day'), new Intl.PluralRules('en').select(1), ['b', 'a'].sort(new Intl.Collator('en').compare),
+          [...words.segment('one two')], words.segment({ toString: () => 'text' }).containing(1), words.segment('one').containing(5) === undefined, error(() => words.segment(Symbol('s'))),
+          Intl.getCanonicalLocales(['EN-us', 'de']), new Intl.DisplayNames('en', { type: 'region' }).of('US'), String(new Intl.Locale('en-US').maximize())];`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(await ofEngine(code));
+      }
+    });
+
     it('counts a match once, however the script came to `exec`', async () => {
       const calls = 'for (let i = 0; i < 25000; i++) { n = n + p.exec("ab").length; } return n;';
       for (const read of ['', "const key = ['ex', 'ec'].join(''); p[key]('ab');"]) {

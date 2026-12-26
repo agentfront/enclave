@@ -205,6 +205,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   var mapProto = Map.prototype;
   var weakSetProto = WeakSet.prototype;
   var weakMapProto = WeakMap.prototype;
+  var weakGet = weakMapProto.get;
+  var weakSet = weakMapProto.set;
   var setHas = setProto.has;
   var setAdd = setProto.add;
   var setValues = setProto.values;
@@ -2127,6 +2129,19 @@ export const REALM_ACCOUNTING_SOURCE = `
       }
       return standIn;
     }
+    // The errors an AggregateError is given are copied into one list, held to the limit like that of \`Array.from\`. The
+    // engine reads their Symbol.iterator after the message, the options and \`prototype\`, each of which can be code of
+    // the script: what they are goes through is only known then, for a list and a text too. (\`another\`: see countedSteps)
+    function askedLate(items, another) {
+      if (items === null || items === undefined) return items;
+      var counted = {};
+      counted[iteratorSymbol] = { get: function () {
+        var iterate = items[iteratorSymbol];
+        if (typeof iterate !== 'function') throw new TypeErrorCtor(labelOf(items) + ' is not iterable (cannot read property Symbol(Symbol.iterator))');
+        return function () { return countedSteps(apply(iterate, items, []), another); };
+      } };
+      return objectCreate(null, counted);
+    }
     // An error is paid for where it is made, whoever calls its constructor. (Its message can be the text of a BigInt)
     function measuredError(name) {
       var Ctor = globalThis[name];
@@ -2136,21 +2151,8 @@ export const REALM_ACCOUNTING_SOURCE = `
         hand(PRICE.error);
         var list = [];
         for (var i = 0; i < given.length; i++) list[i] = i === message ? asText(given[i]) : given[i];
-        if (name === 'AggregateError' && list.length > 0) list[0] = errorsOf(list[0]);
+        if (name === 'AggregateError' && list.length > 0) list[0] = askedLate(list[0], oneList(name));
         return list;
-      };
-      // The errors an AggregateError is given are copied into one list, held to the limit like that of \`Array.from\`. The
-      // engine reads their Symbol.iterator after the message, the options and \`prototype\`, each of which can be code of
-      // the script: what they are goes through is only known then, for a list and a text too
-      var errorsOf = function (items) {
-        if (items === null || items === undefined) return items;
-        var counted = {};
-        counted[iteratorSymbol] = { get: function () {
-          var iterate = items[iteratorSymbol];
-          if (typeof iterate !== 'function') throw new TypeErrorCtor(labelOf(items) + ' is not iterable (cannot read property Symbol(Symbol.iterator))');
-          return function () { return countedSteps(apply(iterate, items, []), oneList(name)); };
-        } };
-        return objectCreate(null, counted);
       };
       // (That list is new, and counts toward the second total)
       var made = function (error) {
@@ -2411,6 +2413,123 @@ export const REALM_ACCOUNTING_SOURCE = `
           } }.method;
         });
       });
+    }
+
+    // Languages: how long a text is, or a list of its parts, is up to what the script gives. A script reaches Intl where
+    // its globals keep their names, too. (Not measured: \`select\` and \`compare\`, whose answers were there before, and
+    // what a Locale answers for its members, which is short)
+    if (setConstructor && typeof Intl === 'object') measureLanguages();
+    function measureLanguages() {
+      // A part is an object of up to four members, one of them a new text
+      var PART = PRICE.object + 4 * PRICE.member + PRICE.text;
+      function handParts(result, label) {
+        if (!isArray(result)) return handResult(result, PRICE.other);
+        makes(result.length, label);
+        var bytes = 0;
+        for (var i = 0; i < result.length; i++) {
+          var part = isObject(result[i]);
+          var text = part ? result[i].value : result[i];
+          bytes += (part ? PART : PRICE.text) + (typeof text === 'string' ? text.length * 2 : 0);
+        }
+        hand(bytes);
+        return handResult(result);
+      }
+      function measureMethods(holder, of) {
+        ObjectCtor.getOwnPropertyNames(holder).forEach(function (name) {
+          var held = getOwnPropertyDescriptor(holder, name);
+          var label = of + '.' + name;
+          if (typeof held.get === 'function' && name === 'format') measureFormat(holder, held, label);
+          else if (typeof held.value === 'function' && held.value.prototype === undefined && name !== 'select' && name !== 'selectRange') {
+            patch(holder, name, function (original) {
+              return { method() { return handParts(apply(original, this, arguments), label); } }.method;
+            });
+          }
+        });
+      }
+      // For a number or a date \`format\` is read, and each formatter has one function of its own for it
+      function measureFormat(holder, held, label) {
+        var read = held.get;
+        var formats = new WeakMap();
+        held.get = getOwnPropertyDescriptor({ get format() {
+          var format = apply(read, this, []);
+          var own = apply(weakGet, formats, [format]);
+          if (own === undefined) {
+            own = { ''(value) { return handParts(apply(format, undefined, arguments), label); } }[''];
+            apply(weakSet, formats, [format, own]);
+          }
+          return own;
+        } }, 'format').get;
+        defineProperty(holder, 'format', held);
+      }
+      // The texts of a list are gone through once, checked as they come and charged like those of \`join\`. (Between two
+      // parts there is one more)
+      function measureList(name, slots) {
+        var label = 'ListFormat.' + name;
+        patch(Intl.ListFormat.prototype, name, function (original) {
+          return { method(list) {
+            var count = 0;
+            var characters = 0;
+            var result = apply(original, this, [askedLate(list, function (item) {
+              checkLength(++count * slots, label);
+              if (typeof item === 'string') checkText(characters += item.length, label);
+            })]);
+            chargeBytes((typeof result === 'string' ? result.length : characters) * 2);
+            return result;
+          } }.method;
+        });
+      }
+      measureMethods(Intl, 'Intl');
+      ObjectCtor.getOwnPropertyNames(Intl).forEach(function (name) {
+        var Kind = Intl[name];
+        if (typeof Kind !== 'function' || Kind.prototype === undefined) return;
+        measureMethods(Kind, name);
+        if (name !== 'Segmenter') measureMethods(Kind.prototype, name);
+      });
+      if (typeof Intl.ListFormat === 'function') {
+        measureList('format', 1);
+        measureList('formatToParts', 2);
+      }
+      if (typeof Intl.Segmenter === 'function') measureSegments(Intl.Segmenter.prototype);
+      // Segments, and each iterator of them, hold a copy of the text outside of the engine's own memory
+      function measureSegments(segmenterProto) {
+        var lengths = new WeakMap();
+        var segmentsProto = getPrototypeOf(new Intl.Segmenter().segment(''));
+        var segmentsItems = segmentsProto[iteratorSymbol];
+        patch(segmenterProto, 'segment', function (original) {
+          return { segment(input) {
+            var text = input;
+            // (Any other value is made a text when the engine asks for it, once)
+            var segments = apply(original, this, [typeof input === 'string' ? input : objectCreate(null, {
+              toString: { value: function () { return text = toText(input); } }
+            })]);
+            apply(weakSet, lengths, [segments, text.length]);
+            hand(PRICE.other + text.length * 2);
+            return segments;
+          } }.segment;
+        });
+        function handSegment(segment) {
+          if (segment !== undefined) hand(PART + segment.segment.length * 2);
+        }
+        patch(segmentsProto, 'containing', function (original) {
+          return { containing() {
+            var segment = apply(original, this, arguments);
+            handSegment(segment);
+            return segment;
+          } }.containing;
+        });
+        patch(getPrototypeOf(apply(segmentsItems, new Intl.Segmenter().segment(''), [])), 'next', function (original) {
+          return { next() {
+            var step = apply(original, this, []);
+            handSegment(step.value);
+            return step;
+          } }.next;
+        });
+        defineProperty(segmentsProto, iteratorSymbol, { value: { [iteratorSymbol]() {
+          var iterator = apply(segmentsItems, this, []);
+          hand(PRICE.other + apply(weakGet, lengths, [this]) * 2);
+          return iterator;
+        } }[iteratorSymbol], writable: true, enumerable: false, configurable: true });
+      }
     }
 
     // An object with a member for each pair, and the lists of a grouping. (A long name can be the text of a BigInt)
