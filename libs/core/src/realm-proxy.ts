@@ -117,9 +117,9 @@ export const REALM_PROXY_GUARD_SOURCE = `(function () {
     // Like the built-in, it has no prototype of its own to give
     ProxyStandIn.prototype = undefined;
     defineProperty(ProxyStandIn, 'revocable', {
-      value: function revocable(target, handler) {
+      value: { revocable(target, handler) {
         return apply(makeRevocable, ProxyCtor, [target, guarded(handler)]);
-      },
+      } }.revocable,
       writable: true,
       enumerable: false,
       configurable: true

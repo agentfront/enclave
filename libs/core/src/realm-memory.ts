@@ -511,12 +511,12 @@ export const REALM_ACCOUNTING_SOURCE = `
     // Like the built-in, it has no prototype of its own to give
     ProxyStandIn.prototype = undefined;
     defineProperty(ProxyStandIn, 'revocable', {
-      value: function revocable(target, handler) {
+      value: { revocable(target, handler) {
         var pair = apply(makeRevocable, ProxyCtor, [target, handler]);
         apply(remember, scriptProxies, [pair.proxy]);
         proxyMade = true;
         return pair;
-      },
+      } }.revocable,
       writable: true,
       enumerable: false,
       configurable: true
@@ -2012,14 +2012,14 @@ export const REALM_ACCOUNTING_SOURCE = `
       }
     }
     patch(JSON, 'parse', function (original) {
-      return function parse(text, reviver) {
+      return { parse(text, reviver) {
         var source = toText(text);
         // (A slot takes two characters, itself and its comma)
         if (source.length * (BYTES / 2) > memoryLimit) checkListsIn(source);
         // (What a text makes is estimated by its length and by the lists and objects in it)
         hand(source.length * 3 + (occurrences(source, '[') + occurrences(source, '{')) * (PRICE.list + BYTES));
         return apply(original, JSON, [source, reviver]);
-      };
+      } }.parse;
     });
 
     // Promise.all and the functions like it keep something for every item of their source, which is one
@@ -2125,6 +2125,7 @@ export const REALM_ACCOUNTING_SOURCE = `
       } catch (e) {
         cannotInstall(Ctor.name);
       }
+      return standIn;
     }
     // An error is paid for where it is made, whoever calls its constructor. (Its message can be the text of a BigInt)
     function measuredError(name) {
@@ -2159,10 +2160,20 @@ export const REALM_ACCOUNTING_SOURCE = `
       var traps = objectCreate(null);
       traps.apply = function (target, self, given) { return made(apply(target, self, ofError(given))); };
       traps.construct = function (target, given, newTarget) { return made(construct(target, ofError(given), newTarget)); };
-      standsFor(Ctor, traps, globalThis);
+      var standIn = standsFor(Ctor, traps, globalThis);
+      // (The others derive from the Error a script has)
+      if (getPrototypeOf(Ctor) === ErrorCtor) ObjectCtor.setPrototypeOf(Ctor, ErrorStandIn);
+      else if (Ctor === ErrorCtor) ErrorStandIn = standIn;
     }
+    var ErrorCtor = Error;
+    var ErrorStandIn = ErrorCtor;
     var errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'SuppressedError'];
     for (var x = 0; x < errors.length; x++) measuredError(errors[x]);
+    var ofWebAssembly = typeof WebAssembly === 'object' ? ObjectCtor.getOwnPropertyNames(WebAssembly) : [];
+    for (var y = 0; y < ofWebAssembly.length; y++) {
+      var member = WebAssembly[ofWebAssembly[y]];
+      if (typeof member === 'function' && getPrototypeOf(member) === ErrorCtor) ObjectCtor.setPrototypeOf(member, ErrorStandIn);
+    }
     measuredCalls(StringCtor, globalThis);
     if (BigIntCtor !== undefined) measuredCalls(BigIntCtor, globalThis);
     measuredCalls(Symbol, globalThis);
@@ -2224,13 +2235,15 @@ export const REALM_ACCOUNTING_SOURCE = `
     measureAnswers(iteratorProto, 'every find forEach reduce some');
     measureAnswers(JSON, 'isRawJSON parse rawJSON');
     patch(JSON, 'rawJSON', function (original) {
-      return function rawJSON() {
+      return { rawJSON() {
         var result = apply(original, this, arguments);
         handResult(result.rawJSON);
         return result;
-      };
+      } }.rawJSON;
     });
     measureAnswers(Date.prototype, 'valueOf');
+    // (One function under both names, too)
+    defineProperty(Date.prototype, 'toGMTString', { value: Date.prototype.toUTCString, writable: true, enumerable: false, configurable: true });
     if (BigIntCtor !== undefined) {
       measureAnswers(BigIntCtor, '');
       measureAnswers(BigIntCtor.prototype, 'valueOf');
@@ -2248,11 +2261,11 @@ export const REALM_ACCOUNTING_SOURCE = `
       });
       var matches = getPrototypeOf(apply(stringProto.matchAll, '', [new RegExp('', 'g')]));
       patch(matches, 'next', function (original) {
-        return function next() {
+        return { next() {
           var step = apply(original, this, []);
           if (isObject(step.value)) handMatch(step.value);
           return step;
-        };
+        } }.next;
       });
     }
     // (An object of a script has a long name for this only where the script can reach a symbol. Elsewhere it stays the
@@ -2410,17 +2423,17 @@ export const REALM_ACCOUNTING_SOURCE = `
       hand(bytes);
     }
     patch(ObjectCtor, 'fromEntries', function (original) {
-      return function fromEntries() {
+      return { fromEntries() {
         var result = apply(original, this, arguments);
         hand(PRICE.object);
         handNames(result);
         return result;
-      };
+      } }.fromEntries;
     });
     var mapSize = getOwnPropertyDescriptor(mapProto, 'size').get;
     function grouping(holder) {
       patch(holder, 'groupBy', function (original) {
-        return function groupBy(items, callback) {
+        return { groupBy(items, callback) {
           var result = apply(original, this, [items, typeof callback !== 'function' ? callback : function (item, index) {
             hand(BYTES * 2);
             charge(1);
@@ -2431,7 +2444,7 @@ export const REALM_ACCOUNTING_SOURCE = `
           hand((holder === ObjectCtor ? groups : groups * 2) * PRICE.list);
           chargeBytes(groups * ENTRY);
           return result;
-        };
+        } }.groupBy;
       });
     }
     grouping(ObjectCtor);
@@ -2496,7 +2509,9 @@ export const REALM_ACCOUNTING_SOURCE = `
     traps.apply = function (target, self, given) { return apply(target, self, [asText(given[0]), given[1]]); };
     traps.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
     try {
-      defineProperty(regExpProto, 'constructor', { value: new ProxyCtor(regExpProto.constructor, traps), writable: true, enumerable: false, configurable: true });
+      var standIn = { value: new ProxyCtor(regExpProto.constructor, traps), writable: true, enumerable: false, configurable: true };
+      if (globalThis.RegExp === regExpProto.constructor) defineProperty(globalThis, 'RegExp', standIn);
+      defineProperty(regExpProto, 'constructor', standIn);
     } catch (e) {
       cannotInstall('RegExp');
     }
@@ -2678,7 +2693,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   var ITEMS = { list: true, rest: true, parts: [] };
   var shapes = objectCreate(null);
   function shapeFrom(text) {
-    text = StringCtor(text);
+    if (typeof text !== 'string') text = StringCtor(text);
     return shapes[text] || (shapes[text] = parseJson(text));
   }
   var standsForSource = new WeakMap();
@@ -2706,7 +2721,7 @@ export const REALM_ACCOUNTING_SOURCE = `
 
   function membersFor(source, shape) {
     if (shape.parts.length === 0 && !isScriptProxy(source)) {
-      handMembers(ownKeys(ObjectCtor(source)));
+      handMembers(ownKeys(isObject(source) ? source : ObjectCtor(source)));
       return source;
     }
     // The pattern reads one member for each of its parts, in their order. What it reads after them is collected
@@ -2824,47 +2839,106 @@ export const REALM_ACCOUNTING_SOURCE = `
   }
 
   // For a parameter with such a pattern there is a rest parameter: see ./handed-over.transform. The list of that
-  // parameter answers to two names of the runtime: with itself, and with what the function that gave the name was
-  // told. It is new with each call and is no value of the script, so the script cannot answer in its place.
-  var itselfSymbol = Symbol('itself');
-  var givenSymbol = Symbol('given');
-  var toldShape = null;
+  // parameter has no name, and only a getter that is read from it sees it. Where a script can reach symbols it is the one
+  // every object has, \`__proto__\`, so that the script finds nothing of the runtime on its lists. It answers as ever, and
+  // notes the last list it was read from: the call that comes next in the program takes that list. Elsewhere it is one
+  // that no script can name or replace. What the parameters are given they read from an object of the runtime.
+  var objectProto = ObjectCtor.prototype;
+  // (A process can do without it: node --disable-proto=delete)
+  var builtProto = setConstructor ? getOwnPropertyDescriptor(objectProto, '__proto__') : undefined;
+  var noting = builtProto === undefined ? Symbol('itself') : '__proto__';
+  // (Nothing has a value under it, so that a pattern takes its default)
+  var noneSymbol = Symbol('none');
+  var nothing = ObjectCtor.freeze(objectCreate(null));
+  var notedList;
+  var protoGetter = getOwnPropertyDescriptor({ get __proto__() {
+    if (!isArray(this)) return builtProto === undefined ? nothing : apply(builtProto.get, this, []);
+    var answer = builtProto === undefined ? nothing : getPrototypeOf(this);
+    notedList = this;
+    return answer;
+  } }, '__proto__').get;
+  var toldShape;
   var toldValue;
+  // Whether what a list inherits from stays as it was found: it is frozen, or a name no script has is read
+  var settled = builtProto === undefined;
+  var hasOwnKey = ObjectCtor.hasOwn;
+  var isFrozen = ObjectCtor.isFrozen;
   if (limited) {
-    defineProperty(arrayProto, itselfSymbol, {
-      get: function () {
-        var shape = toldShape;
-        toldShape = null;
-        hand(PRICE.list + this.length * BYTES);
-        return shape === null ? this : given(this, shape);
-      },
+    defineProperty(builtProto === undefined ? arrayProto : objectProto, noting, {
+      get: protoGetter,
+      set: builtProto === undefined ? undefined : builtProto.set,
       enumerable: false,
-      configurable: false
+      configurable: builtProto !== undefined
     });
-    defineProperty(arrayProto, givenSymbol, {
-      get: function () {
-        var value = toldValue;
-        toldValue = undefined;
-        return value;
-      },
-      enumerable: false,
-      configurable: false
+    // (Looked for no further than here)
+    if (builtProto === undefined) defineProperty(arrayProto, noneSymbol, { value: undefined, writable: false, enumerable: false, configurable: false });
+    // (Its text is the engine's)
+    if (builtProto !== undefined) patch(Function.prototype, 'toString', function (original) {
+      var replacement = { toString() {
+        return apply(original, this === protoGetter ? builtProto.get : this === replacement ? original : this, []);
+      } }.toString;
+      return replacement;
     });
   }
-  /** The list of a rest element that has a pattern of its own */
+  function settle() {
+    // A script that could put something of its own in the way would get the list instead
+    if (hasOwnKey(arrayProto, noting) || getPrototypeOf(arrayProto) !== objectProto ||
+        getOwnPropertyDescriptor(objectProto, noting).get !== protoGetter) {
+      throw new TypeErrorCtor('A parameter that collects needs the built-in __proto__ of a list');
+    }
+    settled = isFrozen(arrayProto) && isFrozen(objectProto);
+  }
+  /** The name of that getter. Nothing of the script runs between this call, the read of it and the call of \`parts\` */
+  function noted() {
+    if (!settled) settle();
+    return noting;
+  }
+  /** The name nothing has */
+  function none() {
+    if (!settled) settle();
+    return noneSymbol;
+  }
+  /** What the parameters of a call are read from: the list, and what they are given */
+  function Parts(list) {
+    this.list = list;
+  }
+  Parts.prototype = ObjectCtor.freeze({
+    __proto__: null,
+    get value() {
+      var value = toldValue;
+      toldValue = undefined;
+      return value;
+    },
+    get shaped() {
+      return given(this.list, toldShape);
+    }
+  });
+  var withoutList = ObjectCtor.freeze(new Parts(undefined));
+  /** Without one. (A function, as each of these: the double VM gives no script an object that is fixed on its global) */
+  function values() {
+    return withoutList;
+  }
+  /** With the list noted last */
+  function parts() {
+    var list = notedList;
+    notedList = undefined;
+    hand(PRICE.list + list.length * BYTES);
+    return new Parts(list);
+  }
+  /** The list of a rest element whose pattern collects, by the shape of that */
   function rested(text) {
     toldShape = shapeFrom(text);
-    return itselfSymbol;
+    return 'shaped';
   }
   /** A parameter, with the shape of its pattern */
   function parameter(value, text) {
     toldValue = text === undefined ? value : given(value, shapeFrom(text));
-    return givenSymbol;
+    return 'value';
   }
-  /** (A generator exists before its body runs, so its parameters pay for it) */
+  /** (A generator exists before its body runs, so its parameters pay for it. Every list has a length to read) */
   function started(bytes) {
-    hand(bytes);
-    return itselfSymbol;
+    hand(PRICE.list + bytes);
+    return 'length';
   }
   function argumentsOf(list) {
     hand(PRICE.list + list.length * BYTES);
@@ -2914,8 +2988,11 @@ export const REALM_ACCOUNTING_SOURCE = `
     ['__safe_membersOf', 'membersOf'],
     ['__safe_from', 'from'],
     ['__safe_source', 'sourceOf'],
+    ['__safe_noted', 'noted'],
+    ['__safe_none', 'none'],
+    ['__safe_parts', 'parts'],
+    ['__safe_values', 'values'],
     ['__safe_given', 'parameter'],
-    ['__safe_itself', 'itselfSymbol'],
     ['__safe_rested', 'rested'],
     ['__safe_started', 'started'],
     ['__safe_arguments', 'argumentsOf'],

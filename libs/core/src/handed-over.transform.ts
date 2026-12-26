@@ -14,13 +14,16 @@
  * - A pattern inside a pattern gets its source from the one around it. Where one inside collects, the function is told
  *   the {@link Shape} of the whole, and does the same for the parts: `{ a: [b, ...c], d } = __ag_from(source, shape)`.
  *   A default in it is a source of its own, and so is the list of a rest element that has a pattern:
- *   `[a, ...{ [__ag_rested(shape)]: [b, ...c] }]` (that list answers under a name of the runtime with itself).
+ *   `[a, ...{ [__ag_noted()]: {}, [__ag_none()]: { [__ag_rested(shape)]: [b, ...c] } = __ag_parts() }]`. That list has
+ *   no name. A getter of the runtime, under the name `__ag_noted` answers with, notes the list it is read from. Nothing
+ *   has a member under the name `__ag_none` answers with, so the default is taken: `__ag_parts`, which has that list.
  * - Where the value of such an assignment is used, `__ag_source(pattern = source)` answers with the source.
  * - A pattern without a source that is written out gets one: in the head of a loop and in a `catch` a name takes its
  *   place, and the block that follows begins with the pattern. For a parameter it is a rest parameter, in which each
  *   parameter from that one on follows in its place: `([a, ...b], c = 1) => d` becomes
- *   `(__ag_part0, __ag_part1 = void 0, ...{ [__ag_given(__ag_part0, shape)]: [a, ...b], [__ag_given(__ag_part1)]: c = 1 }) => d`.
- *   The list of that parameter answers under the name `__ag_given` answers with, with the value it was given.
+ *   `(__ag_part0, __ag_part1 = void 0, ...{ [__ag_none()]: { [__ag_given(__ag_part0, shape)]: [a, ...b], [__ag_given(__ag_part1)]: c = 1 } = __ag_values() }) => d`.
+ *   `__ag_values` answers with what has the value `__ag_given` was given under the name that answers with. Beside a rest parameter
+ *   `...e` it is `...{ [__ag_noted()]: {}, [__ag_none()]: { …, list: e } = __ag_parts() }`.
  * - A generator exists before its body runs, so its parameters pay for it: `(a, ...{ [__ag_started(500)]: {} })`.
  * - `arguments` in a parameter becomes `__ag_arguments(arguments)`. (In a body the check at its start pays for the list)
  * - The text of an error can have a long name in it: a `catch` begins with `__ag_caught(error)`, and an async function
@@ -49,8 +52,11 @@ const RUNTIME = {
   __ag_rest: REST_SOURCE_FN,
   __ag_from: '__safe_from',
   __ag_source: '__safe_source',
+  __ag_noted: '__safe_noted',
+  __ag_none: '__safe_none',
+  __ag_parts: '__safe_parts',
+  __ag_values: '__safe_values',
   __ag_given: '__safe_given',
-  __ag_itself: '__safe_itself',
   __ag_rested: '__safe_rested',
   __ag_started: '__safe_started',
   __ag_arguments: '__safe_arguments',
@@ -125,7 +131,7 @@ export function namesBigInts(program: acorn.Node): boolean {
 const EXEC_BY_NAME = /^(exec|getOwnPropertyDescriptors?|Reflect)$/;
 const EXEC_OR_CONSTRUCTOR = /^(exec|constructor|getOwnPropertyDescriptors?|Reflect)$/;
 /** What a computed key is written with here */
-const NAMES_A_KEY = /^__ag_(given|started|rested)$/;
+const NAMES_A_KEY = /^__ag_(noted|none|given|started|rested)$/;
 /** The function that holds a script that was written without one */
 const MAIN_FUNCTION = '__ag_main';
 /** Operators whose result is no name of a member */
@@ -241,6 +247,13 @@ export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boole
     if (!isSimple(shape)) return call('__ag_from', given, textOf(shape));
     return call(shape.list ? '__ag_rest' : '__ag_membersOf', given);
   };
+  /** The pattern of a list without a name: `properties`, read from what the runtime has for them */
+  const fromParts = (properties: any[], withList = true): any[] => {
+    const note = withList ? [property(call('__ag_noted'), objectPattern([]))] : [];
+    const parts = call(withList ? '__ag_parts' : '__ag_values');
+    const read = { type: 'AssignmentPattern', left: objectPattern(properties), right: parts };
+    return [...note, property(call('__ag_none'), read)];
+  };
   /** The shape of a pattern that collects, whose sources inside (its defaults, the lists of its rest elements) are counted from here on. */
   const shapeOf = (pattern: any): Shape | null => {
     if (!collects(pattern)) return null;
@@ -259,7 +272,8 @@ export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boole
         continue;
       }
       const shape = shapeOf(item.argument);
-      if (shape) item.argument = objectPattern([property(call('__ag_rested', textOf(shape)), item.argument)]);
+      if (shape)
+        item.argument = objectPattern(fromParts([property(call('__ag_rested', textOf(shape)), item.argument)]));
     }
     return { list, rest: restOf(pattern) !== undefined, parts: inside.slice(0, used) };
   };
@@ -281,15 +295,20 @@ export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boole
         const shape = shapeOf(parameter);
         return property(call('__ag_given', part, ...(shape ? [textOf(shape)] : [])), parameter);
       });
-      if (node.generator) {
-        const bytes = PRICES.generator + variables * PRICES.variable;
-        properties.unshift(property(call('__ag_started', literal(bytes)), objectPattern([])));
-      }
       if (rest) {
         const shape = shapeOf(rest);
-        properties.push(property(shape ? call('__ag_rested', textOf(shape)) : named('__ag_itself'), rest));
+        properties.push(
+          shape
+            ? property(call('__ag_rested', textOf(shape)), rest)
+            : { ...property(identifier('list'), rest), computed: false },
+        );
       }
-      params.push({ type: 'RestElement', argument: objectPattern(properties) });
+      const all = properties.length > 0 ? fromParts(properties, rest !== undefined) : [];
+      if (node.generator) {
+        const bytes = PRICES.generator + variables * PRICES.variable;
+        all.unshift(property(call('__ag_started', literal(bytes)), objectPattern([])));
+      }
+      params.push({ type: 'RestElement', argument: objectPattern(all) });
       // (Not allowed beside such a parameter. The program is strict)
       if (node.body.type === 'BlockStatement') {
         node.body.body = node.body.body.filter((line: any) => line.directive !== 'use strict');

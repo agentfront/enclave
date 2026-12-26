@@ -513,22 +513,22 @@ describe('what the syntax of a program copies', () => {
     [
       'a pattern for the items that are left',
       'const [a, ...[b, ...c]] = x;',
-      `${names('__ag_rested', '__ag_rest')}const [a, ...{[__ag_rested(${shape(items)})]: [b, ...c]}] = __ag_rest(x);`,
+      `${names('__ag_rested', '__ag_noted', '__ag_parts', '__ag_none', '__ag_rest')}const [a, ...{[__ag_noted()]: {}, [__ag_none()]: {[__ag_rested(${shape(items)})]: [b, ...c]} = __ag_parts()}] = __ag_rest(x);`,
     ],
     [
       'the items that are left, in a parameter',
       'f = ([a, ...b], c) => b;',
-      `${names('__ag_given')}f = (__ag_part0, __ag_part1, ...{[__ag_given(__ag_part0, ${shape(items)})]: [a, ...b], [__ag_given(__ag_part1)]: c}) => b;`,
+      `${names('__ag_given', '__ag_values', '__ag_none')}f = (__ag_part0, __ag_part1, ...{[__ag_none()]: {[__ag_given(__ag_part0, ${shape(items)})]: [a, ...b], [__ag_given(__ag_part1)]: c} = __ag_values()}) => b;`,
     ],
     [
       'a parameter with a default, beside a rest parameter',
       'f = ({ a, ...b } = {}, ...c) => b;',
-      `${names('__ag_membersOf', '__ag_given', '__ag_itself')}f = (__ag_part0 = void 0, ...{[__ag_given(__ag_part0, ${shape({ ...members, rest: true, orElse: true })})]: {a, ...b} = __ag_membersOf({}), [__ag_itself]: c}) => b;`,
+      `${names('__ag_membersOf', '__ag_given', '__ag_noted', '__ag_parts', '__ag_none')}f = (__ag_part0 = void 0, ...{[__ag_noted()]: {}, [__ag_none()]: {[__ag_given(__ag_part0, ${shape({ ...members, rest: true, orElse: true })})]: {a, ...b} = __ag_membersOf({}), list: c} = __ag_parts()}) => b;`,
     ],
     [
       'a setter, which has one parameter',
       'x = { set a([b, ...c]) { this.b = c; } };',
-      `${names('__ag_given')}x = { set a(__ag_part1) { ((__ag_part0, ...{[__ag_given(__ag_part0, ${shape(items)})]: [b, ...c]}) => { this.b = c; })(__ag_part1); } };`,
+      `${names('__ag_given', '__ag_values', '__ag_none')}x = { set a(__ag_part1) { ((__ag_part0, ...{[__ag_none()]: {[__ag_given(__ag_part0, ${shape(items)})]: [b, ...c]} = __ag_values()}) => { this.b = c; })(__ag_part1); } };`,
     ],
     [
       'patterns in the head of a loop and in a catch',
@@ -568,7 +568,7 @@ describe('what the syntax of a program copies', () => {
     [
       'names of its own, which the program does not have',
       'f = (__ag_part0, [...a]) => a;',
-      `${names('__ag_given')}f = (__ag_part0, __ag_part1, ...{[__ag_given(__ag_part1, ${shape(items)})]: [...a]}) => a;`,
+      `${names('__ag_given', '__ag_values', '__ag_none')}f = (__ag_part0, __ag_part1, ...{[__ag_none()]: {[__ag_given(__ag_part1, ${shape(items)})]: [...a]} = __ag_values()}) => a;`,
     ],
     [
       'operators, in a program that has BigInts',
