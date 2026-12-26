@@ -560,9 +560,8 @@ export const INNER_REALM_SYMBOL_REGISTRY_SOURCE = `
   var defineProperty = Object.defineProperty;
   var guardedFor = function (key) {
     if (typeof key === 'symbol') throw new RealmTypeError('Cannot convert a Symbol value to a string');
-    var name = typeof key === 'string' ? key : RealmString(key);
     // (The text of a BigInt is one the memory accounting has not seen, see ../realm-memory)
-    if (typeof key === 'bigint') __safe_asText(key);
+    var name = typeof key === 'string' ? key : RealmString(__safe_asText(key));
     if (apply(indexOf, name, ['nodejs.']) === 0) {
       throw new RealmTypeError('Symbol.for: keys in the "nodejs." namespace are not available in this sandbox');
     }
@@ -3440,7 +3439,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
     replayResumeAtMs = null;
     nextReplayedCall = replayedCalls.length;
-    operationHistory.push({ operationName: toolName, timestamp: Date.now(), argKeys: Object.keys(args) });
+    // (Only the detectors look at names and arguments: the rate needs no more than the times)
+    var looksBack = validationConfig.blockSuspiciousSequences;
+    operationHistory.push({ operationName: looksBack ? toolName : '', timestamp: Date.now(), argKeys: looksBack ? Object.keys(args) : [] });
   }
 
   function replayedEntry(listed, args) {

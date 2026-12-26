@@ -222,9 +222,14 @@ export const REALM_ACCOUNTING_SOURCE = `
   var hasOwn = ObjectCtor.prototype.hasOwnProperty;
   var objectText = ObjectCtor.prototype.toString;
   var stringProto = String.prototype;
+  var callOn = Function.prototype.call;
+  var bindTo = Function.prototype.bind;
+  var concatTo = apply(bindTo, callOn, [stringProto.concat]);
   var ArrayCtor = Array;
   var iteratorSymbol = Symbol.iterator;
   var speciesSymbol = Symbol.species;
+  var primitiveSymbol = Symbol.toPrimitive;
+  var ordinaryToPrimitive = Date.prototype[primitiveSymbol];
   var spreadableSymbol = Symbol.isConcatSpreadable;
   var asyncIteratorSymbol = Symbol.asyncIterator;
   var arrayIteratorProto = getPrototypeOf([][iteratorSymbol]());
@@ -423,7 +428,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   function toText(value) {
     if (typeof value === 'string') return value;
     if (typeof value === 'symbol') throw new TypeErrorCtor('Cannot convert a Symbol value to a string');
-    return StringCtor(value);
+    // (\`StringCtor\` of an object that cannot be converted would have its own name in the error)
+    return isObject(value) ? concatTo('', value) : StringCtor(value);
   }
 
   function isObject(value) {
@@ -552,7 +558,12 @@ export const REALM_ACCOUNTING_SOURCE = `
   /** ToPropertyKey, done once: what a member access makes of the key. */
   function propertyKey(key) {
     var type = typeof key;
-    return type === 'string' || type === 'symbol' || type === 'number' ? key : StringCtor(key);
+    if (type === 'string' || type === 'symbol' || type === 'number') return key;
+    if (!isObject(key)) return StringCtor(asText(key));
+    // (An object can answer with a symbol)
+    var holder = objectCreate(null);
+    holder[asText(key)] = 0;
+    return ownKeys(holder)[0];
   }
 
   /**
@@ -1377,7 +1388,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     if (typeof Reflect === 'object' && Reflect !== null) {
       patch(Reflect, 'defineProperty', function (original) {
         return function defineProperty(target, key, descriptor) {
-          if (!isArray(target)) return apply(original, this, arguments);
+          if (!isArray(target)) return apply(original, this, [target, asText(key), descriptor]);
           return apply(original, this, definition(target, key, descriptor));
         };
       });
@@ -1385,9 +1396,8 @@ export const REALM_ACCOUNTING_SOURCE = `
         return function set(target, key, value, receiver) {
           // The write lands on the receiver, which is the target unless one is given
           var landing = arguments.length > 3 ? receiver : target;
-          if (!isArray(landing)) return apply(original, this, arguments);
-          var k = propertyKey(key);
-          var written = growing(landing, k, value);
+          var k = isArray(landing) ? propertyKey(key) : asText(key);
+          var written = isArray(landing) ? growing(landing, k, value) : value;
           return apply(original, this, arguments.length > 3 ? [target, k, written, receiver] : [target, k, written]);
         };
       });
@@ -1616,35 +1626,68 @@ export const REALM_ACCOUNTING_SOURCE = `
     var splitSymbol = Symbol.split;
     var regExpSplit = RegExpProto !== undefined ? RegExpProto[splitSymbol] : undefined;
 
+    // match, matchAll, replace and split of a pattern are methods of its own under a symbol, too, and a script can call
+    // those. They are counted like the ones of a text, which know them and call the built-in.
+    // (Each in a variable: they are compared in every call that takes a pattern)
+    var countedSplit, countedMatch, countedReplace, countedMatchAll;
+    function countPattern(symbol, make) {
+      if (RegExpProto === undefined) return undefined;
+      var original = RegExpProto[symbol];
+      if (typeof original !== 'function') return undefined;
+      var counted = make(original);
+      try {
+        defineProperty(RegExpProto, symbol, { value: counted, writable: true, enumerable: false, configurable: true });
+      } catch (e) {
+        cannotInstall('RegExp');
+      }
+      return counted;
+    }
+
     // A method a search value has for the operation (GetMethod), or undefined
     function hookOf(value, symbol) {
       if (value === null || value === undefined) return undefined;
       var hook = value[symbol];
       if (hook === null || hook === undefined) return undefined;
-      if (typeof hook !== 'function') throw new TypeErrorCtor(typeof hook + ' ' + (typeof hook === 'object' ? '' : StringCtor(hook)) + ' is not a function');
+      if (typeof hook !== 'function') throw new TypeErrorCtor(typeof hook + (typeof hook === 'object' ? '' : ' ' + StringCtor(hook)) + ' is not a function');
       return hook;
     }
 
     patch(stringProto, 'split', function (previous) {
       return function split(separator, limit) {
         if (this === null || this === undefined) return apply(previous, this, arguments);
-        var most = (memoryLimit - (memoryLimit % BYTES)) / BYTES;
         var splitter = hookOf(separator, splitSymbol);
         // A separator's own split method gets the receiver and the limit as they are
-        if (splitter !== undefined && splitter !== regExpSplit) return apply(splitter, separator, [this, limit]);
-        // The order of the built-in: the receiver, then the limit, then the separator
-        var text = toText(this);
-        var wanted = limit === undefined ? 4294967295 : toUint32(limit);
-        var capped = wanted > most ? most + 1 : wanted;
-        var pieces;
-        if (splitter !== undefined) pieces = apply(regExpSplit, separator, [text, capped]);
-        else pieces = apply(previous, text, [separator === undefined ? undefined : toText(separator), capped]);
-        if (isArray(pieces)) {
-          checkLength(pieces.length, 'String.split');
-          charge(pieces.length);
-        }
-        return pieces;
+        if (splitter !== undefined && splitter !== countedSplit) return apply(splitter, separator, [this, limit]);
+        return splitInto(textOf(this), limit, separator, splitter === undefined ? previous : undefined);
       };
+    });
+    /** How many pieces to ask for: one more than the limit of the memory holds is enough to refuse them */
+    function piecesFor(limit) {
+      var most = (memoryLimit - (memoryLimit % BYTES)) / BYTES;
+      var wanted = limit === undefined ? 4294967295 : toUint32(limit);
+      return wanted > most ? most + 1 : wanted;
+    }
+    function piecesLater(limit) {
+      return { __proto__: null, [primitiveSymbol]() { return piecesFor(limit); } };
+    }
+    // The order of the built-in: the receiver, then the limit, then the separator
+    function splitInto(text, limit, separator, ofText) {
+      // (A pattern reads its constructor and its flags before the limit)
+      var capped = ofText !== undefined || limit === undefined || typeof limit === 'number' ? piecesFor(limit) : piecesLater(limit);
+      var pieces;
+      if (ofText === undefined) pieces = apply(regExpSplit, separator, [text, capped]);
+      else pieces = apply(ofText, text, [separator === undefined ? undefined : toText(separator), capped]);
+      if (isArray(pieces)) {
+        checkLength(pieces.length, 'String.split');
+        charge(pieces.length);
+      }
+      return pieces;
+    }
+    countedSplit = countPattern(splitSymbol, function (original) {
+      return { [splitSymbol](text, limit) {
+        if (!isObject(this)) return apply(original, this, [text, limit]);
+        return handResult(splitInto(toText(asText(text)), limit, this), PRICE.text);
+      } }[splitSymbol];
     });
 
     // String.raw: the pieces and what goes between them are converted here, once, and counted as they come
@@ -1677,15 +1720,27 @@ export const REALM_ACCOUNTING_SOURCE = `
     var matchSymbol = Symbol.match;
     var regExpMatch = RegExpProto !== undefined ? RegExpProto[matchSymbol] : undefined;
     var regExpExec = RegExpProto !== undefined ? RegExpProto.exec : undefined;
+    // Node.js 22 asks a pattern for \`global\`, \`unicode\` and \`unicodeSets\` here, later versions ask it for \`flags\`
+    var asksForFlags = false;
+    if (regExpMatch !== undefined) apply(regExpMatch, { get flags() { asksForFlags = true; return ''; }, exec() { return null; } }, ['']);
+    function flagsOf(pattern) {
+      if (asksForFlags) return toText(pattern.flags);
+      return pattern.global ? (pattern.unicode || pattern.unicodeSets ? 'gu' : 'g') : '';
+    }
+    /** RegExpExec of the language: the \`exec\` of the pattern, or the built-in where that is no function */
+    function execOnce(pattern, text) {
+      var exec = pattern.exec;
+      var match = apply(typeof exec === 'function' ? exec : regExpExec, pattern, [text]);
+      if (match !== null && !isObject(match)) throw new TypeErrorCtor('RegExp exec method returned something other than an Object or null');
+      return match;
+    }
     function everyMatch(pattern, flags, text) {
       var unicode = apply(stringIndexOf, flags, ['u']) !== -1 || apply(stringIndexOf, flags, ['v']) !== -1;
       var found = [];
       pattern.lastIndex = 0;
       for (var count = 0; ; count++) {
-        var exec = pattern.exec;
-        var match = apply(typeof exec === 'function' ? exec : regExpExec, pattern, [text]);
+        var match = execOnce(pattern, text);
         if (match === null) return count === 0 ? null : found;
-        if (!isObject(match)) throw new TypeErrorCtor('The result of exec is not an object or null');
         checkLength(count + 1, 'String.match');
         beforeAdding(count + 1, 'String.match');
         var piece = toText(match[0]);
@@ -1700,27 +1755,38 @@ export const REALM_ACCOUNTING_SOURCE = `
     }
     if (regExpMatch !== undefined) {
       patch(stringProto, 'match', function (previous) {
-        return function match(pattern) {
+        return { match(pattern) {
           if (this === null || this === undefined) return apply(previous, this, arguments);
           var matcher = hookOf(pattern, matchSymbol);
           // A pattern's own match method gets the receiver as it is
-          if (matcher !== undefined && matcher !== regExpMatch) return apply(matcher, pattern, [this]);
-          var text = toText(this);
+          if (matcher !== undefined && matcher !== countedMatch) return handResult(apply(matcher, pattern, [this]), PRICE.text);
+          var text = textOf(this);
           // Without a pattern object the built-in makes one, which is not global
-          if (matcher === undefined) return apply(previous, text, [pattern]);
-          var flags;
-          if ((text.length + 1) * BYTES > memoryLimit && isObject(pattern)) flags = toText(pattern.flags);
-          var found = flags !== undefined && apply(stringIndexOf, flags, ['g']) !== -1
-            ? everyMatch(pattern, flags, text)
-            : apply(regExpMatch, pattern, [text]);
-          if (isArray(found) && getOwnPropertyDescriptor(found, 'index') === undefined) {
-            checkLength(found.length, 'String.match');
-            charge(found.length);
-          }
-          return found;
-        };
+          // (Its text: the built-in would read the symbol of a pattern a second time. The method of that pattern counts)
+          if (matcher === undefined) return apply(previous, text, [pattern === undefined ? pattern : toText(pattern)]);
+          return handResult(matchesIn(text, pattern), PRICE.text);
+        } }.match;
       });
     }
+    function matchesIn(text, pattern) {
+      var found;
+      if ((text.length + 1) * BYTES > memoryLimit && isObject(pattern)) {
+        // (Asked for once: the built-in would ask the pattern again)
+        var flags = flagsOf(pattern);
+        found = apply(stringIndexOf, flags, ['g']) !== -1 ? everyMatch(pattern, flags, text) : execOnce(pattern, text);
+      } else found = apply(regExpMatch, pattern, [text]);
+      if (isArray(found) && getOwnPropertyDescriptor(found, 'index') === undefined) {
+        checkLength(found.length, 'String.match');
+        charge(found.length);
+      }
+      return found;
+    }
+    countedMatch = countPattern(matchSymbol, function (original) {
+      return { [matchSymbol](text) {
+        if (!isObject(this)) return apply(original, this, [text]);
+        return handResult(matchesIn(toText(asText(text)), this), PRICE.text);
+      } }[matchSymbol];
+    });
 
     // replace, replaceAll: the text they add is charged; a replacement that could pass the limit is written in a pass that counts it
     var stringIndexOf = stringProto.indexOf;
@@ -1808,76 +1874,89 @@ export const REALM_ACCOUNTING_SOURCE = `
       }
     }
 
+    // What goes through all of a text is refused a pattern that does not
+    function needsGlobal(pattern, name, withoutFlags) {
+      if (!isRegExp(pattern)) return;
+      var flags = pattern.flags;
+      if (flags === null || flags === undefined) throw new TypeErrorCtor(withoutFlags);
+      if (apply(stringIndexOf, toText(flags), ['g']) === -1) throw new TypeErrorCtor('String.prototype.' + name + ' called with a non-global RegExp argument');
+    }
+
     function replacing(name, all) {
       patch(stringProto, name, function (previous) {
         return function (searchValue, replaceValue) {
           if (this === null || this === undefined) return apply(previous, this, arguments);
-          var label = 'String.' + name;
-          if (all && isRegExp(searchValue)) {
-            var flags = searchValue.flags;
-            if (flags === null || flags === undefined) throw new TypeErrorCtor('String.prototype.replaceAll called on null or undefined');
-            if (apply(stringIndexOf, toText(flags), ['g']) === -1) throw new TypeErrorCtor('String.prototype.replaceAll called with a non-global RegExp argument');
-          }
+          if (all) needsGlobal(searchValue, name, 'String.prototype.replaceAll called on null or undefined');
           var replacer = hookOf(searchValue, replaceSymbol);
           // A search value's own replace method gets the receiver and the replacement as they are; its own steps are counted where they run
-          if (replacer !== undefined && replacer !== regExpReplace) return apply(replacer, searchValue, [this, replaceValue]);
-          // The order of the built-in: the receiver, then the search value, then the replacement
-          var text = toText(this);
-          var search = replacer !== undefined ? searchValue : toText(searchValue);
-          var functional = typeof replaceValue === 'function';
-          var template = functional ? undefined : toText(replaceValue);
-          var builtIn = replacer !== undefined ? regExpReplace : previous;
-          var receiver = replacer !== undefined ? searchValue : text;
-          var subject = replacer !== undefined ? text : search;
-          // The result so far: the text, less what the matches took, and what replaced them
-          var removed = 0;
-          var added = 0;
-          var result;
-          if (functional) {
-            // What the function returns is converted once and counted as it comes
-            result = apply(builtIn, receiver, [subject, function () {
-              removed += arguments[0].length;
-              var piece = toText(apply(replaceValue, undefined, arguments));
-              added += piece.length;
-              checkText(text.length - removed + added, label);
-              return piece;
-            }]);
-            chargeGrowth(result, text.length);
-            return result;
-          }
-          var matches = text.length + 1;
-          if (replacer === undefined) {
-            if (!all) matches = 1;
-            else if (search.length > 0) matches = (text.length - (text.length % search.length)) / search.length;
-          }
-          // Each match writes the template, and each $ in it at most the whole text
-          var most = text.length + matches * (template.length + dollarsIn(template) * text.length);
-          if (most * 2 <= memoryLimit) {
-            result = apply(builtIn, receiver, [subject, template]);
-            chargeGrowth(result, text.length);
-            return result;
-          }
-          result = apply(builtIn, receiver, [subject, function () {
-            var count = arguments.length;
-            var groups;
-            if (typeof arguments[count - 1] !== 'string') {
-              groups = arguments[count - 1];
-              count--;
-            }
-            var captures = [];
-            for (var c = 1; c < count - 2; c++) captures[c - 1] = arguments[c];
-            removed += arguments[0].length;
-            var piece = substitute(arguments[0], arguments[count - 2], text, captures, groups, template, text.length - removed + added, label);
-            added += piece.length;
-            return piece;
-          }]);
-          chargeGrowth(result, text.length);
-          return result;
+          if (replacer !== undefined && replacer !== countedReplace) return apply(replacer, searchValue, [this, replaceValue]);
+          // (A function of the script is given both texts, and a pattern can have an \`exec\` of the script)
+          var text = replacer !== undefined || typeof replaceValue === 'function' ? textOf(this) : toText(this);
+          return replacedIn(text, searchValue, replaceValue, 'String.' + name, all, replacer === undefined ? previous : undefined);
         };
       });
     }
+    // The order of the built-in: the receiver, then the search value, then the replacement
+    function replacedIn(text, searchValue, replaceValue, label, all, ofText) {
+      var functional = typeof replaceValue === 'function';
+      var search = ofText === undefined ? searchValue : toText(functional ? asText(searchValue) : searchValue);
+      var template = functional ? undefined : toText(replaceValue);
+      var builtIn = ofText === undefined ? regExpReplace : ofText;
+      var receiver = ofText === undefined ? searchValue : text;
+      var subject = ofText === undefined ? text : search;
+      // The result so far: the text, less what the matches took, and what replaced them
+      var removed = 0;
+      var added = 0;
+      var result;
+      if (functional) {
+        // What the function returns is converted once and counted as it comes
+        result = apply(builtIn, receiver, [subject, function () {
+          removed += arguments[0].length;
+          var piece = toText(apply(replaceValue, undefined, arguments));
+          added += piece.length;
+          checkText(text.length - removed + added, label);
+          return piece;
+        }]);
+        chargeGrowth(result, text.length);
+        return result;
+      }
+      var matches = text.length + 1;
+      if (ofText !== undefined) {
+        if (!all) matches = 1;
+        else if (search.length > 0) matches = (text.length - (text.length % search.length)) / search.length;
+      }
+      // Each match writes the template, and each $ in it at most the whole text
+      var most = text.length + matches * (template.length + dollarsIn(template) * text.length);
+      if (most * 2 <= memoryLimit) {
+        result = apply(builtIn, receiver, [subject, template]);
+        chargeGrowth(result, text.length);
+        return result;
+      }
+      result = apply(builtIn, receiver, [subject, function () {
+        var count = arguments.length;
+        var groups;
+        if (typeof arguments[count - 1] !== 'string') {
+          groups = arguments[count - 1];
+          count--;
+        }
+        var captures = [];
+        for (var c = 1; c < count - 2; c++) captures[c - 1] = arguments[c];
+        removed += arguments[0].length;
+        var piece = substitute(arguments[0], arguments[count - 2], text, captures, groups, template, text.length - removed + added, label);
+        added += piece.length;
+        return piece;
+      }]);
+      chargeGrowth(result, text.length);
+      return result;
+    }
     replacing('replace', false);
     replacing('replaceAll', true);
+    countedReplace = countPattern(replaceSymbol, function (original) {
+      return { [replaceSymbol](text, replaceValue) {
+        if (!isObject(this)) return apply(original, this, [text, replaceValue]);
+        return handResult(replacedIn(toText(asText(text)), this, replaceValue, 'String.replace', false));
+      } }[replaceSymbol];
+    });
 
     // encodeURI, encodeURIComponent, escape: several chars for one; a text that could pass the limit is counted first, and what is added is charged
     var KEPT_BY_COMPONENT = "-_.!~*'()";
@@ -2188,7 +2267,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     // characters), or what was there before; or they are measured where they are patched. A method a later
     // engine brings is measured.
     var pieces = objectCreate(null);
-    pieces.split = pieces.match = PRICE.text;
+    pieces.split = PRICE.text;
     pieces.entries = PRICE.pair - BYTES;
     // (The engine gives each object that becomes a prototype a layout of its own)
     pieces.create = PRICE.made;
@@ -2230,7 +2309,20 @@ export const REALM_ACCOUNTING_SOURCE = `
     measureAnswer(setProto, 'entries');
     measureAnswers(StringCtor, '');
     measureAnswers(stringProto, 'at charAt charCodeAt codePointAt endsWith includes indexOf isWellFormed lastIndexOf ' +
-      'localeCompare search slice startsWith substr substring toString trim trimEnd trimLeft trimRight trimStart valueOf');
+      'localeCompare match matchAll search slice startsWith substr substring toString trim trimEnd trimLeft trimRight ' +
+      'trimStart valueOf');
+    // (A part of the text of a BigInt keeps that text, which is new)
+    var ofParts = ['slice', 'substring', 'substr', 'trim', 'trimStart', 'trimEnd'];
+    for (var q = 0; q < ofParts.length; q++) {
+      patch(stringProto, ofParts[q], function (original) {
+        var partOf = apply(bindTo, callOn, [original]);
+        if (original.length === 0) return { method() { return partOf(typeof this === 'string' ? this : asText(this)); } }.method;
+        return { method(from, to) { return partOf(typeof this === 'string' ? this : asText(this), from, to); } }.method;
+      });
+    }
+    // (One function under both names)
+    defineProperty(stringProto, 'trimLeft', { value: stringProto.trimStart, writable: true, enumerable: false, configurable: true });
+    defineProperty(stringProto, 'trimRight', { value: stringProto.trimEnd, writable: true, enumerable: false, configurable: true });
     measureAnswers(NumberCtor.prototype, 'valueOf');
     measureAnswers(Error.prototype, '');
     measureAnswers(Symbol.prototype, 'valueOf');
@@ -2258,10 +2350,49 @@ export const REALM_ACCOUNTING_SOURCE = `
       // (Not \`exec\`: see measureExec)
       measureAnswer(RegExpProto, 'toString');
       measureAnswer(RegExp, 'escape');
+      var matchAllSymbol = Symbol.matchAll;
+      var regExpMatchAll = RegExpProto[matchAllSymbol];
       patch(stringProto, 'matchAll', function (original) {
-        return { matchAll(pattern) { return apply(original, this, [asText(pattern)]); } }.matchAll;
+        return { matchAll(pattern) {
+          if (this === null || this === undefined) return apply(original, this, arguments);
+          needsGlobal(pattern, 'matchAll', 'The .flags property of the argument to String.prototype.matchAll cannot be null or undefined');
+          var matcher = hookOf(pattern, matchAllSymbol);
+          // (Its text, as in \`match\`)
+          if (matcher === undefined) return apply(original, textOf(this), [pattern === undefined ? pattern : toText(asText(pattern))]);
+          // (A pattern's own method gets the receiver as it is)
+          if (matcher !== countedMatchAll) return handResult(apply(matcher, pattern, [this]));
+          return handResult(apply(regExpMatchAll, pattern, [textOf(this)]));
+        } }.matchAll;
       });
-      var matches = getPrototypeOf(apply(stringProto.matchAll, '', [new RegExp('', 'g')]));
+      countedMatchAll = countPattern(matchAllSymbol, function (original) {
+        return { [matchAllSymbol](text) {
+          return handResult(apply(original, this, [isObject(this) ? toText(asText(text)) : text]));
+        } }[matchAllSymbol];
+      });
+      // \`test\` and \`search\` give their text to \`exec\`, which can be a function of the script
+      patch(RegExpProto, 'test', function (original) {
+        var testOn = apply(bindTo, callOn, [original]);
+        return { test(text) { return testOn(this, typeof text === 'string' ? text : asText(text)); } }.test;
+      });
+      var searchSymbol = Symbol.search;
+      var regExpSearch = RegExpProto[searchSymbol];
+      var searchBy = apply(bindTo, callOn, [regExpSearch]);
+      var countedSearch = countPattern(searchSymbol, function () {
+        return { [searchSymbol](text) { return searchBy(this, typeof text === 'string' ? text : asText(text)); } }[searchSymbol];
+      });
+      patch(stringProto, 'search', function (original) {
+        var searchOn = apply(bindTo, callOn, [original]);
+        return { search(pattern) {
+          if (this === null || this === undefined || (typeof this === 'string' && !isObject(pattern))) return searchOn(this, pattern);
+          var searcher = pattern === null || pattern === undefined ? undefined : pattern[searchSymbol];
+          if (searcher === countedSearch) return searchBy(pattern, textOf(this));
+          if (searcher === null || searcher === undefined) return searchOn(textOf(this), pattern === undefined ? pattern : toText(pattern));
+          // (The engine refuses what is no function)
+          if (typeof searcher !== 'function') return searchOn(this, { __proto__: null, [searchSymbol]: searcher });
+          return apply(searcher, pattern, [this]);
+        } }.search;
+      });
+      var matches = getPrototypeOf(apply(regExpMatchAll, new RegExp('', 'g'), ['']));
       patch(matches, 'next', function (original) {
         return { next() {
           var step = apply(original, this, []);
@@ -2626,7 +2757,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   var PatternCtor = typeof RegExp === 'function' ? RegExp : undefined;
   var regExpProto = PatternCtor === undefined ? undefined : PatternCtor.prototype;
   var exec = regExpProto === undefined ? undefined : regExpProto.exec;
-  var execMeasured = false;
+  // The last match that was counted, by the function in the place of \`exec\` or where \`exec\` was called
+  var lastCounted;
   var PatternStandIn;
   if (limited && PatternCtor !== undefined) {
     if (ProxyCtor === undefined) cannotInstall('RegExp');
@@ -2634,16 +2766,42 @@ export const REALM_ACCOUNTING_SOURCE = `
     ofPattern.apply = function (target, self, given) {
       var pattern = given[0];
       // (Called without \`new\`, it answers with a pattern of its own as it is)
-      if (given[1] === undefined && isObject(pattern) && pattern[matchSymbol] && pattern.constructor === PatternStandIn) return pattern;
-      return apply(target, self, [asText(pattern), given[1]]);
+      if (given[1] === undefined && isObject(pattern)) {
+        var matcher = pattern[matchSymbol];
+        if ((matcher === undefined ? isPattern(pattern) : matcher) && pattern.constructor === PatternStandIn) return pattern;
+      }
+      return withSource(apply(target, self, [sourceOfPattern(pattern), given[1]]), pattern);
     };
-    ofPattern.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
+    ofPattern.construct = function (target, given, newTarget) {
+      return withSource(construct(target, [sourceOfPattern(given[0]), given[1]], newTarget), given[0]);
+    };
     PatternStandIn = new ProxyCtor(PatternCtor, ofPattern);
     patch(regExpProto, 'compile', function (original) {
-      return { compile(pattern, flags) { return apply(original, this, [asText(pattern), flags]); } }.compile;
+      return { compile(pattern, flags) { return withSource(apply(original, this, [sourceOfPattern(pattern), flags]), pattern); } }.compile;
     });
+    // (An object that is no pattern can answer with the text of a BigInt, and not for its text alone: what was made of it
+    // is counted. Nothing was where \`RegExp\` answers with the object itself)
+    function sourceOfPattern(given) { return isObject(given) ? given : asText(given); }
+    function withSource(pattern, given) {
+      if (pattern !== given && isObject(given) && !isPattern(given)) handResult(apply(regExpSource, pattern, []));
+      return pattern;
+    }
+    function isPattern(value) {
+      // (The prototype of patterns has a source and is none)
+      if (value === regExpProto) return false;
+      try {
+        apply(regExpSource, value, []);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
   }
   var patternsLeft = PatternStandIn !== undefined;
+  /**
+   * Puts a function that counts every match in the place of \`exec\`. Calls of the built-in can be running by then, one
+   * inside the other: those are counted where they were called (see \`matched\`).
+   */
   function measureExec() {
     if (!patternsLeft) return;
     // (Whole or not at all: where a step fails, it fails at the next read too)
@@ -2658,10 +2816,11 @@ export const REALM_ACCOUNTING_SOURCE = `
       patch(regExpProto, 'exec', function (original) {
         return { exec(text) {
           var result = apply(original, this, [text]);
-          return result === null ? result : handMatch(result);
+          if (result === null) return result;
+          lastCounted = result;
+          return isNew(text) ? handInput(handMatch(result)) : handMatch(result);
         } }.exec;
       });
-      execMeasured = true;
     }
     patternsLeft = false;
   }
@@ -2675,7 +2834,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   function named(key) {
     if (typeof key === 'number') return key;
     var k = propertyKey(key);
-    if (k === 'exec' || k === 'constructor' || k === 'getOwnPropertyDescriptor' || k === 'getOwnPropertyDescriptors' || k === 'Reflect') measureExec();
+    if (k === 'exec' || k === 'constructor' || k === 'RegExp' || k === 'getOwnPropertyDescriptor' || k === 'getOwnPropertyDescriptors' || k === 'Reflect') measureExec();
     return k;
   }
 
@@ -2709,9 +2868,28 @@ export const REALM_ACCOUNTING_SOURCE = `
     if (typeof value === 'bigint') handBig(value);
     return value;
   }
-  /** What is given where a BigInt is made a text without a call: a key, the message of an error */
+  /**
+   * What is given where the text of a BigInt stays: as a key, as the message of an error, with a part of it. That text is
+   * counted, also where an object answers with the BigInt. (The engine asks such an object itself, when it is its turn.)
+   * A text that is made for the length of a call alone is not counted: \`'abc'.indexOf(big)\`, \`big in object\`. It has
+   * about 315,000 characters at most.
+   */
   function asText(value) {
-    return typeof value === 'bigint' && limited ? handResult(StringCtor(value)) : value;
+    if (typeof value === 'bigint') return limited ? handResult(StringCtor(value)) : value;
+    if (!limited || !isObject(value)) return value;
+    return {
+      __proto__: null,
+      get [primitiveSymbol]() {
+        var convert = value[primitiveSymbol];
+        if (convert === undefined || convert === null) convert = ordinaryToPrimitive;
+        if (typeof convert !== 'function') return convert;
+        return function (hint) { return asText(apply(convert, value, [hint])); };
+      }
+    };
+  }
+  /** The text a method is called on. (Null and undefined are the engine's to refuse) */
+  function textOf(self) {
+    return typeof self === 'string' || self === null || self === undefined ? self : toText(asText(self));
   }
   /** ToNumeric, for what is neither a number nor a BigInt: read once, before the operator is applied */
   function toNumeric(value) {
@@ -3126,10 +3304,37 @@ export const REALM_ACCOUNTING_SOURCE = `
     apply(addTo, countedErrors, [error]);
   }
 
-  /** What \`exec\` answered with, where it is the match of a pattern that \`exec\` did not count itself */
-  function matched(result) {
-    if (!limited || execMeasured || result === null || !hasArrayItems(result) || !apply(hasOwn, result, ['index'])) return result;
-    return handMatch(result);
+  /**
+   * The match keeps the text it was found in. That is one of the script, but where \`exec\` is given a BigInt, or an object
+   * that answers with one: from the first of them on, a match in a long text of digits alone is counted with that text.
+   */
+  var newInputs = false;
+  function asked(text) {
+    if (isNew(text)) newInputs = true;
+    return text;
+  }
+  function isNew(text) { return typeof text === 'bigint' || isObject(text); }
+  function handInput(match) {
+    if (holdsValue(match, 'input') && isTextOfBigInt(match.input)) handResult(match.input);
+    return match;
+  }
+  function isTextOfBigInt(text) {
+    if (typeof text !== 'string' || text.length <= 20) return false;
+    for (var i = text[0] === '-' ? 1 : 0; i < text.length; i++) {
+      if (text[i] < '0' || text[i] > '9') return false;
+    }
+    return true;
+  }
+  /**
+   * What a call of \`exec\` answered with, where it is the match of a pattern. Nothing of the script runs between the
+   * function in the place of \`exec\` and this one: a match that function counted is the last one that was counted.
+   */
+  function matched(result, givenList) {
+    if (givenList) newInputs = true;
+    if (!limited || result === null || result === lastCounted) return result;
+    if (!hasArrayItems(result) || !apply(hasOwn, result, ['index'])) return result;
+    lastCounted = result;
+    return newInputs ? handInput(handMatch(result)) : handMatch(result);
   }
 
   var helpers = ${helperTable([
@@ -3160,6 +3365,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     ['__safe_arguments', 'argumentsOf'],
     ['__safe_caught', 'caught'],
     ['__safe_matched', 'matched'],
+    ['__safe_asked', 'asked'],
     ['__safe_made', 'made'],
     ['__safe_asText', 'asText'],
     ['__safe_named', 'named'],
