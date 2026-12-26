@@ -291,6 +291,15 @@ export interface WorkerIdleMessage {
   type: 'idle';
   /** The execution that has ended */
   requestId: string;
+  /** What the worker still holds, in bytes, garbage the engine has not collected yet included */
+  held: HeldMemory;
+}
+
+/** Memory of a worker, as the check of its limit counts it */
+export interface HeldMemory {
+  heapUsed: number;
+  /** Outside of the heap, array buffers included */
+  external: number;
 }
 
 /**
@@ -430,6 +439,7 @@ export const workerIdleMessageSchema = z
   .object({
     type: z.literal('idle'),
     requestId: z.string().min(1).max(100).regex(ID_PATTERN),
+    held: z.object({ heapUsed: z.number().nonnegative(), external: z.number().nonnegative() }).strict(),
   })
   .strict();
 

@@ -12,7 +12,12 @@ import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
 import { DEFAULT_WORKER_POOL_CONFIG, type WorkerSlotStatus, type ResourceUsage } from './config';
-import { workerToMainMessageSchema, type MainToWorkerMessage, type WorkerToMainMessage } from './protocol';
+import {
+  workerToMainMessageSchema,
+  type HeldMemory,
+  type MainToWorkerMessage,
+  type WorkerToMainMessage,
+} from './protocol';
 import { safeDeserialize, safeSerialize } from './safe-deserialize';
 import { WorkerStartupError, WorkerCrashedError, MessageValidationError, WorkerMemoryError } from './errors';
 
@@ -270,6 +275,12 @@ export class WorkerSlot extends EventEmitter {
   /** What this worker may hold: its limit plus the young generation, in bytes. 0 without a limit. */
   private _memoryBudgetBytes = 0;
 
+  /** What the worker held right after its start, in bytes. 0 where nobody could read it. */
+  private heldAtStart = 0;
+
+  /** Whether the worker is replaced before the next execution (see heldAfterRun) */
+  private _holdsMuch = false;
+
   /** The host-side memory check of the running execution */
   private heapWatchdog: ReturnType<typeof setInterval> | null = null;
 
@@ -347,6 +358,10 @@ export class WorkerSlot extends EventEmitter {
 
   get memoryBudgetBytes(): number {
     return this._memoryBudgetBytes;
+  }
+
+  get holdsMuch(): boolean {
+    return this._holdsMuch;
   }
 
   get isIdle(): boolean {
@@ -427,6 +442,7 @@ export class WorkerSlot extends EventEmitter {
     const statistics = await readHeapStatistics(worker, HEAP_STATISTICS_TIMEOUT_MS);
     const flagged = hasProcessHeapFlag(process.execArgv, process.env['NODE_OPTIONS']);
     if (statistics) {
+      this.heldAtStart = statistics.used_heap_size + statistics.external_memory;
       if (!isHeapLimitApplied(statistics.heap_size_limit, this._memoryBudgetBytes)) {
         this._heapLimitEnforcement = 'host';
         warnHeapLimitNotApplied(this.options.memoryLimitMB, 'host');
@@ -561,6 +577,18 @@ export class WorkerSlot extends EventEmitter {
     this._lastActiveAt = Date.now();
     this.setStatus('executing');
     this.startHeapWatchdog();
+  }
+
+  /**
+   * Take note of what the worker says it holds after an execution.
+   *
+   * An execution gets a worker with at least half of the room a new one has: a worker with less is replaced.
+   * Garbage counts, as it does in the checks of a running execution. Only where the engine applies the limit is it
+   * the engine that makes room in the heap, and what is taken is the memory outside of it.
+   */
+  heldAfterRun({ heapUsed, external }: HeldMemory): void {
+    const taken = this._heapLimitEnforcement === 'engine' ? external : heapUsed + external - this.heldAtStart;
+    this._holdsMuch = this._memoryBudgetBytes > 0 && taken > (this._memoryBudgetBytes - this.heldAtStart) / 2;
   }
 
   /**

@@ -1118,24 +1118,30 @@ describe('worker-pool components', () => {
         });
       });
 
+      const held = { heapUsed: 20000000, external: 3000000 };
+
       describe('workerIdleMessageSchema', () => {
         it('should validate idle message', () => {
-          const msg = { type: 'idle', requestId: 'exec-1-abc' };
+          const msg = { type: 'idle', requestId: 'exec-1-abc', held };
           expect(() => workerIdleMessageSchema.parse(msg)).not.toThrow();
           expect(isWorkerIdleMessage(msg as WorkerToMainMessage)).toBe(true);
           expect(isWorkerIdleMessage({ type: 'ready' })).toBe(false);
         });
 
-        it('should reject an idle message without a request id, or with extra fields', () => {
-          expect(() => workerIdleMessageSchema.parse({ type: 'idle' })).toThrow();
-          expect(() => workerIdleMessageSchema.parse({ type: 'idle', requestId: 'r1', extra: 1 })).toThrow();
+        it('should reject an idle message without a request id or what the worker holds, or with extra fields', () => {
+          expect(() => workerIdleMessageSchema.parse({ type: 'idle', held })).toThrow();
+          expect(() => workerIdleMessageSchema.parse({ type: 'idle', requestId: 'r1' })).toThrow();
+          expect(() =>
+            workerIdleMessageSchema.parse({ type: 'idle', requestId: 'r1', held: { heapUsed: -1 } }),
+          ).toThrow();
+          expect(() => workerIdleMessageSchema.parse({ type: 'idle', requestId: 'r1', held, extra: 1 })).toThrow();
         });
       });
 
       describe('workerToMainMessageSchema', () => {
         it('should validate all message types', () => {
           expect(() => workerToMainMessageSchema.parse({ type: 'ready' })).not.toThrow();
-          expect(() => workerToMainMessageSchema.parse({ type: 'idle', requestId: 'r1' })).not.toThrow();
+          expect(() => workerToMainMessageSchema.parse({ type: 'idle', requestId: 'r1', held })).not.toThrow();
           expect(() =>
             workerToMainMessageSchema.parse({
               type: 'tool-call',

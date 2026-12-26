@@ -510,7 +510,7 @@ export class WorkerPoolAdapter implements SandboxAdapter {
     }
 
     // Check if slot needs recycling
-    if (slot.executionCount >= this.config.maxExecutionsPerWorker) {
+    if (slot.executionCount >= this.config.maxExecutionsPerWorker || slot.holdsMuch) {
       slot.markForRecycle();
       return;
     }
@@ -782,6 +782,7 @@ export class WorkerPoolAdapter implements SandboxAdapter {
             // The result is in; what is awaited is the worker's word that it is free. Whatever
             // else it sends now reaches nobody, and is counted.
             if (isWorkerIdleMessage(msg) && msg.requestId === requestId) {
+              slot.heldAfterRun(msg.held);
               end();
               return;
             }
