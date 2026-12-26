@@ -171,11 +171,64 @@ describe('apply', () => {
 
     git('checkout', '-q', 'main');
     shas.main = await commit('fix(sdk): second, on main', 'second.txt', 'second\n');
+    git('checkout', '-q', '-b', 'other');
+    shas.other = await commit('fix(sdk): another text', 'shared.txt', 'shared, another text\n');
+    git('checkout', '-q', 'main');
   });
 
   after(async () => {
     await fs.rm(repo, { recursive: true, force: true });
     await fs.rm(scratch, { recursive: true, force: true });
+  });
+
+  test('sets a submodule to the commit of the last PR that moves it, whatever main has', async () => {
+    const pins = { start: '1'.repeat(40), first: '2'.repeat(40), second: '3'.repeat(40), main: '4'.repeat(40) };
+    const setPin = (pin) => git('update-index', '--add', '--cacheinfo', `160000,${pin},module`);
+    const pinned = async (pin, file) => {
+      if (file) await fs.writeFile(path.join(repo, file), `${file}\n`);
+      git('add', '-A');
+      setPin(pin);
+      git('commit', '-q', '-m', `fix(sdk): the submodule at ${pin.slice(0, 4)}`);
+      return git('rev-parse', 'HEAD');
+    };
+    git('checkout', '-q', '-B', 'pins', shas.main);
+    await fs.mkdir(path.join(repo, 'module'), { recursive: true });
+    const start = await pinned(pins.start);
+    const first = await pinned(pins.first, 'pin-first.txt');
+    const second = await pinned(pins.second, 'pin-second.txt');
+    const third = await commit('fix(sdk): no submodule', 'pin-third.txt', 'third\n');
+
+    git('checkout', '-q', '-B', 'cherry-pick/stack-1084-main', start);
+    const base = await pinned(pins.main);
+    const result = await apply([pullRequest(11, first), pullRequest(12, second), pullRequest(13, third)]);
+    assert.equal(result.conflict, null);
+    assert.equal(result.picked.length, 3);
+    const history = git('log', '--reverse', '--format=%H', `${base}..HEAD`).split('\n');
+    assert.deepEqual(
+      history.map((sha) => git('rev-parse', `${sha}:module`)),
+      [pins.first, pins.second, pins.second],
+    );
+
+    // Alone, a PR that does not move the submodule leaves the commit main has
+    git('checkout', '-q', '-B', 'cherry-pick/stack-1084-main', base);
+    assert.equal((await apply([pullRequest(13, third)])).conflict, null);
+    assert.equal(git('rev-parse', 'HEAD:module'), pins.main);
+
+    // `pick` does the same to the index, for the commits of one PR
+    git('checkout', '-q', '-B', 'cherry-pick/stack-1084-main', base);
+    const pick = spawnSync(process.execPath, [scriptPath, 'pick', first, second], { cwd: repo, encoding: 'utf8' });
+    assert.equal(pick.status, 0, pick.stderr);
+    assert.equal(git('rev-parse', ':module'), pins.second);
+    assert.deepEqual(git('diff', '--cached', '--name-only').split('\n'), ['module', 'pin-first.txt', 'pin-second.txt']);
+    git('reset', '--hard', '--quiet');
+  });
+
+  test('pick exits 1 at a conflict', () => {
+    git('checkout', '-q', '-B', 'cherry-pick/stack-1084-main', shas.third);
+    const pick = spawnSync(process.execPath, [scriptPath, 'pick', shas.other], { cwd: repo, encoding: 'utf8' });
+    assert.equal(pick.status, 1);
+    assert.match(pick.stderr, /CONFLICT|could not apply/);
+    git('reset', '--hard', '--quiet');
   });
 
   test('picks each PR as one commit, in order, and skips a PR main already has', async () => {
@@ -396,7 +449,7 @@ describe("the single-PR job's cherry-pick branch on origin", () => {
   test("the workflow's own commits are the ones it makes", async () => {
     const workflow = await fs.readFile(workflowPath, 'utf8');
     const emails = [...workflow.matchAll(/git config user\.email "([^"]+)"/g)].map((match) => match[1]);
-    assert.equal(emails.length, 2);
+    assert.equal(emails.length, 4);
     assert.deepEqual([...new Set(emails)], [WORKFLOW_COMMITTER]);
   });
 

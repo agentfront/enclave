@@ -8,6 +8,7 @@
  *   node scripts/cherry-pick-stack.mjs plan <stack-number> [--pull-requests <numbers>] [--wait <seconds>]
  *   node scripts/cherry-pick-stack.mjs apply <plan.json> [--base <ref>]
  *   node scripts/cherry-pick-stack.mjs render <pull-request|issue> <result.json> <default-branch> <branch>
+ *   node scripts/cherry-pick-stack.mjs pick <commit...>
  *
  * `mode` prints `mode=`, `stack=` and `top=` lines for $GITHUB_OUTPUT. The mode is `single` for a PR in no stack
  * of two or more PRs (it gets its own cherry-pick), `stack-top` for the stack's top PR, whose run makes the stack's
@@ -24,6 +25,9 @@
  * working tree with changes, which a conflict would reset. It prints the result as JSON and never pushes. `render`
  * prints the title and body of the cherry-pick PR, or of the issue for a conflict, as JSON.
  *
+ * `pick` applies the commits of one PR to the index and the working tree, as `apply` does for each PR, and exits 1 at a
+ * conflict. A submodule the PR moves is set to the PR's commit, whichever one the target branch has: it is no conflict.
+ *
  *   node scripts/cherry-pick-stack.mjs branch <pr-number> <branch> <base>
  *
  * `branch` says, as JSON, what the single-PR job does with its cherry-pick branch when origin has it already (see
@@ -31,7 +35,9 @@
  * alone. `<base>` is the branch the pick is made onto, fetched as origin/<base>.
  */
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -44,8 +50,8 @@ const LOOKUP_ATTEMPTS = 3;
 const LOOKUP_RETRY_MS = 5_000;
 const WORKFLOW_NAME = 'Cherry-pick to main';
 
-function run(command, args) {
-  const res = spawnSync(command, args, { encoding: 'utf8' });
+function run(command, args, options = {}) {
+  const res = spawnSync(command, args, { encoding: 'utf8', ...options });
   if (res.status !== 0) {
     throw new Error(`${command} ${args.join(' ')} failed: ${(res.stderr || res.stdout).trim()}`);
   }
@@ -179,6 +185,68 @@ function hasCherryPickOf(prNumber, revisions = 'HEAD') {
   return run('git', ['log', '-n1', '--format=%H', '--fixed-strings', grep, revisions]) !== '';
 }
 
+/** The submodules `to` has at another commit than `from`, or `from` has not: { path, before, after }. */
+function movedSubmodules(from, to) {
+  const raw = run('git', ['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-abbrev', from, to]);
+  const fields = raw.split('\0').filter(Boolean);
+  const moved = [];
+  for (let i = 0; i < fields.length; i += 2) {
+    const [oldMode, newMode, before, after] = fields[i].slice(1).split(' ');
+    if (newMode !== '160000' || (oldMode !== '160000' && oldMode !== '000000')) continue;
+    moved.push({ path: fields[i + 1], before: oldMode === '160000' ? before : '', after });
+  }
+  return moved;
+}
+
+/** The submodules a PR moves, as { path, commit } with the commit it leaves them at. */
+export function submodulesOf(commits) {
+  const moved = movedSubmodules(`${commits[0]}^1`, commits[commits.length - 1]);
+  return moved.map((entry) => ({ path: entry.path, commit: entry.after }));
+}
+
+function setSubmodule({ path: file, commit }, options = {}) {
+  const change = commit ? ['--add', '--cacheinfo', `160000,${commit},${file}`] : ['--force-remove', '--', file];
+  run('git', ['update-index', ...change], options);
+}
+
+/** The tree of a commit with these submodules at these commits (none for ''). It touches no index or file. */
+export function treeWithSubmodules(commit, submodules) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cherry-pick-index-'));
+  const options = { env: { ...process.env, GIT_INDEX_FILE: path.join(dir, 'index') } };
+  try {
+    run('git', ['read-tree', `${commit}^{tree}`], options);
+    for (const submodule of submodules) setSubmodule(submodule, options);
+    return run('git', ['write-tree'], options);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A commit with the change of `commit` to its first parent, without the submodules it moves. */
+function withoutSubmodules(commit) {
+  const moved = movedSubmodules(`${commit}^1`, commit);
+  if (moved.length === 0 && !isMergeCommit(commit)) return commit;
+  const before = moved.map((entry) => ({ path: entry.path, commit: entry.before }));
+  const message = `The change of ${commit} without its submodules`;
+  return run('git', ['commit-tree', treeWithSubmodules(commit, before), '-p', `${commit}^1`, '-m', message]);
+}
+
+/**
+ * Applies the commits of a PR to the index and the working tree. Git cannot merge submodules: one that is at another
+ * commit on HEAD would be a conflict. So they are left out, and then set to the commits the PR leaves them at. `status`
+ * is not 0 at a conflict, which stays in the working tree.
+ */
+export function applyCommits(commits, config = []) {
+  const changes = commits.map(withoutSubmodules);
+  const pick = spawnSync('git', [...config, 'cherry-pick', '--no-commit', ...changes], { encoding: 'utf8' });
+  for (const submodule of submodulesOf(commits)) {
+    setSubmodule(submodule);
+    // (`git add --all` takes a submodule without a directory for a deleted one)
+    mkdirSync(submodule.path, { recursive: true });
+  }
+  return { status: pick.status, message: (pick.stderr || pick.stdout || '').trim() };
+}
+
 export function applyPlan(plan, base = '') {
   // A conflict is undone with a hard reset, which would take a change of the working tree with it
   const changes = run('git', ['status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all']);
@@ -198,12 +266,9 @@ export function applyPlan(plan, base = '') {
       alreadyApplied.push(pullRequest);
       continue;
     }
-    const mainline = isMergeCommit(pullRequest.commits[0]) ? ['-m', '1'] : [];
-    const pick = spawnSync('git', ['cherry-pick', '--no-commit', ...mainline, ...pullRequest.commits], {
-      encoding: 'utf8',
-    });
+    const pick = applyCommits(pullRequest.commits);
     if (pick.status !== 0) {
-      console.error(`#${pullRequest.number} conflicts: ${(pick.stderr || pick.stdout).trim()}`);
+      console.error(`#${pullRequest.number} conflicts: ${pick.message}`);
       spawnSync('git', ['cherry-pick', '--abort']);
       run('git', ['reset', '--hard', '--quiet', 'HEAD']);
       return { ...plan, picked, alreadyApplied, conflict: pullRequest, remaining: plan.pullRequests.slice(index) };
@@ -432,6 +497,10 @@ async function main() {
     print(await planWithCommits(parseNumber(args[0]), selected, parseNumber(values.wait)));
   } else if (command === 'apply') {
     print(applyPlan(readJson(args[0]), values.base));
+  } else if (command === 'pick' && args.length > 0) {
+    const pick = applyCommits(args);
+    if (pick.message) console.error(pick.message);
+    if (pick.status !== 0) process.exit(1);
   } else if (command === 'render' && (args[0] === 'pull-request' || args[0] === 'issue')) {
     const [kind, resultFile, defaultBranch, branch] = args;
     const result = readJson(resultFile);
@@ -445,7 +514,7 @@ async function main() {
     print({ ...decision, sha: facts.sha, comment: left ? renderBranchLeftAlone(decision, context) : '' });
   } else {
     console.error(
-      'Usage: node scripts/cherry-pick-stack.mjs <mode|plan|apply|render|branch> ... (see the file header)',
+      'Usage: node scripts/cherry-pick-stack.mjs <mode|plan|apply|pick|render|branch> ... (see the file header)',
     );
     process.exit(2);
   }

@@ -14,6 +14,16 @@ on:
         required: false
         type: string
         default: ""
+      dry_run:
+        description: "Go through every job, but push nothing and open no PR or issue: the run summary says what it would do"
+        required: false
+        type: boolean
+        default: false
+      onto:
+        description: "Dry run only: an older commit of main to pick onto, for example one the stack conflicted with"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -62,21 +72,29 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: node scripts/cherry-pick-stack.mjs mode "$PR_NUMBER" | tee -a "$GITHUB_OUTPUT"
 
+  # A cherry-pick takes up to three jobs: this one picks, `resolve` lets Codex resolve a conflict and checks the result,
+  # and `publish` pushes and opens the PR or the issue. `resolve` can only read the repository. Each job starts from a
+  # checkout of its own, and `publish` runs nothing of what `resolve` made.
   cherry-pick:
     needs: detect
     if: needs.detect.outputs.mode == 'single'
     runs-on: ubuntu-latest
-    env:
-      CODEX_ENABLED: ${{ secrets.OPENAI_API_KEY != '' }}
-      HUSKY: "0"
-      NX_DAEMON: "false"
+    outputs:
+      release_branch: ${{ steps.target.outputs.release_branch }}
+      cherry_base: ${{ steps.target.outputs.cherry_base }}
+      commits: ${{ steps.target.outputs.commits }}
+      cherry_branch: ${{ steps.prepare.outputs.cherry_branch }}
+      conflict: ${{ steps.prepare.outputs.conflict }}
+      head: ${{ steps.hand_over.outputs.head }}
+      conflict_details: ${{ steps.hand_over.outputs.conflict_details }}
+      codex_enabled: ${{ secrets.OPENAI_API_KEY != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Codex may run in this job: only the steps that push get the token
+          # Only the steps that push get the token
           persist-credentials: false
 
       - name: Configure git user
@@ -213,19 +231,8 @@ jobs:
           # Attempt cherry-pick
           echo "Attempting cherry-pick of $COMMITS..."
 
-          # Detect a merge commit (several parents); the script prints one alone
-          read -r FIRST_COMMIT _ <<< "$COMMITS"
-          PARENT_COUNT=$(git rev-list --parents -n1 "$FIRST_COMMIT" | wc -w)
-          PARENT_COUNT=$((PARENT_COUNT - 1))  # Subtract the commit itself
-
-          CHERRY_PICK_ARGS="--no-commit"
-          if [ "$PARENT_COUNT" -gt 1 ]; then
-            echo "Detected merge commit with $PARENT_COUNT parents, using -m 1"
-            CHERRY_PICK_ARGS="-m 1 --no-commit"
-          fi
-
           # shellcheck disable=SC2086 # COMMITS is a space-separated list of SHAs
-          if git cherry-pick $CHERRY_PICK_ARGS $COMMITS; then
+          if node "$TOOLS/cherry-pick-stack.mjs" pick $COMMITS; then
             echo "conflict=false" >> "$GITHUB_OUTPUT"
 
             # The target already has these changes (e.g. a stacked cherry-pick carried them): nothing to commit
@@ -262,22 +269,41 @@ jobs:
             echo "Cherry-pick failed due to conflicts"
           fi
 
-      # Each step for Codex may fail without failing the job: the conflict then gets its issue
-      - name: Set up Node for Codex
-        id: node
-        if: steps.prepare.outputs.conflict == 'true' && env.CODEX_ENABLED == 'true'
-        continue-on-error: true
-        uses: ./.github/actions/setup-node-yarn
-        with:
-          node-version-file: .nvmrc
-
-      - name: Recreate the conflict for Codex
-        id: conflict
-        if: steps.node.outcome == 'success'
-        continue-on-error: true
+      - name: Comment on original PR (branch left alone)
+        if: steps.prepare.outputs.left_alone == 'true'
         shell: bash
         env:
-          TOOLS: ${{ steps.target.outputs.tools }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORIGINAL_PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          MESSAGE="$RUNNER_TEMP/message.md"
+          jq -r .comment "$RUNNER_TEMP/branch.json" > "$MESSAGE"
+          { cat "$MESSAGE"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$ORIGINAL_PR" --body-file "$MESSAGE"
+
+      - name: Comment on original PR (already applied)
+        if: steps.prepare.outputs.already_applied == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORIGINAL_PR: ${{ github.event.pull_request.number }}
+          CHERRY_BASE: ${{ steps.target.outputs.cherry_base }}
+          COMMITS: ${{ steps.target.outputs.commits }}
+        run: |
+          gh pr comment "$ORIGINAL_PR" --body "$(cat <<EOF
+          ## No cherry-pick needed
+
+          \`$CHERRY_BASE\` already has the changes of this PR: cherry-picking $COMMITS onto it leaves nothing to commit. No cherry-pick PR or issue was created.
+          EOF
+          )"
+
+      # The next jobs start from checkouts of their own: they get the pick as a bundle, and its head from this job's output
+      - name: Hand over the pick
+        id: hand_over
+        if: steps.prepare.outputs.conflict != '' && steps.prepare.outputs.already_applied != 'true'
+        shell: bash
+        env:
+          CONFLICT: ${{ steps.prepare.outputs.conflict }}
           RELEASE_BRANCH: ${{ steps.target.outputs.release_branch }}
           CHERRY_BASE: ${{ steps.target.outputs.cherry_base }}
           COMMITS: ${{ steps.target.outputs.commits }}
@@ -287,8 +313,12 @@ jobs:
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/codex"
-          jq -n \
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$CONFLICT" = "false" ]; then
+            git bundle create "$RUNNER_TEMP/picks.bundle" HEAD "^origin/$CHERRY_BASE"
+            exit 0
+          fi
+          DETAILS=$(jq -nc \
             --arg releaseBranch "$RELEASE_BRANCH" \
             --arg targetBranch "$CHERRY_BASE" \
             --argjson number "$PR_NUMBER" \
@@ -296,47 +326,100 @@ jobs:
             --arg author "$PR_AUTHOR" \
             --argjson authorId "$PR_AUTHOR_ID" \
             --arg commits "$COMMITS" \
-            '{$releaseBranch, $targetBranch, pullRequest: {$number, $title, $author, $authorId, commits: ($commits | split(" "))}}' \
-            > "$RUNNER_TEMP/codex/conflict.json"
-          node "$TOOLS/cherry-pick-conflict.mjs" start "$RUNNER_TEMP/codex"
+            '{$releaseBranch, $targetBranch, pullRequest: {$number, $title, $author, $authorId, commits: ($commits | split(" "))}}')
+          echo "conflict_details=$DETAILS" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve the conflict with Codex
-        if: steps.conflict.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 30
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+      - name: Upload the pick
+        if: steps.hand_over.outputs.head != '' && steps.prepare.outputs.conflict == 'false'
+        uses: actions/upload-artifact@v4
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: 0.170.0
-          model: ${{ vars.CODEX_MODEL }}
-          effort: high
-          permission-profile: ":workspace"
-          prompt-file: ${{ runner.temp }}/codex/prompt.md
-          output-schema-file: ${{ runner.temp }}/codex/schema.json
-          output-file: ${{ runner.temp }}/codex/answer.json
+          name: picks
+          path: ${{ runner.temp }}/picks.bundle
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
-      - name: Check Codex's resolution
+  resolve:
+    needs: cherry-pick
+    if: needs.cherry-pick.outputs.conflict == 'true' && needs.cherry-pick.outputs.codex_enabled == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/cherry-pick-resolve.yml
+    with:
+      head: ${{ needs.cherry-pick.outputs.head }}
+      conflict: ${{ needs.cherry-pick.outputs.conflict_details }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  publish:
+    needs: [cherry-pick, resolve]
+    # (Also when `resolve` was skipped or failed: the conflict then gets its issue)
+    if: ${{ !cancelled() && needs.cherry-pick.result == 'success' && needs.cherry-pick.outputs.head != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Only the steps that push get the token
+          persist-credentials: false
+
+      - name: Configure git user
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Download the pick
+        if: needs.cherry-pick.outputs.conflict == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: picks
+          path: ${{ runner.temp }}/picks
+
+      - name: Take the pick
+        if: needs.cherry-pick.outputs.conflict == 'false'
+        env:
+          CHERRY_BRANCH: ${{ needs.cherry-pick.outputs.cherry_branch }}
+          HEAD_COMMIT: ${{ needs.cherry-pick.outputs.head }}
+        run: |
+          git fetch --quiet "$RUNNER_TEMP/picks/picks.bundle" HEAD
+          git branch --force "$CHERRY_BRANCH" "$HEAD_COMMIT"
+
+      # (The job hands over none when it could not start Codex)
+      - name: Download Codex's resolution
+        if: needs.resolve.result != 'skipped'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: resolution
+          path: ${{ runner.temp }}/resolution
+
+      # The files of the resolution are committed here, under a message made here, and are not checked out
+      - name: Take Codex's resolution
         id: resolution
-        if: steps.conflict.outcome == 'success'
+        if: needs.cherry-pick.outputs.conflict == 'true' && needs.resolve.result != 'skipped'
         shell: bash
         env:
-          TOOLS: ${{ steps.target.outputs.tools }}
+          CHERRY_BRANCH: ${{ needs.cherry-pick.outputs.cherry_branch }}
+          HEAD_COMMIT: ${{ needs.cherry-pick.outputs.head }}
+          CONFLICT: ${{ needs.cherry-pick.outputs.conflict_details }}
         run: |
-          if node "$TOOLS/cherry-pick-conflict.mjs" finish "$RUNNER_TEMP/codex" \
-            && node "$TOOLS/cherry-pick-conflict.mjs" verify "$RUNNER_TEMP/codex"; then
+          set -euo pipefail
+          printf '%s\n' "$CONFLICT" > "$RUNNER_TEMP/conflict.json"
+          if COMMIT=$(node scripts/cherry-pick-handoff.mjs accept \
+            "$RUNNER_TEMP/resolution" "$RUNNER_TEMP/conflict.json" "$HEAD_COMMIT" "$RUNNER_TEMP/note.md"); then
+            git branch --force "$CHERRY_BRANCH" "$COMMIT"
             echo "resolved=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Push branch and create PR
         id: pr
-        if: >
-          (steps.prepare.outputs.conflict == 'false' && steps.prepare.outputs.already_applied != 'true') ||
-          steps.resolution.outputs.resolved == 'true'
+        if: needs.cherry-pick.outputs.conflict == 'false' || steps.resolution.outputs.resolved == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHERRY_BRANCH: ${{ steps.prepare.outputs.cherry_branch }}
-          CHERRY_BASE: ${{ steps.target.outputs.cherry_base }}
-          RELEASE_BRANCH: ${{ steps.target.outputs.release_branch }}
+          CHERRY_BRANCH: ${{ needs.cherry-pick.outputs.cherry_branch }}
+          CHERRY_BASE: ${{ needs.cherry-pick.outputs.cherry_base }}
+          RELEASE_BRANCH: ${{ needs.cherry-pick.outputs.release_branch }}
           ORIGINAL_PR: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -393,14 +476,14 @@ jobs:
         run: |
           gh label create ai-resolved --color 5319E7 --description "Conflicts resolved by an AI agent" --force
           gh pr edit "$PR_URL" --add-label ai-resolved
-          gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/codex/note.md"
+          gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/note.md"
 
       - name: Comment on original PR (success)
         if: steps.pr.outputs.pr_url != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ORIGINAL_PR: ${{ github.event.pull_request.number }}
-          CHERRY_BRANCH: ${{ steps.prepare.outputs.cherry_branch }}
+          CHERRY_BRANCH: ${{ needs.cherry-pick.outputs.cherry_branch }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           gh pr comment "$ORIGINAL_PR" --body "$(cat <<EOF
@@ -414,45 +497,17 @@ jobs:
           EOF
           )"
 
-      - name: Comment on original PR (branch left alone)
-        if: steps.prepare.outputs.left_alone == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ORIGINAL_PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          MESSAGE="$RUNNER_TEMP/message.md"
-          jq -r .comment "$RUNNER_TEMP/branch.json" > "$MESSAGE"
-          { cat "$MESSAGE"; echo; } >> "$GITHUB_STEP_SUMMARY"
-          gh pr comment "$ORIGINAL_PR" --body-file "$MESSAGE"
-
-      - name: Comment on original PR (already applied)
-        if: steps.prepare.outputs.already_applied == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ORIGINAL_PR: ${{ github.event.pull_request.number }}
-          CHERRY_BASE: ${{ steps.target.outputs.cherry_base }}
-          COMMITS: ${{ steps.target.outputs.commits }}
-        run: |
-          gh pr comment "$ORIGINAL_PR" --body "$(cat <<EOF
-          ## No cherry-pick needed
-
-          \`$CHERRY_BASE\` already has the changes of this PR: cherry-picking $COMMITS onto it leaves nothing to commit. No cherry-pick PR or issue was created.
-          EOF
-          )"
-
       - name: Create issue for conflict
         id: create_issue
-        if: steps.prepare.outputs.conflict == 'true' && steps.resolution.outputs.resolved != 'true'
+        if: needs.cherry-pick.outputs.conflict == 'true' && steps.resolution.outputs.resolved != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_BRANCH: ${{ steps.target.outputs.release_branch }}
+          RELEASE_BRANCH: ${{ needs.cherry-pick.outputs.release_branch }}
           ORIGINAL_PR: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          COMMITS: ${{ steps.target.outputs.commits }}
-          CHERRY_BASE: ${{ steps.target.outputs.cherry_base }}
+          COMMITS: ${{ needs.cherry-pick.outputs.commits }}
+          CHERRY_BASE: ${{ needs.cherry-pick.outputs.cherry_base }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
@@ -516,7 +571,7 @@ jobs:
           echo "issue_url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
 
       - name: Attempt to assign issue
-        if: steps.prepare.outputs.conflict == 'true' && steps.create_issue.outputs.issue_url != ''
+        if: needs.cherry-pick.outputs.conflict == 'true' && steps.create_issue.outputs.issue_url != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -528,12 +583,12 @@ jobs:
           gh issue edit "$ISSUE_NUMBER" --add-assignee "$PR_AUTHOR" || echo "Could not assign to $PR_AUTHOR, skipping assignment"
 
       - name: Note Codex's attempt on the issue
-        if: steps.create_issue.outputs.issue_url != '' && steps.resolution.outcome == 'success'
+        if: steps.create_issue.outputs.issue_url != '' && steps.resolution.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE_URL: ${{ steps.create_issue.outputs.issue_url }}
         run: |
-          NOTE="$RUNNER_TEMP/codex/note.md"
+          NOTE="$RUNNER_TEMP/note.md"
           if [ -f "$NOTE" ]; then
             gh issue comment "$ISSUE_URL" --body-file "$NOTE"
           fi
@@ -578,10 +633,12 @@ jobs:
           If #$TOP_PR does not merge, run the **Cherry-pick to main** workflow by hand with \`stack: $STACK\`.
           EOF
 
+  # The same three jobs for a stack
   cherry-pick-stack:
     needs: detect
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.detect.outputs.mode == 'stack-top') }}
-    # One run per stack at a time, whether a top PR's merge or a manual run started it.
+    # One pick per stack at a time, whether a top PR's merge or a manual run started it. When two runs overlap all the
+    # same, the later push is not a fast-forward and fails: start that run again.
     concurrency:
       group: enclave-cherry-pick-stack-${{ needs.detect.outputs.stack || inputs.stack }}
       cancel-in-progress: false
@@ -589,16 +646,24 @@ jobs:
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       TOP_PR: ${{ github.event.pull_request.number }}
-      CODEX_ENABLED: ${{ secrets.OPENAI_API_KEY != '' }}
-      HUSKY: "0"
-      NX_DAEMON: "false"
+    outputs:
+      stack: ${{ steps.plan.outputs.stack }}
+      cherry_branch: ${{ steps.plan.outputs.cherry_branch }}
+      conflict: ${{ steps.apply.outputs.conflict }}
+      base: ${{ steps.hand_over.outputs.base }}
+      head: ${{ steps.hand_over.outputs.head }}
+      picks: ${{ steps.hand_over.outputs.picks }}
+      plan: ${{ steps.hand_over.outputs.plan }}
+      result: ${{ steps.hand_over.outputs.result }}
+      conflict_details: ${{ steps.hand_over.outputs.conflict_details }}
+      codex_enabled: ${{ secrets.OPENAI_API_KEY != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Codex may run in this job: only the steps that push get the token
+          # Only the steps that push get the token
           persist-credentials: false
 
       - name: Configure git user
@@ -660,11 +725,20 @@ jobs:
         env:
           CHERRY_BRANCH: ${{ steps.plan.outputs.cherry_branch }}
           TOOLS: ${{ steps.plan.outputs.tools }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ONTO: ${{ inputs.onto }}
         run: |
           set -euo pipefail
           RESULT="$RUNNER_TEMP/result.json"
           git fetch --quiet origin "$DEFAULT_BRANCH"
-          if git ls-remote --exit-code --heads origin "$CHERRY_BRANCH" >/dev/null 2>&1; then
+          if [ -n "$ONTO" ]; then
+            if [ "$DRY_RUN" != "true" ] || ! git merge-base --is-ancestor "$ONTO" "origin/$DEFAULT_BRANCH"; then
+              echo "::error::'onto' is for a dry run, and names a commit of $DEFAULT_BRANCH."
+              exit 1
+            fi
+            git update-ref "refs/remotes/origin/$DEFAULT_BRANCH" "$(git rev-parse --verify "$ONTO^{commit}")"
+          fi
+          if [ -z "$ONTO" ] && git ls-remote --exit-code --heads origin "$CHERRY_BRANCH" >/dev/null 2>&1; then
             # An earlier run published the branch, and a conflict may have been resolved on it since:
             # continue from it, so that what it holds is kept. (The PRs it has already are skipped.)
             git fetch --quiet origin "$CHERRY_BRANCH"
@@ -683,53 +757,131 @@ jobs:
           node "$TOOLS/cherry-pick-stack.mjs" apply "$RUNNER_TEMP/plan.json" --base "origin/$DEFAULT_BRANCH" > "$RESULT"
           echo "conflict=$(jq -r '.conflict.number // ""' "$RESULT")" >> "$GITHUB_OUTPUT"
 
-      # Each step for Codex may fail without failing the job: the conflict then gets its issue
-      - name: Set up Node for Codex
-        id: node
-        if: steps.apply.outputs.conflict != '' && env.CODEX_ENABLED == 'true'
-        continue-on-error: true
-        uses: ./.github/actions/setup-node-yarn
-        with:
-          node-version-file: .nvmrc
-
-      - name: Recreate the conflict for Codex
-        id: conflict
-        if: steps.node.outcome == 'success'
-        continue-on-error: true
+      - name: Hand over the picks
+        id: hand_over
         shell: bash
-        env:
-          TOOLS: ${{ steps.plan.outputs.tools }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/codex"
-          jq --arg targetBranch "$DEFAULT_BRANCH" '{releaseBranch, $targetBranch, pullRequest: .conflict}' \
-            "$RUNNER_TEMP/result.json" > "$RUNNER_TEMP/codex/conflict.json"
-          node "$TOOLS/cherry-pick-conflict.mjs" start "$RUNNER_TEMP/codex"
+          PICKS=false
+          if [ "$(git rev-list --count "origin/$DEFAULT_BRANCH..HEAD")" != "0" ]; then
+            git bundle create "$RUNNER_TEMP/picks.bundle" HEAD "^origin/$DEFAULT_BRANCH"
+            PICKS=true
+          fi
+          {
+            echo "base=$(git rev-parse "origin/$DEFAULT_BRANCH")"
+            echo "head=$(git rev-parse HEAD)"
+            echo "picks=$PICKS"
+            echo "plan=$(jq -c . "$RUNNER_TEMP/plan.json")"
+            echo "result=$(jq -c . "$RUNNER_TEMP/result.json")"
+            echo "conflict_details=$(jq -c --arg targetBranch "$DEFAULT_BRANCH" \
+              'select(.conflict) | {releaseBranch, $targetBranch, pullRequest: .conflict}' "$RUNNER_TEMP/result.json")"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Resolve the conflict with Codex
-        if: steps.conflict.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 30
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+      - name: Upload the picks
+        if: steps.hand_over.outputs.picks == 'true'
+        uses: actions/upload-artifact@v4
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: 0.170.0
-          model: ${{ vars.CODEX_MODEL }}
-          effort: high
-          permission-profile: ":workspace"
-          prompt-file: ${{ runner.temp }}/codex/prompt.md
-          output-schema-file: ${{ runner.temp }}/codex/schema.json
-          output-file: ${{ runner.temp }}/codex/answer.json
+          name: picks
+          path: ${{ runner.temp }}/picks.bundle
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
-      - name: Check Codex's resolution
-        id: resolution
-        if: steps.conflict.outcome == 'success'
+  resolve-stack:
+    needs: cherry-pick-stack
+    # (A manual run skips `detect`, which would skip this job too without a status check of its own)
+    if: >
+      !cancelled() && needs.cherry-pick-stack.result == 'success' &&
+      needs.cherry-pick-stack.outputs.conflict != '' && needs.cherry-pick-stack.outputs.codex_enabled == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/cherry-pick-resolve.yml
+    with:
+      head: ${{ needs.cherry-pick-stack.outputs.head }}
+      picks: ${{ needs.cherry-pick-stack.outputs.picks == 'true' }}
+      conflict: ${{ needs.cherry-pick-stack.outputs.conflict_details }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  publish-stack:
+    needs: [cherry-pick-stack, resolve-stack]
+    # (Also when `resolve-stack` was skipped or failed: the conflict then gets its issue)
+    if: ${{ !cancelled() && needs.cherry-pick-stack.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      TOP_PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Only the steps that push get the token
+          persist-credentials: false
+
+      - name: Configure git user
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Download the picks
+        if: needs.cherry-pick-stack.outputs.picks == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: picks
+          path: ${{ runner.temp }}/picks
+
+      - name: Take the picks
+        id: take
         shell: bash
         env:
-          TOOLS: ${{ steps.plan.outputs.tools }}
+          CHERRY_BRANCH: ${{ needs.cherry-pick-stack.outputs.cherry_branch }}
+          BASE_COMMIT: ${{ needs.cherry-pick-stack.outputs.base }}
+          HEAD_COMMIT: ${{ needs.cherry-pick-stack.outputs.head }}
+          PICKS: ${{ needs.cherry-pick-stack.outputs.picks }}
+          PLAN: ${{ needs.cherry-pick-stack.outputs.plan }}
+          RESULT: ${{ needs.cherry-pick-stack.outputs.result }}
         run: |
-          if node "$TOOLS/cherry-pick-conflict.mjs" finish "$RUNNER_TEMP/codex" \
-            && node "$TOOLS/cherry-pick-conflict.mjs" verify "$RUNNER_TEMP/codex"; then
+          set -euo pipefail
+          # The scripts of this revision, kept apart from the branch the picks are on
+          TOOLS="$RUNNER_TEMP/cherry-pick-tools"
+          mkdir -p "$TOOLS"
+          cp scripts/cherry-pick-stack.mjs scripts/cherry-pick-commits.mjs scripts/cherry-pick-handoff.mjs "$TOOLS/"
+          echo "tools=$TOOLS" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          printf '%s\n' "$RESULT" > "$RUNNER_TEMP/result.json"
+          # The commit of the default branch the picks were made onto
+          git update-ref "refs/remotes/origin/$DEFAULT_BRANCH" "$BASE_COMMIT"
+          if [ "$PICKS" = "true" ]; then
+            git fetch --quiet "$RUNNER_TEMP/picks/picks.bundle" HEAD
+          fi
+          git checkout --quiet -B "$CHERRY_BRANCH" "$HEAD_COMMIT"
+
+      # (The job hands over none when it could not start Codex)
+      - name: Download Codex's resolution
+        if: needs.resolve-stack.result != 'skipped'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: resolution
+          path: ${{ runner.temp }}/resolution
+
+      # The files of the resolution are committed here, under a message made here
+      - name: Take Codex's resolution
+        id: resolution
+        if: needs.resolve-stack.result != 'skipped'
+        shell: bash
+        env:
+          CHERRY_BRANCH: ${{ needs.cherry-pick-stack.outputs.cherry_branch }}
+          HEAD_COMMIT: ${{ needs.cherry-pick-stack.outputs.head }}
+          CONFLICT: ${{ needs.cherry-pick-stack.outputs.conflict_details }}
+          TOOLS: ${{ steps.take.outputs.tools }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$CONFLICT" > "$RUNNER_TEMP/conflict.json"
+          if COMMIT=$(node "$TOOLS/cherry-pick-handoff.mjs" accept \
+            "$RUNNER_TEMP/resolution" "$RUNNER_TEMP/conflict.json" "$HEAD_COMMIT" "$RUNNER_TEMP/note.md"); then
+            git checkout --quiet -B "$CHERRY_BRANCH" "$COMMIT"
             echo "resolved=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -737,7 +889,7 @@ jobs:
       - name: Cherry-pick the PRs after the one Codex resolved
         if: steps.resolution.outputs.resolved == 'true'
         env:
-          TOOLS: ${{ steps.plan.outputs.tools }}
+          TOOLS: ${{ steps.take.outputs.tools }}
         run: |
           node "$TOOLS/cherry-pick-stack.mjs" apply "$RUNNER_TEMP/plan.json" --base "origin/$DEFAULT_BRANCH" \
             > "$RUNNER_TEMP/result.json"
@@ -755,14 +907,47 @@ jobs:
             echo "conflict=$(jq -r '.conflict.number // ""' "$RESULT")"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Say what this dry run would do
+        if: inputs.dry_run
+        shell: bash
+        env:
+          CHERRY_BRANCH: ${{ needs.cherry-pick-stack.outputs.cherry_branch }}
+          AHEAD: ${{ steps.result.outputs.ahead }}
+          CONFLICT_PR: ${{ steps.result.outputs.conflict }}
+          TOOLS: ${{ steps.take.outputs.tools }}
+        run: |
+          set -euo pipefail
+          KIND=pull-request
+          if [ -n "$CONFLICT_PR" ]; then KIND=issue; fi
+          WOULD="$RUNNER_TEMP/would.json"
+          node "$TOOLS/cherry-pick-stack.mjs" render "$KIND" "$RUNNER_TEMP/result.json" "$DEFAULT_BRANCH" "$CHERRY_BRANCH" > "$WOULD"
+          {
+            echo "## Dry run: nothing was pushed or opened"
+            if [ "$AHEAD" = "0" ] && [ -z "$CONFLICT_PR" ]; then
+              echo "\`$DEFAULT_BRANCH\` has the changes already."
+            else
+              echo "A run would push \`$CHERRY_BRANCH\`, $AHEAD commit(s) ahead of \`$DEFAULT_BRANCH\`, and open this ${KIND/-/ }:"
+              echo
+              echo "### $(jq -r .title "$WOULD")"
+              echo
+              jq -r .body "$WOULD"
+            fi
+            if [ -f "$RUNNER_TEMP/note.md" ]; then
+              echo
+              echo "It would add this comment:"
+              echo
+              cat "$RUNNER_TEMP/note.md"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Push branch and create PR
         id: pr
-        if: steps.result.outputs.ahead != '0' && steps.result.outputs.conflict == ''
+        if: ${{ !inputs.dry_run && steps.result.outputs.ahead != '0' && steps.result.outputs.conflict == '' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHERRY_BRANCH: ${{ steps.plan.outputs.cherry_branch }}
-          TOOLS: ${{ steps.plan.outputs.tools }}
+          CHERRY_BRANCH: ${{ needs.cherry-pick-stack.outputs.cherry_branch }}
+          TOOLS: ${{ steps.take.outputs.tools }}
         run: |
           set -euo pipefail
           PULL_REQUEST="$RUNNER_TEMP/pull-request.json"
@@ -794,13 +979,13 @@ jobs:
         run: |
           gh label create ai-resolved --color 5319E7 --description "Conflicts resolved by an AI agent" --force
           gh pr edit "$PR_URL" --add-label ai-resolved
-          gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/codex/note.md"
+          gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/note.md"
 
       - name: Comment on the top PR (success)
         if: github.event_name == 'pull_request' && steps.pr.outputs.pr_url != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STACK: ${{ steps.plan.outputs.stack }}
+          STACK: ${{ needs.cherry-pick-stack.outputs.stack }}
           PR_URL: ${{ steps.pr.outputs.pr_url }}
         run: |
           gh pr comment "$TOP_PR" --body-file - <<EOF
@@ -818,7 +1003,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STACK: ${{ steps.plan.outputs.stack }}
+          STACK: ${{ needs.cherry-pick-stack.outputs.stack }}
           ALREADY_APPLIED: ${{ steps.result.outputs.already_applied }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -836,13 +1021,13 @@ jobs:
 
       - name: Push what was picked and create an issue for the conflict
         id: issue
-        if: steps.result.outputs.conflict != ''
+        if: ${{ !inputs.dry_run && steps.result.outputs.conflict != '' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHERRY_BRANCH: ${{ steps.plan.outputs.cherry_branch }}
+          CHERRY_BRANCH: ${{ needs.cherry-pick-stack.outputs.cherry_branch }}
           CONFLICT_PR: ${{ steps.result.outputs.conflict }}
-          TOOLS: ${{ steps.plan.outputs.tools }}
+          TOOLS: ${{ steps.take.outputs.tools }}
         run: |
           set -euo pipefail
           ISSUE="$RUNNER_TEMP/issue.json"
@@ -861,12 +1046,12 @@ jobs:
           gh issue edit "$ISSUE_URL" --add-assignee "$CONFLICT_AUTHOR" || echo "Could not assign to $CONFLICT_AUTHOR, skipping assignment"
 
       - name: Note Codex's attempt on the issue
-        if: steps.issue.outputs.issue_url != '' && steps.resolution.outcome == 'success'
+        if: steps.issue.outputs.issue_url != '' && steps.resolution.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE_URL: ${{ steps.issue.outputs.issue_url }}
         run: |
-          NOTE="$RUNNER_TEMP/codex/note.md"
+          NOTE="$RUNNER_TEMP/note.md"
           if [ -f "$NOTE" ]; then
             gh issue comment "$ISSUE_URL" --body-file "$NOTE"
           fi
@@ -875,7 +1060,7 @@ jobs:
         if: github.event_name == 'pull_request' && steps.issue.outputs.issue_url != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STACK: ${{ steps.plan.outputs.stack }}
+          STACK: ${{ needs.cherry-pick-stack.outputs.stack }}
           CONFLICT_PR: ${{ steps.result.outputs.conflict }}
           ISSUE_URL: ${{ steps.issue.outputs.issue_url }}
         run: |

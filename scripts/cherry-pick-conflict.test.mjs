@@ -131,6 +131,55 @@ describe('cherry-pick-conflict', () => {
     assert.equal(git('status', '--porcelain'), '');
   });
 
+  describe('a PR that moves a submodule', () => {
+    const pins = { start: '1'.repeat(40), pullRequest: '2'.repeat(40), main: '3'.repeat(40) };
+    const setPin = (pin) => git('update-index', '--add', '--cacheinfo', `160000,${pin},module`);
+
+    /** The PR as one commit on a release branch with `files`, and the submodule at another commit on the target. */
+    async function moved(files) {
+      await fs.mkdir(path.join(repo, 'module'), { recursive: true });
+      setPin(pins.start);
+      git('commit', '-q', '-m', 'the submodule');
+      const start = git('rev-parse', 'HEAD');
+      for (const [file, content] of Object.entries(files)) await fs.writeFile(path.join(repo, file), content);
+      git('add', '-A');
+      setPin(pins.pullRequest);
+      git('commit', '-q', '-m', 'fix(sdk): the change (#21)');
+      const change = git('rev-parse', 'HEAD');
+      git('checkout', '-q', '-f', '-B', 'cherry-pick', start);
+      await fs.writeFile(path.join(repo, 'shared.txt'), 'one\ntwo, changed on main\nthree\n');
+      git('add', '-A');
+      setPin(pins.main);
+      git('commit', '-q', '-m', 'main moves on');
+      return change;
+    }
+
+    test('Codex is asked about the files only, and the resolution has the commit of the PR', async () => {
+      const change = await moved({ 'shared.txt': 'one\ntwo, from the PR\nthree\n' });
+      const res = await start([change]);
+      assert.equal(res.status, 0, res.stderr);
+      const conflicted = JSON.parse(await fs.readFile(path.join(dir, 'conflicted.json'), 'utf8'));
+      assert.deepEqual(conflicted, [{ state: 'UU', path: 'shared.txt' }]);
+
+      await fs.writeFile(path.join(repo, 'shared.txt'), 'one\ntwo, from both\nthree\n');
+      await answer({ resolved: true, summary: 'Kept both.', files: [] });
+      assert.equal(script('finish').status, 0);
+      assert.equal(git('rev-parse', 'HEAD:module'), pins.pullRequest);
+      const verified = script('verify', { PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` });
+      assert.equal(verified.status, 0, verified.stderr);
+      assert.match(verified.stderr, /npx prettier --check --ignore-unknown shared\.txt\n/);
+    });
+
+    test('another commit on the target is no conflict', async () => {
+      const change = await moved({ 'new.txt': 'new\n' });
+      const res = await start([change]);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /Nothing for Codex to resolve in #21: applies without a conflict as one change/);
+      assert.equal(git('rev-parse', 'HEAD:module'), pins.main);
+      assert.equal(git('status', '--porcelain'), '');
+    });
+  });
+
   test('finish commits the resolution as the cherry-pick of the PR', async () => {
     await start([shas.first, shas.second]);
     await fs.writeFile(path.join(repo, 'shared.txt'), 'one\ntwo, from main and the release branch\nthree\n');
