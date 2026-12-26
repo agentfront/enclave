@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,7 +29,7 @@ const CONFLICT_STATES = {
   DD: 'deleted on both sides',
 };
 
-const CONFLICT_MARKER = /^(<{7}|\|{7}|>{7})( |$)|^={7}$/m;
+const CONFLICT_MARKERS = /^(<{7}|\|{7}|>{7})( |$)|^={7}$/gm;
 
 const ANSWER_SCHEMA = {
   type: 'object',
@@ -100,8 +100,20 @@ function squashedChange(commits) {
   ]);
 }
 
-function hasConflictMarker(file) {
-  return existsSync(file) && CONFLICT_MARKER.test(readFileSync(file, 'utf8'));
+/** How many lines of a file look like a conflict marker, at a commit or, with `ref` '', in the index. */
+function markerLines(ref, file) {
+  const shown = spawnSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8', maxBuffer: Number.POSITIVE_INFINITY });
+  return shown.status === 0 ? (shown.stdout.match(CONFLICT_MARKERS) ?? []).length : 0;
+}
+
+/** The staged files with more such lines than on HEAD and in the PR: a heading can be underlined with `=======`. */
+function filesWithMarkers(commits) {
+  const changed = run('git', ['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=d', 'HEAD']);
+  const before = ['HEAD', commits[commits.length - 1]];
+  return changed
+    .split('\0')
+    .filter(Boolean)
+    .filter((file) => markerLines('', file) > Math.max(...before.map((ref) => markerLines(ref, file))));
 }
 
 function readAnswer(dir) {
@@ -185,12 +197,11 @@ export function finishResolution(dir) {
   const answer = readAnswer(dir);
   if (!answer) return refuse(`Codex gave no answer; ${runLog()} has its output.`);
   if (!answer.resolved) return refuse(answer.summary);
-  const withMarkers = conflictedPaths.filter(hasConflictMarker);
+  run('git', ['add', '--all']);
+  const withMarkers = filesWithMarkers(pullRequest.commits);
   if (withMarkers.length > 0) {
     return refuse(`Codex answered that it resolved them, but conflict markers are left in ${codeList(withMarkers)}.`);
   }
-
-  run('git', ['add', '--all']);
   if (spawnSync('git', ['diff', '--cached', '--quiet']).status === 0) {
     return refuse(`The resolution leaves nothing to commit. Codex's summary: ${answer.summary}`);
   }
