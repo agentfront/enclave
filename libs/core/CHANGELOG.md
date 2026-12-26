@@ -74,6 +74,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Interpreter adapter, call depth.** `maxCallDepth` (default 256) is counted along each chain of calls, not over the whole execution. The tasks of a `parallel` batch each continue the chain that started the batch, so a batch whose tasks call helper functions no longer adds up to the limit. A callback counts as a call of the function that invokes it (an array method, `parallel`, a bound function), and a chain keeps its depth across what it awaits.
 - **Interpreter adapter, calls in progress.** New option `maxPendingCalls` (default 4096): how many calls of an execution may be unfinished at once, running or waiting, over all its chains. A script that goes over it gets `Too many calls in progress at once (4096)`. Before, the call depth was that bound too, at 256.
 
+### Fixed
+
+- **`replayedCalls`: a refused call does not end the replay.** A call the enclave refuses (for its size or its name, by the rate limit or a detector) is not recorded: it does not end the replay, and it does not count toward the rate limit or the detectors. Such a call used to end the replay, so the next recorded call was checked as a live one and could be refused. On the double VM, a request over `toolBridge.maxPayloadBytes` whose arguments alone were within it used to count toward the rate limit and the detectors.
+- **`maxToolCalls` counts every call a script makes, refused ones included, in every runtime.** A call over the limit is refused at once, also with `toolResultOrder: 'call'`.
+- **`PERMISSIVE`, or `secureProxyConfig.throwOnBlocked: false`: a computed key the runtime refuses.** A read gives `undefined`; it used to give the object's own property named `undefined`, if there was one. A write is a `TypeError` and changes nothing; it used to set that property.
+
 ### Security
 
 - **Tool result boundary:** a per-run result cap measures the sanitized value before sidecar storage, and a host can observe a result that the bridge refuses. The broker uses both so a refused result triggers `cancelOnFirstError` and a Map cannot bypass its result size limit.

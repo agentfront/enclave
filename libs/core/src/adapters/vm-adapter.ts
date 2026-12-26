@@ -1427,6 +1427,18 @@ export class VmAdapter implements SandboxAdapter {
             }
 
             return async function __safe_callTool(toolName, args, options) {
+              if (typeof startCall !== 'function' || typeof countCall !== 'function') {
+                throw makeError('Tool bridge is not available', 'Error');
+              }
+
+              // Counted here, where the call is made and before anything is done with it: a call
+              // that is refused below counts as well, the first maxToolCalls calls are the only ones
+              // that can run, also when several are made before any of them is started, and a call
+              // over the limit costs nothing.
+              if (countCall() !== true) {
+                throw makeError(limitMessage, 'ToolLimitError');
+              }
+
               // callTool options: only { throwOnError: false } changes behavior. Tool failures
               // then resolve to { success: false, error }; the enclave's own refusals still throw.
               var throwOnError = true;
@@ -1441,16 +1453,6 @@ export class VmAdapter implements SandboxAdapter {
               }
               if (typeof args !== 'object' || args === null || isArray(args)) {
                 throw makeError('Tool arguments must be an object', 'TypeError');
-              }
-              if (typeof startCall !== 'function' || typeof countCall !== 'function') {
-                throw makeError('Tool bridge is not available', 'Error');
-              }
-
-              // Counted here, where the call is made and before anything is done with its
-              // arguments: the first maxToolCalls calls are the ones that run, also when several
-              // are made before any of them is started, and a call over the limit costs nothing.
-              if (countCall() !== true) {
-                throw makeError(limitMessage, 'ToolLimitError');
               }
 
               // Defense-in-depth: ensure JSON-serializable input. The text is written within the

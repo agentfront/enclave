@@ -59,7 +59,7 @@ The constructor throws a `TypeError` for an option outside its type or range (a 
 | `preset` | `AstPreset` | `'agentscript'` | AST validation preset |
 | `timeout` | `number` | `30000` (by level) | Execution timeout in ms, 1 to 2147483647. Cooperative in process; with the worker pool a script is terminated five seconds after it |
 | `toolCallGraceMs` | `number` | same as `timeout` | How long a tool call in progress at the timeout may still take |
-| `maxToolCalls` | `number` | `100` (by level) | Maximum tool calls per execution |
+| `maxToolCalls` | `number` | `100` (by level) | Maximum tool calls per execution, calls the enclave refuses included |
 | `maxIterations` | `number` | `10000` (by level) | Maximum loop iterations |
 | `memoryLimit` | `number` | `1048576` | Memory limit in bytes (1 MB), as the enclave counts it; `0` switches the tracking off |
 | `toolHandler` | `ToolHandler` | `undefined` | Tool execution function |
@@ -127,7 +127,7 @@ interface EnclaveRunOptions {
 - `options.reviewContext` - Optional object passed to every review hook of this run as `input.context` (with the `review` option)
 - `options.preloadReferences`, `options.exportReferences` - Carry sidecar entries from one run to a later one: `result.references` lists the entries behind the tokens `exportReferences` returns (see [Keeping References Between Runs](/core-libraries/enclave-vm/reference-sidecar#keeping-references-between-runs))
 - `options.onStatement`, `options.maxStatementEvents` - Report each statement the script runs (see [Statement events](#statement-events)); only with an adapter that reports statements, such as `InterpreterAdapter`, otherwise a `TypeError`
-- `options.replayedCalls` - The calls this run replays from the record of an earlier run, in call order, each with the time it reached the host in milliseconds from the start of that run: they skip the rate limit and the suspicious-sequence detectors and stay in their history at their original times (see [Replayed Calls and the Detectors](/core-libraries/enclave-vm/tool-system#replayed-calls-and-the-detectors)). A list that is not ordered or is longer than `maxToolCalls` is a `TypeError`
+- `options.replayedCalls` - The calls this run replays from the record of an earlier run, in call order, each with the time it reached the host in milliseconds from the start of that run: they skip the rate limit and the suspicious-sequence detectors and stay in their history at their original distances, moved so that the latest one is at now (see [Replayed Calls and the Detectors](/core-libraries/enclave-vm/tool-system#replayed-calls-and-the-detectors)). A list that is not ordered or is longer than `maxToolCalls` is a `TypeError`
 - `options.replayedCallsResumeAtMs` - When the first run reached the call this run continues live with, in milliseconds from its start: that moment maps to now at the first live operation after the replay (a tool call or a call into a function in `globals`), so the replayed calls keep their distance to it. Needs `replayedCalls`; not below the last `elapsedMs`
 
 **Returns:** `ExecutionResult`. `run()` does not reject for a failing script: the failure is in the result.

@@ -370,6 +370,79 @@ describe('Concatenation Transform', () => {
         expect(read({ 7: 'seven' }, 7)).toBe('seven');
       });
 
+      it.each([
+        ['an assignment', 'o[k] = 1;'],
+        ['a compound assignment', 'o[k] ||= 1;'],
+        ['an update', 'o[k]++;'],
+        ['an array pattern', '[o[k]] = [1];'],
+        ['an object pattern with a default', '({ a: o[k] = 1 } = {});'],
+        ['a rest element', '[...o[k]] = [1];'],
+        ['the target of a for...of loop', 'for (o[k] of [1]) {}'],
+        ['the target of a for...in loop', 'for (o[k] in { a: 1 }) {}'],
+        ['a rewritten `+=`', '((object, __ag_key) => object[__ag_key] = object[__ag_key] + 1)(o, k);'],
+      ])('refuses a write under a refused key also where it does not throw for a read: %s', (_name, source) => {
+        const run = (key: string) => {
+          const o: Record<string, unknown> = {};
+          const ast = parseCode(source);
+          guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
+          let error: unknown;
+          try {
+            new Function('o', 'k', generate(ast))(o, key);
+          } catch (thrown) {
+            error = thrown;
+          }
+          return { keys: Object.keys(o), refused: error instanceof TypeError };
+        };
+        expect(run('constructor')).toEqual({ keys: [], refused: true });
+        expect(run('name')).toEqual({ keys: ['name'], refused: false });
+      });
+
+      it('gives undefined for a read under a refused key where it does not throw, whatever the object has', () => {
+        const ast = parseCode('const read = [o[k], typeof o[k], o?.[k], delete o[k], o[other[k] ?? "name"]];');
+        guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
+        const members = { undefined: 'its own', __ag_refusedKey: 'its own', name: 'a name' };
+        const o = { ...members };
+        const read = new Function('o', 'other', 'k', `${generate(ast)} return read;`)(o, {}, 'constructor');
+
+        expect(read).toEqual([undefined, 'undefined', undefined, true, 'a name']);
+        expect(o).toEqual(members);
+      });
+
+      it('makes a new key for each refused read, with the function of the runtime where there is one', () => {
+        const keys = (names: string[], values: unknown[]) => {
+          const ast = parseCode('o[k]; o[k];');
+          guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
+          const seen: Array<string | symbol> = [];
+          const o = new Proxy({}, { get: (_target, key) => void seen.push(key) });
+          new Function('o', 'k', ...names, generate(ast))(o, 'constructor', ...values);
+          return seen;
+        };
+        const [first, second] = keys([], []);
+        expect([typeof first, typeof second]).toEqual(['symbol', 'symbol']);
+        expect(first).not.toBe(second);
+
+        let made = 0;
+        const own = keys(['__safe_refusedKey', 'Symbol'], [() => `key ${++made}`, undefined]);
+        expect(own).toEqual(['key 1', 'key 2']);
+      });
+
+      it('keeps the directives of a program first, so a strict program stays strict', () => {
+        const source = `'use strict'; 'another directive'; o[k] = function () { return this === undefined; };`;
+        const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script' });
+        guardComputedMemberKeys(ast, parseCode);
+        const o: Record<string, () => boolean> = {};
+        new Function('o', 'k', generate(ast))(o, 'strict');
+
+        const { body } = ast as unknown as { body: Array<{ directive?: string }> };
+        expect(body.slice(0, 3).map(({ directive }) => directive)).toEqual([
+          'use strict',
+          'another directive',
+          undefined,
+        ]);
+        const { strict } = o;
+        expect(strict()).toBe(true);
+      });
+
       it('leaves other operators, and every `+=` where it is switched off', () => {
         expect(rewrite('n -= 1; pick().n *= 2;').transformedCount).toBe(0);
         expect(rewrite('pick().text += more;', { compoundAssignment: false })).toEqual({
