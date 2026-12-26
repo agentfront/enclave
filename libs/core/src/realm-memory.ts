@@ -1720,15 +1720,27 @@ export const REALM_ACCOUNTING_SOURCE = `
     var matchSymbol = Symbol.match;
     var regExpMatch = RegExpProto !== undefined ? RegExpProto[matchSymbol] : undefined;
     var regExpExec = RegExpProto !== undefined ? RegExpProto.exec : undefined;
+    // Node.js 22 asks a pattern for \`global\`, \`unicode\` and \`unicodeSets\` here, later versions ask it for \`flags\`
+    var asksForFlags = false;
+    if (regExpMatch !== undefined) apply(regExpMatch, { get flags() { asksForFlags = true; return ''; }, exec() { return null; } }, ['']);
+    function flagsOf(pattern) {
+      if (asksForFlags) return toText(pattern.flags);
+      return pattern.global ? (pattern.unicode || pattern.unicodeSets ? 'gu' : 'g') : '';
+    }
+    /** RegExpExec of the language: the \`exec\` of the pattern, or the built-in where that is no function */
+    function execOnce(pattern, text) {
+      var exec = pattern.exec;
+      var match = apply(typeof exec === 'function' ? exec : regExpExec, pattern, [text]);
+      if (match !== null && !isObject(match)) throw new TypeErrorCtor('RegExp exec method returned something other than an Object or null');
+      return match;
+    }
     function everyMatch(pattern, flags, text) {
       var unicode = apply(stringIndexOf, flags, ['u']) !== -1 || apply(stringIndexOf, flags, ['v']) !== -1;
       var found = [];
       pattern.lastIndex = 0;
       for (var count = 0; ; count++) {
-        var exec = pattern.exec;
-        var match = apply(typeof exec === 'function' ? exec : regExpExec, pattern, [text]);
+        var match = execOnce(pattern, text);
         if (match === null) return count === 0 ? null : found;
-        if (!isObject(match)) throw new TypeErrorCtor('The result of exec is not an object or null');
         checkLength(count + 1, 'String.match');
         beforeAdding(count + 1, 'String.match');
         var piece = toText(match[0]);
@@ -1757,11 +1769,12 @@ export const REALM_ACCOUNTING_SOURCE = `
       });
     }
     function matchesIn(text, pattern) {
-      var flags;
-      if ((text.length + 1) * BYTES > memoryLimit && isObject(pattern)) flags = toText(pattern.flags);
-      var found = flags !== undefined && apply(stringIndexOf, flags, ['g']) !== -1
-        ? everyMatch(pattern, flags, text)
-        : apply(regExpMatch, pattern, [text]);
+      var found;
+      if ((text.length + 1) * BYTES > memoryLimit && isObject(pattern)) {
+        // (Asked for once: the built-in would ask the pattern again)
+        var flags = flagsOf(pattern);
+        found = apply(stringIndexOf, flags, ['g']) !== -1 ? everyMatch(pattern, flags, text) : execOnce(pattern, text);
+      } else found = apply(regExpMatch, pattern, [text]);
       if (isArray(found) && getOwnPropertyDescriptor(found, 'index') === undefined) {
         checkLength(found.length, 'String.match');
         charge(found.length);

@@ -467,6 +467,23 @@ describe('many steps', () => {
       });
     });
 
+    it('asks a pattern for its flags once in `match`, in a long text too', async () => {
+      const code = `const found = [];
+        for (const text of ['a1b1', 'a1b1'.padEnd(140000)]) for (const find of [(p, t) => t.match(p), (p, t) => p[Symbol.match](t)]) {
+          let asked = 0; const first = () => asked++ === 0;
+          class Own extends RegExp { get flags() { return first() ? '' : 'g'; } get global() { return !first(); } }
+          const match = find(new Own('1', 'g'), text); found.push([match.length, match.index, asked]);
+        }
+        return found;`;
+      const [counted, free] = await Promise.all(
+        [1024 * 1024, 0].map((memoryLimit) => run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit })),
+      );
+
+      expect(counted.error?.message).toBeUndefined();
+      expect(counted.value).toEqual(free.value);
+      expect(counted.value).toEqual(Array(4).fill([1, 1, 1]));
+    });
+
     it('writes a member under the symbol an object answers with', async () => {
       const code = `const key = Symbol('key'); const o = {}; const at = { [Symbol.toPrimitive]: () => key };
         o[at] = 1; o[at] += 1; return [o[key], Object.keys(o).length];`;
