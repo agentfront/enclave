@@ -366,7 +366,9 @@ function guardField(field: any, first?: any): boolean {
 function guardConstructor({ superClass, body }: any, first: any, parse: (source: string) => acorn.Node): void {
   let own = body.body.find((member: any) => member.kind === 'constructor');
   if (!own) {
-    const source = superClass ? 'extends null { constructor() { super(...arguments); } }' : '{ constructor() {} }';
+    const source = superClass
+      ? `extends null { constructor() { super(...${PROGRAM_COSTS}.passedOn(arguments)); } }`
+      : '{ constructor() {} }';
     own = (parse(`(class ${source});`) as any).body[0].expression.body.body[0];
     body.body.push(own);
   }
@@ -424,7 +426,7 @@ function guardLoop(node: any, cost?: any): boolean {
 function helperSource(withCosts: boolean): string {
   const tick = `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
   if (!withCosts) return tick;
-  return `${tick} const ${PROGRAM_COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0 };`;
+  return `${tick} const ${PROGRAM_COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0, passedOn: (list) => list };`;
 }
 
 /**
@@ -554,12 +556,32 @@ export function realmTickSource(timeoutMs: number): string {
   var hand = null;
   // What the script made by its syntax since it paid the last time
   // (Not \`{ __proto__: null }\`: the engine keeps such an object as a dictionary, and every check reads this one)
-  var costs = { spent: 0 };
+  var costs = { spent: 0, passedOn: passedOn };
   Object.setPrototypeOf(costs, null);
   Object.seal(costs);
   // (The program asks for it once, before the script runs: no value of the script is what the checks read)
   var forProgram = costs;
   var message = 'Script execution timed out after ' + timeoutMs + 'ms';
+  // A constructor that is not written passes its arguments on as they are. One that is written spreads them: the iterator
+  // it uses yields as many as there are
+  var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var iteratorSymbol = Symbol.iterator;
+  var listSteps = Object.getPrototypeOf([][iteratorSymbol]());
+  var listStep = listSteps.next;
+  function passedOn(list) {
+    var held = getOwnPropertyDescriptor(listSteps, 'next');
+    if (held !== undefined && held.value === listStep) return list;
+    var at = 0;
+    var items = { __proto__: null };
+    items[iteratorSymbol] = function () {
+      return {
+        next: function () {
+          return at < list.length ? { done: false, value: list[at++] } : { done: true, value: undefined };
+        }
+      };
+    };
+    return items;
+  }
   function pay(refusal) {
     if (refusal !== undefined) {
       // From here on every check refuses, also that of a pass that makes nothing

@@ -50,6 +50,9 @@ export interface SanitizeOptions {
 
   /** Copy a Map as its `[key, value]` pairs, every key kept, instead of an object of its string keys. */
   mapsAsEntries?: boolean;
+
+  /** Told what a getter threw. The property is left out (an item of an array is `undefined`) all the same. */
+  onFailedRead?: (failure: unknown) => void;
 }
 
 /**
@@ -155,9 +158,9 @@ function isError(value: object, inspected: object): boolean {
  * What an error is copied as: its name and message, never its stack or what else it carries.
  * Only texts are taken: a name or message that is something else is left out.
  */
-function errorTexts(value: object): { name: string; message: string } {
-  const name = readProperty(value, 'name');
-  const message = readProperty(value, 'message');
+function errorTexts(value: object, options: Pick<SanitizeOptions, 'onFailedRead'>): { name: string; message: string } {
+  const name = readProperty(value, 'name', options);
+  const message = readProperty(value, 'message', options);
   return { name: typeof name === 'string' ? name : 'Error', message: typeof message === 'string' ? message : '' };
 }
 
@@ -323,8 +326,9 @@ function sanitizeObjectValue(
       let item: unknown;
       try {
         item = ReflectGet(value, i);
-      } catch {
+      } catch (failure) {
         // A throwing index getter (proxy trap) is treated as an absent element.
+        options.onFailedRead?.(failure);
         item = undefined;
       }
       result[i] = sanitizeValue(item, options, depth + 1, context);
@@ -350,7 +354,7 @@ function sanitizeObjectValue(
 
   // Handle Error objects, including another realm's
   if (isError(value, inspected)) {
-    const texts = errorTexts(value);
+    const texts = errorTexts(value, options);
     return allowErrors ? texts : { error: texts.message };
   }
 
@@ -431,8 +435,9 @@ function sanitizeObjectValue(
       let propValue: unknown;
       try {
         propValue = ReflectGet(value as object, key);
-      } catch {
+      } catch (failure) {
         // Skip properties that throw on access (likely getter traps)
+        options.onFailedRead?.(failure);
         continue;
       }
 
@@ -553,7 +558,7 @@ export function estimateSerializedSize(
   depth = 0,
   maxDepth = 2000,
   currentPath: Set<object> = new Set(),
-  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap'> = {},
+  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap' | 'onFailedRead'> = {},
 ): number {
   // SECURITY: `value` is what the script returned, BEFORE it is sanitized: it may be an object of
   // another realm, or a script-made Proxy. This walk therefore follows the same discipline as
@@ -621,7 +626,7 @@ export function estimateSerializedSize(
 
     try {
       // Read the length ONCE; a stateful `length` (a Proxy trap) must not steer the loop.
-      const rawLength = readProperty(value, 'length');
+      const rawLength = readProperty(value, 'length', options);
       const length =
         typeof rawLength === 'number' && NumberIsFinite(rawLength) && rawLength >= 0 ? MathFloor(rawLength) : 0;
 
@@ -629,7 +634,7 @@ export function estimateSerializedSize(
       for (let i = 0; i < length; i++) {
         if (i > 0) size += 1; // comma
         let elementSize = estimateSerializedSize(
-          readProperty(value, i),
+          readProperty(value, i, options),
           maxBytes,
           depth + 1,
           maxDepth,
@@ -690,7 +695,8 @@ export function estimateSerializedSize(
         let propValue: unknown;
         try {
           propValue = ReflectGet(object, key);
-        } catch {
+        } catch (failure) {
+          options.onFailedRead?.(failure);
           continue;
         }
 
@@ -714,7 +720,7 @@ export function estimateSerializedSize(
       // An error is its own members to JSON.stringify; sanitizeValue makes it its name and message.
       // The larger one.
       return isError(object, inspected)
-        ? Math.max(size, estimateSerializedSize(errorTexts(object), maxBytes, depth, maxDepth, currentPath))
+        ? Math.max(size, estimateSerializedSize(errorTexts(object, options), maxBytes, depth, maxDepth, currentPath))
         : size;
     } finally {
       // Remove from current path (we're done with this branch), also when the limit was hit
@@ -737,7 +743,7 @@ function estimateBuiltinSize(
   depth: number,
   maxDepth: number,
   currentPath: Set<object>,
-  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap'>,
+  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap' | 'onFailedRead'>,
 ): number | undefined {
   if (hasBrand(DateProtoGetTime, inspected)) {
     return 26; // ISO date string with quotes: "2024-01-01T00:00:00.000Z"
@@ -792,10 +798,11 @@ function estimateBuiltinSize(
  * Read one property of an untrusted value with the captured Reflect.get.
  * A read that throws (a getter, a Proxy trap) is treated as an absent property.
  */
-function readProperty(target: object, key: string | number): unknown {
+function readProperty(target: object, key: string | number, options: Pick<SanitizeOptions, 'onFailedRead'>): unknown {
   try {
     return ReflectGet(target, key);
-  } catch {
+  } catch (failure) {
+    options.onFailedRead?.(failure);
     return undefined;
   }
 }
@@ -811,7 +818,7 @@ function readProperty(target: object, key: string | number): unknown {
 export function checkSerializedSize(
   value: unknown,
   maxBytes: number,
-  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap'> = {},
+  options: Pick<SanitizeOptions, 'mapsAsEntries' | 'unwrap' | 'onFailedRead'> = {},
 ): { ok: true; estimatedBytes: number } | { ok: false; error: string } {
   try {
     const estimatedBytes = estimateSerializedSize(value, maxBytes, 0, undefined, undefined, options);

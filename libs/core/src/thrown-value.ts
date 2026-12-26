@@ -91,6 +91,30 @@ export function isMemoryLimitPayload(thrown: unknown): boolean {
   }
 }
 
+/** How a limit of the run refuses, wherever it does: what a `catch` of the script finds as the message */
+const LIMIT_REFUSAL =
+  /^(?:Script execution timed out after |Maximum [a-z ]+ limit exceeded|Console [a-z ]+ limit exceeded|Memory limit exceeded|[\w. ]+ would exceed memory limit)/;
+
+/**
+ * Reading the result runs the script's getters. A property whose getter throws is left out; one that a limit refused is
+ * no such property: the run fails with what it threw, as it does where the script is refused outside a getter.
+ */
+export class ReadOfResult {
+  private refusal: { thrown: unknown } | undefined;
+
+  /** For `onFailedRead` of the sanitizer. Keeps the first refusal */
+  readonly failed = (thrown: unknown): void => {
+    if (this.refusal !== undefined) return;
+    const message = describeThrown(thrown).message;
+    if (message !== undefined && LIMIT_REFUSAL.test(message)) this.refusal = { thrown };
+  };
+
+  /** Throws what a limit refused a getter with, if one did */
+  throwRefusal(): void {
+    if (this.refusal !== undefined) throw this.refusal.thrown;
+  }
+}
+
 /** The message for a thrown object or function that has no message of its own. */
 export const THROWN_WITHOUT_MESSAGE = 'The script threw a value that is not an error';
 

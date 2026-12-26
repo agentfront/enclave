@@ -225,7 +225,7 @@ describe('the costs of a deadline check', () => {
     [
       'the same, in a class that extends another one',
       'x = class extends g { [k] = () => 1; };',
-      `x = class extends g { [k] = () => { __ag_tick(); return 1; }; constructor() { __ag_costs.spent += ${PRICES.function}; super(...arguments); } };`,
+      `x = class extends g { [k] = () => { __ag_tick(); return 1; }; constructor() { __ag_costs.spent += ${PRICES.function}; super(...__ag_costs.passedOn(arguments)); } };`,
     ],
     [
       'a field whose class gets its name from a computed key, in that class',
@@ -350,10 +350,10 @@ describe('the costs of a deadline check', () => {
   it('are noted in one place, which only the program gets: it asks first', () => {
     const { costs, forProgram } = started();
 
-    expect(costs).toEqual({ spent: 0 });
+    expect(costs).toEqual({ spent: 0, passedOn: expect.any(Function) });
     expect(forProgram()).toBeUndefined();
     expect(injected('f = () => [];')).toContain(
-      "const __ag_costs = typeof __safe_costs === 'function' ? __safe_costs() : { spent: 0 };",
+      "const __ag_costs = typeof __safe_costs === 'function' ? __safe_costs() : { spent: 0, passedOn: list => list };",
     );
   });
 

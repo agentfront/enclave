@@ -32,7 +32,7 @@ import { hasHostStackReserve } from '../stack-reserve';
 import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
 import { chainedByScript, guardSandboxRejections, readByScript } from '../sandbox-rejections';
-import { THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { ReadOfResult, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   createHostGlobalFunctionInvoker,
   hasEngineStack,
@@ -105,6 +105,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     const policyViolation: { type?: string } = {};
     // The inner realm's accounting: charged once the script is over (see chargeAtEnd)
     let realmAccounting: unknown;
+    let endOfRealm: (() => void) | undefined;
 
     // A promise rejection the script leaves unhandled must not end the host process
     guardSandboxRejections();
@@ -132,8 +133,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
         (type: string) => {
           if (!policyViolation.type) policyViolation.type = String(type);
         },
-        (accounting: unknown, payNoted: () => void) => {
+        (accounting: unknown, payNoted: () => void, end: () => void) => {
           realmAccounting = accounting;
+          endOfRealm = end;
           connectRealmAccounting(memoryTracker, accounting, payNoted);
         },
       );
@@ -166,6 +168,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
+      const read = new ReadOfResult();
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -209,11 +212,15 @@ export class DoubleVmWrapper implements SandboxAdapter {
         // Use memory limit as serialization limit (or a reasonable cap)
         // This prevents the serialization size from exceeding what we'd allow in memory
         const maxSerializedBytes = Math.min(config.memoryLimit, 50 * 1024 * 1024); // Cap at 50MB
-        const sizeCheck = checkSerializedSize(value, maxSerializedBytes, { mapsAsEntries: true });
+        const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
+          mapsAsEntries: true,
+          onFailedRead: read.failed,
+        });
 
         if (!sizeCheck.ok) {
           // Measuring reads the result too: a getter that was refused then is what the run fails with
           const refusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
+          if (!refusal) read.throwRefusal();
           return {
             success: false,
             error: refusal
@@ -236,6 +243,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         allowDates: true,
         allowErrors: true,
         mapsAsEntries: true,
+        onFailedRead: read.failed,
       });
 
       const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
@@ -247,6 +255,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
           stats,
         };
       }
+      read.throwRefusal();
 
       return {
         success: true,
@@ -314,6 +323,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
         },
         stats,
       };
+    } finally {
+      // The execution is over, whichever way, and the result is read: nothing the script left behind runs on from here
+      endOfRealm?.();
     }
   }
 
@@ -330,7 +342,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     executionContext: ExecutionContext,
     memoryTracker: MemoryTracker | undefined,
     reportViolation: (type: string) => void,
-    receiveRealmAccounting: (accounting: unknown, payNoted: () => void) => void,
+    receiveRealmAccounting: (accounting: unknown, payNoted: () => void, end: () => void) => void,
   ): vm.Context {
     const { stats, config } = executionContext;
 

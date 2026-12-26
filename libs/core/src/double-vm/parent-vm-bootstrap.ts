@@ -4356,7 +4356,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
-  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted);
+  if (hostReceiveRealmAccounting !== null) {
+    hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted, __ag_deadlineChecks.end);
+  }
   __ag_deadlineChecks.payTo(__ag_realmAccounting.hand);
 
   noteListIterators(new vm.Script('[]').runInContext(innerContext));
@@ -4989,6 +4991,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // built-ins up at call time; none of them can be replaced any more.
   __ag_lockdownParentRealm();
 
+  // The last thing before the script: what the set-up keeps in collections of this realm is not the script's
+  __ag_realmAccounting.countCollections();
+
   // Note: codeGeneration is set in createContext(), not runInContext()
   var result;
   try {
@@ -5001,7 +5006,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     result = await started;
   } finally {
     // The execution is over, whichever way: nothing the script left behind runs on from here
-    try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
+    // (Where the host can end the realm it does, once it has read the result: that runs the script's getters)
+    if (hostReceiveRealmAccounting === null) try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
   }
 
   return result;

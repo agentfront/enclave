@@ -76,7 +76,7 @@
  * `BigInt.asUintN`.
  *
  * A copy, the arguments of a call, parsed JSON, objects and functions are not charged to the limit (the entries of a
- * Set or Map are, see ./realm-safe-globals). They are added to a second total by `hand`, which may reach a multiple of
+ * Set or Map are: see ./realm-safe-globals, and `countCollections` for the engine's own). They are added to a second total by `hand`, which may reach a multiple of
  * the limit (see ./handed-over). With no limit (0) none of the rules applies, the fourth included.
  * The limit is an estimate, not the engine's: where the host must survive whatever a script
  * allocates, the script belongs in a worker or a process of its own.
@@ -87,7 +87,7 @@
 import { REALM_TICK_FN } from './deadline-guard';
 import { booleanLiteral, numericLiteral } from './enclave-options';
 import { handedOverLimit, MANY_MEMBERS, PRICES } from './handed-over';
-import { MAX_BIGINT_BITS } from './memory-tracker';
+import { COLLECTION_ENTRY_BYTES, MAX_BIGINT_BITS } from './memory-tracker';
 
 /** Bytes an array element is counted as. */
 export const ARRAY_ELEMENT_BYTES = 8;
@@ -203,6 +203,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   var SetCtor = Set;
   var setProto = SetCtor.prototype;
   var mapProto = Map.prototype;
+  var weakSetProto = WeakSet.prototype;
+  var weakMapProto = WeakMap.prototype;
   var setHas = setProto.has;
   var setAdd = setProto.add;
   var setValues = setProto.values;
@@ -237,6 +239,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   // affordable, and what is pending is at most this much.
   var BATCH = 4096;
   var pending = 0;
+  // What an entry of a Set or a Map is charged, a group of a grouping too
+  var ENTRY = ${COLLECTION_ENTRY_BYTES};
   // How often the tracker has refused an allocation in this run, as the host reports it
   var refusals = 0;
 
@@ -2413,15 +2417,19 @@ export const REALM_ACCOUNTING_SOURCE = `
         return result;
       };
     });
+    var mapSize = getOwnPropertyDescriptor(mapProto, 'size').get;
     function grouping(holder) {
       patch(holder, 'groupBy', function (original) {
         return function groupBy(items, callback) {
           var result = apply(original, this, [items, typeof callback !== 'function' ? callback : function (item, index) {
             hand(BYTES * 2);
+            charge(1);
             return callback(item, index);
           }]);
           if (holder === ObjectCtor) handNames(result);
-          hand((holder === ObjectCtor ? ownKeys(result).length : result.size * 2) * PRICE.list);
+          var groups = holder === ObjectCtor ? ownKeys(result).length : apply(mapSize, result, []);
+          hand((holder === ObjectCtor ? groups : groups * 2) * PRICE.list);
+          chargeBytes(groups * ENTRY);
           return result;
         };
       });
@@ -2430,15 +2438,40 @@ export const REALM_ACCOUNTING_SOURCE = `
     grouping(Map);
     var ofSets = ['union', 'intersection', 'difference', 'symmetricDifference'];
     var setSize = getOwnPropertyDescriptor(setProto, 'size').get;
-    for (var f = 0; f < ofSets.length; f++) {
-      patch(setProto, ofSets[f], function (original) {
-        return { method() {
-          var made = apply(original, this, arguments);
-          hand(PRICE.made + apply(setSize, made, []) * BYTES * 2);
+    var setIteratorProto = getPrototypeOf(apply(setValues, new SetCtor(), []));
+    var setNext = setIteratorProto.next;
+    // Whether a method of a set reads of \`other\` what the engine keeps for it: as many keys as its size says
+    function isPlainSet(other) {
+      try { apply(setSize, other, []); } catch (e) { return false; }
+      if (getPrototypeOf(other) !== setProto || !stepsAsBuilt(setIteratorProto, setNext)) return false;
+      var keys = getOwnPropertyDescriptor(setProto, 'keys');
+      return keys !== undefined && keys.value === setValues && getOwnPropertyDescriptor(other, 'keys') === undefined;
+    }
+    function countSets(name, addsKeys) {
+      patch(setProto, name, function (original) {
+        return { method(other) {
+          var set = this;
+          var counted = 0;
+          var given = arguments;
+          if (addsKeys && isObject(other) && !isPlainSet(other)) {
+            // One that only looks like a set has as many keys as its iterator yields: each new one is counted before it is added
+            var seen = new SetCtor();
+            given = [standInFor(other, function (key) {
+              if (apply(setHas, set, [key]) || apply(setHas, seen, [key])) return;
+              chargeBytes(ENTRY);
+              counted++;
+              apply(setAdd, seen, [key]);
+            })];
+          }
+          var made = apply(original, set, given);
+          var size = apply(setSize, made, []);
+          hand(PRICE.made + size * BYTES * 2);
+          if (size > counted) chargeBytes((size - counted) * ENTRY);
           return made;
         } }.method;
       });
     }
+    for (var f = 0; f < ofSets.length; f++) countSets(ofSets[f], f === 0 || f === 3);
   }
 
   // \`exec\` of a pattern is paid for where the script calls it by its name. With a function of its own in the
@@ -2933,6 +2966,36 @@ export const REALM_ACCOUNTING_SOURCE = `
     };
   }
 
+  /** What a method of a set is given for \`other\`: it reads the same when it reads it, and \`another\` is told each key */
+  function standInFor(other, another) {
+    return objectCreate(null, {
+      size: { get: function () { return other.size; } },
+      has: { get: function () {
+        var has = other.has;
+        return typeof has !== 'function' ? has : function (value) { return apply(has, other, [value]); };
+      } },
+      keys: { get: function () {
+        var keys = other.keys;
+        return typeof keys !== 'function' ? keys : function () { return countedSteps(apply(keys, other, []), another); };
+      } }
+    });
+  }
+
+  /** The engine's own collections: each entry that is not there yet is charged before it is added. */
+  function countEntries(proto, names) {
+    var has = proto.has;
+    for (var n = 0; n < names.length; n++) {
+      patch(proto, names[n], function (original) {
+        return { method(key) {
+          var there = false;
+          try { there = apply(has, this, [key]); } catch (e) { /* no such collection: the method says so */ }
+          if (!there) chargeBytes(ENTRY);
+          return apply(original, this, arguments);
+        } }.method;
+      });
+    }
+  }
+
   /** A set without keys, as far as a method of a set asks */
   var nothing = objectCreate(null, {
     size: { value: 0 },
@@ -3010,17 +3073,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         var other = given[0];
         if (!isObject(other)) return apply(method, undefined, [other]);
         var another = sizeOfSet(method, name === 'union', 'Set.' + name);
-        return apply(method, undefined, [objectCreate(null, {
-          size: { get: function () { return other.size; } },
-          has: { get: function () {
-            var has = other.has;
-            return typeof has !== 'function' ? has : function (value) { return apply(has, other, [value]); };
-          } },
-          keys: { get: function () {
-            var keys = other.keys;
-            return typeof keys !== 'function' ? keys : function () { return countedSteps(apply(keys, other, []), another); };
-          } }
-        })]);
+        return apply(method, undefined, [standInFor(other, another)]);
       });
     },
     // And Symbol.iterator of an iterator helper of another realm, \`helper\` as the script holds it
@@ -3062,6 +3115,15 @@ export const REALM_ACCOUNTING_SOURCE = `
         return iterate !== setValues && canMakePairs(iterator) ? countedSteps(iterator, function () {}) : iterator;
       } };
       return objectCreate(null, items);
+    },
+    // For a script that has the engine's own collections. (Those of the transform count their entries themselves,
+    // and take the engine's methods before this: see ./realm-safe-globals)
+    countCollections: function () {
+      if (!limited) return;
+      countEntries(setProto, ['add']);
+      countEntries(mapProto, ['set', 'getOrInsert', 'getOrInsertComputed']);
+      countEntries(weakSetProto, ['add']);
+      countEntries(weakMapProto, ['set', 'getOrInsert', 'getOrInsertComputed']);
     },
     argumentList: argumentList,
     checkEntries: checkEntries,
