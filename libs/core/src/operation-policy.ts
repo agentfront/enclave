@@ -132,9 +132,8 @@ export class OperationPolicy {
     const now = Date.now();
     this.resumeLive(now);
     const replayed = this.replay.match(name);
-    if (!replayed) {
-      this.replayResumeAtMs = undefined;
-      if (this.rateLimitExceeded(now)) throw this.refuse('RATE_LIMIT_EXCEEDED', name, this.rateLimitMessage);
+    if (!replayed && this.rateLimitExceeded(now)) {
+      throw this.refuse('RATE_LIMIT_EXCEEDED', name, this.rateLimitMessage);
     }
     if (typeof name !== 'string' || name.length === 0) throw new TypeError('Operation name must be a non-empty string');
     const { allowedOperationPattern: allowed, blockedOperationPatterns } = this.rules;
@@ -157,6 +156,14 @@ export class OperationPolicy {
         : { operationName: name, timestamp: now, argKeys: Object.keys(args) },
     );
     this.replay.pass(replayed);
+    if (!replayed) this.replayResumeAtMs = undefined;
+  }
+
+  /** What a detector is shown of the calls so far: while a replay lasts, the history itself keeps older ones too. */
+  private recentHistory(now: number): OperationHistory[] {
+    if (!this.replay.replaying) return this.history;
+    const first = this.history.findIndex((entry) => now - entry.timestamp <= 60_000);
+    return first < 0 ? [] : this.history.slice(first);
   }
 
   private checkSequence(name: string, args: Record<string, unknown>, now: number): void {
@@ -174,10 +181,11 @@ export class OperationPolicy {
         );
       }
     }
+    const shownHistory = this.recentHistory(now);
     for (const pattern of this.rules.detectors) {
       let detected: boolean;
       try {
-        detected = pattern.detect(name, args, this.history);
+        detected = pattern.detect(name, args, shownHistory);
       } catch {
         // A detector that throws refuses the call
         throw this.refuse(

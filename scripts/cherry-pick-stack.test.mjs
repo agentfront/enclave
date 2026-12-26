@@ -421,6 +421,15 @@ describe("the single-PR job's cherry-pick branch on origin", () => {
     assert.deepEqual(decideExistingBranch({ sha, pullRequests: open, committers: [] }), keep);
   });
 
+  test('leave a branch an open PR is based on alone, whatever became of its own PR', () => {
+    const basedOnBranch = [{ url, state: 'OPEN', headRefOid: 'its own' }];
+    const keep = { action: 'keep', reason: 'base-of-pull-request', pullRequest: url };
+    const merged = [{ url: `${url}1`, state: 'MERGED', headRefOid: sha }];
+    assert.deepEqual(decideExistingBranch({ sha, basedOnBranch, committers: [] }), keep);
+    assert.deepEqual(decideExistingBranch({ sha, basedOnBranch, committers: [WORKFLOW_COMMITTER] }), keep);
+    assert.deepEqual(decideExistingBranch({ sha, basedOnBranch, pullRequests: merged, committers: [other] }), keep);
+  });
+
   test('start over on a branch with no open PR whose commits nothing needs', () => {
     assert.deepEqual(decideExistingBranch({ sha, committers: [] }), { action: 'replace', reason: 'on-base' });
     assert.deepEqual(
@@ -466,6 +475,16 @@ describe("the single-PR job's cherry-pick branch on origin", () => {
       ].join('\n'),
     );
     assert.equal(
+      renderBranchLeftAlone({ action: 'keep', reason: 'base-of-pull-request', pullRequest: url }, context),
+      [
+        '## Cherry-pick branch left as it is',
+        '',
+        `${url} is open against \`fix/x-cherry-pick-main\`, and deleting that branch would close it, so this run left the branch alone: it did not cherry-pick #188, push, or open an issue.`,
+        '',
+        'If `main` still needs #188, merge or close that PR first, or give it another base, then re-run the **Cherry-pick to main** run of #188.',
+      ].join('\n'),
+    );
+    assert.equal(
       renderBranchLeftAlone({ action: 'leave' }, context),
       [
         '## Cherry-pick branch left as it is',
@@ -506,14 +525,18 @@ describe("the single-PR job's cherry-pick branch on origin", () => {
       return git(repo, 'rev-parse', 'HEAD');
     }
 
-    function branch(pullRequests = []) {
+    function branch(pullRequests = [], basedOnBranch = []) {
       const res = spawnSync(process.execPath, [scriptPath, 'branch', '188', 'fix/x-cherry-pick-main', 'main'], {
         cwd: repo,
         encoding: 'utf8',
         env: {
           ...process.env,
           PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-          FAKE_PRS: JSON.stringify(pullRequests),
+          FAKE_BRANCH: 'fix/x-cherry-pick-main',
+          // GitHub answers with one page, the newest first
+          FAKE_PRS: JSON.stringify(pullRequests.slice(0, 100)),
+          FAKE_OPEN_PRS: JSON.stringify(pullRequests.filter(({ state }) => state === 'OPEN')),
+          FAKE_BASED_PRS: JSON.stringify(basedOnBranch),
         },
       });
       assert.equal(res.status, 0, res.stderr);
@@ -529,9 +552,20 @@ describe("the single-PR job's cherry-pick branch on origin", () => {
       git(scratch, 'clone', '-q', origin, repo);
       commitAs('test@example.com', 'start');
       git(repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
-      // A stand-in for gh: `gh pr list` prints the PRs the test gives it.
+      // A stand-in for gh: `gh pr list` prints the PRs the test gives it, those from the branch (all of them or the
+      // open ones) or those onto it.
       await fs.mkdir(bin);
-      await fs.writeFile(path.join(bin, 'gh'), '#!/bin/sh\nprintf "%s" "$FAKE_PRS"\n', { mode: 0o755 });
+      const answers = [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  "pr list --head $FAKE_BRANCH --state all "*) printf "%s" "$FAKE_PRS" ;;',
+        '  "pr list --head $FAKE_BRANCH --state open "*) printf "%s" "$FAKE_OPEN_PRS" ;;',
+        '  "pr list --base $FAKE_BRANCH --state open "*) printf "%s" "$FAKE_BASED_PRS" ;;',
+        '  *) echo "unexpected: gh $*" >&2; exit 1 ;;',
+        'esac',
+        '',
+      ];
+      await fs.writeFile(path.join(bin, 'gh'), answers.join('\n'), { mode: 0o755 });
     });
 
     after(async () => {
@@ -556,6 +590,31 @@ describe("the single-PR job's cherry-pick branch on origin", () => {
         /^## Cherry-pick PR already open\n\nhttps:\/\/github\.com\/agentfront\/enclave\/pull\/200 already uses/,
       );
       assert.equal(branch().action, 'leave');
+    });
+
+    test('keep a branch whose open PR is older than a page of its closed ones', () => {
+      git(repo, 'checkout', '-q', '-B', 'leftover', 'origin/main');
+      const sha = commitAs(WORKFLOW_COMMITTER, 'picked by the workflow');
+      git(repo, 'push', '-q', '-f', 'origin', 'HEAD:refs/heads/fix/x-cherry-pick-main');
+      const closed = Array.from({ length: 100 }, (_, i) => ({
+        url: `closed ${i}`,
+        state: 'CLOSED',
+        headRefOid: 'old',
+      }));
+      const url = 'https://github.com/agentfront/enclave/pull/200';
+      const out = branch([...closed, { url, state: 'OPEN', headRefOid: sha }]);
+      assert.deepEqual([out.action, out.reason, out.pullRequest], ['keep', 'open-pull-request', url]);
+    });
+
+    test('keep the branch an open PR is based on, and print the comment naming that PR', () => {
+      const url = 'https://github.com/agentfront/enclave/pull/200';
+      const out = branch([], [{ url, state: 'OPEN', headRefOid: 'its own' }]);
+      assert.deepEqual([out.action, out.reason, out.pullRequest], ['keep', 'base-of-pull-request', url]);
+      assert.ok(
+        out.comment.startsWith(
+          `## Cherry-pick branch left as it is\n\n${url} is open against \`fix/x-cherry-pick-main\``,
+        ),
+      );
     });
 
     test("replace the workflow's own leftover with no PR, naming the head to delete", () => {

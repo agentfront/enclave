@@ -15,6 +15,19 @@ const RUNTIMES: Array<[string, (options: CreateEnclaveOptions) => Runner]> = [
   ['PortableEnclave', (options) => new PortableEnclave(options)],
 ];
 
+const MORE_RUNTIMES: Array<[string, (options: CreateEnclaveOptions) => Runner]> = [
+  [
+    'double VM with the direct bridge',
+    ({ toolBridge, ...options }) =>
+      new Enclave({ ...options, toolBridge: { ...toolBridge, mode: 'direct', acknowledgeInsecureDirect: true } }),
+  ],
+  [
+    'worker pool',
+    (options) =>
+      new Enclave({ ...options, adapter: 'worker_threads', workerPoolConfig: { minWorkers: 1, maxWorkers: 1 } }),
+  ],
+];
+
 const answer: ToolHandler = async (toolName) => toolName;
 
 function replayOf(toolNames: string[], gapMs: number): ReplayedCall[] {
@@ -153,28 +166,6 @@ describe.each(RUNTIMES)('replayed calls on the %s', (_name, create) => {
     }
   });
 
-  it('leaves the replay where it was when a request is refused for its size before it reaches the host', async () => {
-    const code = `
-      let refused = '';
-      await callTool('users.list', {});
-      try {
-        await callTool('audit.note', { pad: 'x'.repeat(990) });
-      } catch (error) {
-        refused = error.message;
-      }
-      await callTool('audit.note', {});
-      await callTool('users.delete', {});
-      return refused;
-    `;
-    const replayedCalls = [
-      { callIndex: 0, toolName: 'users.list', elapsedMs: 0 },
-      { callIndex: 1, toolName: 'audit.note', elapsedMs: 1000 },
-      { callIndex: 2, toolName: 'users.delete', elapsedMs: 60_000 },
-    ];
-    const result = await runOnce(code, replayedCalls, { toolBridge: { maxPayloadBytes: 1024 } });
-    expect(result.value).toMatch(/exceeds maximum size/);
-  });
-
   it.each<[string, unknown]>([
     ['not a list', { callIndex: 0, toolName: 'a', elapsedMs: 0 }],
     ['an entry that is not an object', [null]],
@@ -212,6 +203,65 @@ describe.each(RUNTIMES)('replayed calls on the %s', (_name, create) => {
     } finally {
       enclave.dispose();
     }
+  });
+});
+
+// The arguments are within a limit of 1024 bytes, the request with the name of the tool is not
+const OVER_THE_LIMIT = "{ pad: 'x'.repeat(990) }";
+const LIMIT_1024: CreateEnclaveOptions = { toolBridge: { maxPayloadBytes: 1024 } };
+
+describe.each([...RUNTIMES, ...MORE_RUNTIMES])('a call that is refused during a replay on the %s', (_name, create) => {
+  async function replayAround(call: string, options: CreateEnclaveOptions): Promise<ExecutionResult> {
+    const enclave = create({ toolHandler: answer, ...options });
+    const code = `
+      let outcome = 'passed';
+      await callTool('users.list', {});
+      try {
+        await ${call};
+      } catch (error) {
+        outcome = error.message;
+      }
+      await callTool('audit.note', {});
+      await callTool('users.delete', {});
+      return outcome;
+    `;
+    const replayedCalls = [
+      { callIndex: 0, toolName: 'users.list', elapsedMs: 0 },
+      { callIndex: 1, toolName: 'audit.note', elapsedMs: 1000 },
+      { callIndex: 2, toolName: 'users.delete', elapsedMs: 60_000 },
+    ];
+    try {
+      return await enclave.run(code, undefined, { replayedCalls });
+    } finally {
+      enclave.dispose();
+    }
+  }
+
+  it.each<[string, string, CreateEnclaveOptions, RegExp]>([
+    [
+      'the next listed call, for its size',
+      `callTool('audit.note', ${OVER_THE_LIMIT})`,
+      LIMIT_1024,
+      /exceeds maximum size/,
+    ],
+    ['another tool, for its size', `callTool('audit.other', ${OVER_THE_LIMIT})`, LIMIT_1024, /exceeds maximum size/],
+    [
+      'another tool, for its name',
+      "callTool('admin.reset', {})",
+      { doubleVm: { parentValidation: { blockedOperationPatterns: [/^admin\./] } } },
+      /matches blocked pattern/,
+    ],
+    [
+      'another tool, for the rate',
+      "callTool('audit.other', {})",
+      { doubleVm: { parentValidation: { maxOperationsPerSecond: 1 } } },
+      /rate limit exceeded/,
+    ],
+    ['another tool, by a detector', "callTool('users.remove', {})", {}, /DELETE_AFTER_ACCESS/],
+  ])('leaves the replay where it was: %s', async (_case, call, options, refusal) => {
+    const result = await replayAround(call, options);
+    expect(result.error).toBeUndefined();
+    expect(result.value).toMatch(refusal);
   });
 });
 

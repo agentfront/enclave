@@ -11,16 +11,17 @@
  * Design notes:
  * - Applied AFTER validation, so it neither masks the static rules nor trips `no-user-functions`
  *   / reserved-prefix on its injected helper.
- * - The helper is injected at PROGRAM scope (before `__ag_main`), so its `String` reference and
- *   the intrinsic it captures resolve outside any user scope. It is a constant, so user code
- *   cannot reassign it. Its `__ag_` name is reserved: whoever applies the transform refuses a
+ * - The helper is injected at PROGRAM scope (before `__ag_main`), so its `String` and `Symbol`
+ *   references resolve outside any user scope. The helper is a constant, so user code cannot
+ *   reassign it. Its `__ag_` name is reserved: whoever applies the transform refuses a
  *   program that declares it (`ReservedPrefixRule`, or `@enclave-vm/core` with every preset).
  * - The guard returns the ALREADY-COERCED string, so the subsequent property read cannot
  *   re-coerce a crafted `toString`/`Symbol.toPrimitive` to a different (dangerous) value (TOCTOU).
  *   A number stays one, for an index of a list needs no text, unless a refused name is the text of a number.
  * - The blocked-key set and throw-vs-undefined behaviour MIRROR the runtime membrane for the
- *   active security level (constructor only when `blockConstructor`, undefined instead of throw
- *   when `throwOnBlocked` is false), so the guard never contradicts the configured policy.
+ *   active security level (constructor only when `blockConstructor`). When `throwOnBlocked` is false,
+ *   a refused read gives undefined and a refused write is a `TypeError`, as on an object behind the
+ *   membrane, so the guard never contradicts the configured policy.
  * - Before throwing, it reports through `__ag_reportViolation__` when present (STRICT/SECURE
  *   only), so a refused access is FAIL-CLOSED: the run fails afterwards even if sandbox code
  *   catches the thrown error, matching the existing code-generation defense.
@@ -41,6 +42,7 @@ import * as walk from 'acorn-walk';
 import type * as acorn from 'acorn';
 
 import { isAppendKeyName } from './concat.transform';
+import { insertAfterDirectives } from './runtime-bindings';
 
 /** Name of the injected runtime guard helper, with a reserved prefix (see the module text). */
 export const GUARD_KEY_FN = '__ag_guardKey';
@@ -52,13 +54,25 @@ const GUARD_COERCE_INTRINSIC = '__ag_guardCoerce';
 const GUARD_REPORT_INTRINSIC = '__ag_guardReport';
 
 /**
+ * Name of the captured function that makes the key of a refused read when the guard does not throw: a new symbol
+ * each time, so no object has a property under it. The read gives `undefined`, and a `delete` removes nothing.
+ */
+const GUARD_REFUSED_KEY = '__ag_guardRefused';
+
+/** The function a runtime provides for that where its programs have no `Symbol` */
+const RUNTIME_REFUSED_KEY = '__safe_refusedKey';
+
+/**
  * Options controlling the guard's blocked-key set and behaviour so it mirrors the runtime
  * membrane for the active security level.
  */
 export interface ComputedMemberGuardOptions {
   /** Property names to refuse (already resolved from the security level's proxy config). */
   blockedKeys: string[];
-  /** When true, refusing a key throws; when false, it yields `undefined` (mirrors the membrane). */
+  /**
+   * When true, refusing a key throws. When false, a read under it yields `undefined` and a write under it throws
+   * a `TypeError` (mirrors the membrane).
+   */
   throwOnBlocked: boolean;
 }
 
@@ -90,7 +104,8 @@ function buildGuardHelperSource(blockedKeys: string[], throwOnBlocked: boolean):
     ? `if (${GUARD_REPORT_INTRINSIC}) { try { ${GUARD_REPORT_INTRINSIC}('COMPUTED_PROPERTY_ACCESS'); } catch (__e) {} }
        throw new Error("Security violation: computed access to '" + __s + "' is blocked. " +
        "This property can be used for sandbox escape attacks.");`
-    : `return undefined;`;
+    : `if (__write) throw new TypeError("Cannot write the property '" + __s + "'");
+       return ${GUARD_REFUSED_KEY}('refused key');`;
   // `__ag_reportViolation__` exists only at STRICT/SECURE. Reporting through it makes a refused
   // access FAIL-CLOSED (the run fails even if user code catches the throw). `typeof` on an
   // undeclared global is safe (no ReferenceError), matching the code-generation detector.
@@ -98,10 +113,12 @@ function buildGuardHelperSource(blockedKeys: string[], throwOnBlocked: boolean):
   const handedOn = blockedKeys.some((key) => String(Number(key)) === key)
     ? `typeof __k === 'symbol'`
     : `typeof __k === 'symbol' || typeof __k === 'number'`;
+  const refusedKey = `const ${GUARD_REFUSED_KEY} = (typeof ${RUNTIME_REFUSED_KEY} === 'function') ? ${RUNTIME_REFUSED_KEY} : Symbol;`;
   return `
 const ${GUARD_COERCE_INTRINSIC} = String;
 const ${GUARD_REPORT_INTRINSIC} = (typeof __ag_reportViolation__ === 'function') ? __ag_reportViolation__ : null;
-const ${GUARD_KEY_FN} = (__k) => {
+${throwOnBlocked ? '' : refusedKey}
+const ${GUARD_KEY_FN} = (__k${throwOnBlocked ? '' : ', __write'}) => {
   if (${handedOn}) return __k;
   const __s = typeof __k === 'string' ? __k : ${GUARD_COERCE_INTRINSIC}(__k);
   if (${condition}) {
@@ -196,12 +213,12 @@ function keyArguments(ast: acorn.Node): KeyArguments {
   return found;
 }
 
-/** `key` as the guard returns it. */
-function guarded(key: any): any {
+/** `key` as the guard returns it. `write`: tell the guard that the member is written, not only read. */
+function guarded(key: any, write: boolean): any {
   return {
     type: 'CallExpression',
     callee: { type: 'Identifier', name: GUARD_KEY_FN },
-    arguments: [key],
+    arguments: write ? [key, { type: 'Literal', value: true, raw: 'true' }] : [key],
     optional: false,
   };
 }
@@ -236,31 +253,42 @@ export function guardComputedMemberKeys(
   }
 
   const members: any[] = [];
+  /** The members that are assigned to, also in a pattern, by `++` and `--` and as the target of a loop */
+  const written = new Set<any>();
   let appends = false;
-  walk.simple(ast as unknown as acorn.Node, {
-    MemberExpression: (node: any) => {
-      if (!node.computed || !node.property || node.__agGuarded) {
-        return;
-      }
-      // Literals (string/number) are statically analysable and already covered elsewhere.
-      if (node.property.type === 'Literal') {
-        return;
-      }
-      members.push(node);
-      if (node.property.type === 'Identifier' && isAppendKeyName(node.property.name)) appends = true;
-    },
-  });
+  walk.simple(
+    ast as unknown as acorn.Node,
+    {
+      MemberExpression: (node: any) => {
+        if (!node.computed || !node.property || node.__agGuarded) {
+          return;
+        }
+        // Literals (string/number) are statically analysable and already covered elsewhere.
+        if (node.property.type === 'Literal') {
+          return;
+        }
+        members.push(node);
+        if (node.property.type === 'Identifier' && isAppendKeyName(node.property.name)) appends = true;
+      },
+      MemberPattern: (node: any) => written.add(node),
+      UpdateExpression: (node: any) => written.add(node.argument),
+      ForInStatement: (node: any) => written.add(node.left),
+      ForOfStatement: (node: any) => written.add(node.left),
+    } as walk.SimpleVisitors<unknown>,
+  );
 
+  // A guard that throws treats a read and a write alike
+  const tellWrites = !options.throwOnBlocked;
   let guardedCount = 0;
   const once = appends ? keyArguments(ast) : undefined;
   for (const { call, index } of once?.calls ?? []) {
-    call.arguments[index] = guarded(call.arguments[index]);
+    call.arguments[index] = guarded(call.arguments[index], tellWrites);
     guardedCount++;
   }
   for (const node of members) {
     node.__agGuarded = true;
     if (once?.members.has(node)) continue;
-    node.property = guarded(node.property);
+    node.property = guarded(node.property, tellWrites && written.has(node));
     guardedCount++;
   }
 
@@ -272,9 +300,9 @@ export function guardComputedMemberKeys(
 }
 
 /**
- * Inject the guard helper statements at the top of the Program body, before any user statement
- * (and before the `__ag_main` wrapper), so the helper is defined before it is ever called and
- * resolves its intrinsics outside any user-shadowable scope.
+ * Inject the guard helper statements at the top of the Program body, after its directives and before
+ * any user statement (and before the `__ag_main` wrapper), so the helper is defined before it is ever
+ * called and resolves its intrinsics outside any user-shadowable scope.
  */
 function injectGuardHelper(
   ast: any,
@@ -286,5 +314,5 @@ function injectGuardHelper(
     return;
   }
   const helperProgram = parse(buildGuardHelperSource(blockedKeys, throwOnBlocked)) as any;
-  ast.body.unshift(...helperProgram.body);
+  insertAfterDirectives(ast.body, helperProgram.body);
 }

@@ -29,6 +29,7 @@ import {
   DeadlineError,
   Interpreter,
   MAX_JOIN_LENGTH,
+  REFUSED_KEY,
   StepLimitError,
   handsOutPairs,
   isBlockedKey,
@@ -43,7 +44,12 @@ import { isReferenceId } from '../sidecar/reference-config';
 import { ReferenceResolver } from '../sidecar/reference-resolver';
 import { sanitizeStackTrace } from '../stack-trace';
 import { describeThrown, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
-import { createHostToolBridge, encodeToolBridgeRequest, globalFunctionLimitMessage } from '../tool-bridge';
+import {
+  createHostToolBridge,
+  encodeToolBridgeRequest,
+  globalFunctionLimitMessage,
+  toolCallLimitMessage,
+} from '../tool-bridge';
 import { numberToolCalls } from '../tool-call-order';
 import { CLOCK_FAILED, RANDOM_FAILED } from '../realm-clock';
 import { stringifyWithin, utf8Length, utf8LengthWithin } from '../bounded-json';
@@ -509,6 +515,7 @@ export class InterpreterAdapter implements SandboxAdapter {
       // the interpreter does not measure it first (as it does for a built-in that might).
       __safe_forOf: takesArraysAsData(forOf),
       __safe_parallel: takesArraysAsData(parallel),
+      __safe_refusedKey: () => REFUSED_KEY,
       __maxIterations: maxIterations,
     };
 
@@ -681,11 +688,17 @@ export class InterpreterAdapter implements SandboxAdapter {
       context.toolHandler === undefined && typeof configured === 'function'
         ? (Object.create(context, { toolHandler: { value: numberToolCalls(configured) } }) as ExecutionContext)
         : context;
-    const bridge = createHostToolBridge(bridgeContext, { updateStats: true });
+    const bridge = createHostToolBridge(bridgeContext, { updateStats: false, limitChecked: true });
+    const { maxToolCalls } = context.config;
     const maxPayloadBytes = context.config.toolBridge?.maxPayloadBytes ?? DEFAULT_MAX_TOOL_PAYLOAD_BYTES;
 
     return async (toolName: unknown, args: unknown, options?: unknown): Promise<unknown> => {
       if (execution.over) throw executionOver();
+      // Counted where the script makes the call, like in the VM adapters: one that is refused below counts as well
+      if (++context.stats.toolCallCount > maxToolCalls) {
+        context.onRefusedCall?.({ code: 'MAX_TOOL_CALLS_EXCEEDED' });
+        throw sandboxError(toolCallLimitMessage(maxToolCalls), 'Error', 'MAX_TOOL_CALLS_EXCEEDED');
+      }
       // callTool options: only { throwOnError: false } changes behavior. Tool failures then
       // resolve to { success: false, error }; the enclave's own refusals still throw.
       let throwOnError = true;
