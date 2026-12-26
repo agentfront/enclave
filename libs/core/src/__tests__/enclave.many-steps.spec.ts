@@ -54,6 +54,16 @@ const PROGRAMS: Array<[string, string]> = [
      return out;`,
   ],
   [
+    'classes that are the default of a parameter of an async function',
+    `const from = { base: class {} }; const key = () => 'at'; const out = [];
+     const read = async (a = class extends from.base { static m() { return typeof a; } }) => { const kept = a; a = 5; return [kept.m(), kept.name]; };
+     const write = async (a = class extends from.base { static m() { a = 7; } }) => { a.m(); return a; };
+     const inside = async ({ [key()]: b = class extends from.base { m() { return typeof b; } } }, [c = class extends b { static own = () => c; }] = []) => { const kept = [b, c]; b = c = 5; return [new kept[1]().m(), kept[1].own(), kept.map((item) => item.name)]; };
+     const named = async (a = class Own extends from.base { static m() { return [Own.name, typeof a]; } }, b = class extends from.base { static name = 'mine'; }) => { const kept = a; a = 5; return [kept.m(), b.name]; };
+     const early = async (a = class extends from.base { static at = typeof a; }) => a; out.push(await read(), await write(), await inside({}), await named());
+     try { await early(); } catch (error) { out.push(error.name); } return out;`,
+  ],
+  [
     'a source that is read by a pattern with a rest element',
     `const log = []; const list = (name, items) => ({ [Object.getOwnPropertySymbols(Object.getPrototypeOf([])).find((s) => s.description === 'Symbol.iterator')]() { return { next() { log.push(name); return { done: items.length === 0, value: items.shift() }; }, return() { log.push(name + ' ends'); return {}; } }; } });
      const source = { get b() { log.push('b'); return list('list', [1, 2, 3]); }, get a() { log.push('a'); return { get c() { log.push('c'); return 4; }, d: 5 }; }, e: 6 };
@@ -366,6 +376,67 @@ describe('many steps', () => {
 
         expect(result.error?.message).toBeUndefined();
         expect(result.value).toEqual(await ofEngine(code));
+      }
+    });
+
+    it('formats and cuts texts with Intl as the engine does', async () => {
+      const code = `const error = (f) => { try { return f(); } catch (e) { return e.name; } }; const list = new Intl.ListFormat('en'); const number = new Intl.NumberFormat('en');
+        const day = new Intl.DateTimeFormat('en', { timeZone: 'UTC' }); const words = new Intl.Segmenter('en', { granularity: 'word' }); const log = [];
+        const items = { get [Symbol.iterator]() { log.push('items'); return function* () { try { yield 'a'; yield 5; } finally { log.push('closed'); } }; } };
+        return [list.format(['a', 'b', 'c']), list.format(new Set('xy')), list.format(), list.formatToParts(['a', 'b']), error(() => list.format(items)), log, error(() => list.format(5)),
+          number.format === number.format, [1, 2000.5].map(number.format), number.format(10n ** 20n), number.formatToParts(1234n), number.formatRange(1, 5000), number.format.name, number.format.length,
+          day.format(0), day.formatToParts(0), new Intl.RelativeTimeFormat('en').format(-1, 'day'), new Intl.PluralRules('en').select(1), ['b', 'a'].sort(new Intl.Collator('en').compare),
+          [...words.segment('one two')], words.segment({ toString: () => 'text' }).containing(1), words.segment('one').containing(5) === undefined, error(() => words.segment(Symbol('s'))),
+          Intl.getCanonicalLocales(['EN-us', 'de']), new Intl.DisplayNames('en', { type: 'region' }).of('US'), String(new Intl.Locale('en-US').maximize())];`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(await ofEngine(code));
+      }
+    });
+
+    it('answers a call that adds nothing to a collection as the engine does, however often it is made', async () => {
+      const code = `const error = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } }; const names = new Set();
+        const weak = new WeakSet(); const keyed = new WeakMap(); const { add } = Set.prototype; const { set } = Map.prototype;
+        const calls = [() => weak.add(1), () => keyed.set('a', 1), () => add.call({}, 1), () => set.call(new Set(), 1, 2)];
+        for (let i = 0; i < 20000; i++) { names.add(error(calls[i % 4])); }
+        weak.add(names); return [[...names], weak.has(names), weak.has(1), keyed.has('a')];`;
+
+      for (const memoryLimit of [64 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual([['TypeError'], true, false, false]);
+      }
+    });
+
+    it.each(['STRICT', 'SECURE', 'STANDARD', 'PERMISSIVE'] as const)(
+      'reads a member of a pattern under a key made at run time: %s',
+      async (securityLevel) => {
+        const options: CreateEnclaveOptions = { ...WIDE, realmGlobals: 'security-level', securityLevel };
+        const code = `const exec = ['ex', 'ec'].join(''); const maker = ['constr', 'uctor'].join(''); const p = /a(b)/g;
+          const Pattern = p[maker]; const made = new Pattern(12n, 'i'); const same = Pattern(made) === made; const { compile } = p;
+          return [p[exec]('xab')[1], p.lastIndex, String(made), same, made instanceof RegExp, String(compile.call(p, 'c')), compile.length];`;
+        for (const memoryLimit of [64 * 1024, 0]) {
+          const result = await run(`async function __ag_main() { ${code} }`, { ...options, memoryLimit });
+
+          expect(result.error?.message).toBeUndefined();
+          expect(result.value).toEqual(['b', 3, '/12/i', true, true, '/c/', 2]);
+        }
+      },
+    );
+
+    it('goes on with the built-ins a script holds after the script deleted their names', async () => {
+      const code = `const { parse } = JSON; const { from } = Array; const P = Promise; const key = ['ex', 'ec'].join('');
+        for (const name of ['JSON', 'Array', 'Promise', 'Reflect', 'Symbol', 'RegExp']) { try { delete globalThis[name]; } catch { /* it stays */ } }
+        return [parse('[1,[2]]', (k, v) => v), from({ length: 2 }, (x, i) => i), await P.all([1, 2]), /b/[key]('ab').index, [...'ab']];`;
+      for (const memoryLimit of [1024 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual([[1, [2]], [0, 1], [1, 2], 1, ['a', 'b']]);
       }
     });
 

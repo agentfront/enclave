@@ -48,7 +48,7 @@ import { JsonTooLargeError, stringifyWithin, textWithin, utf8LengthWithin } from
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
-import { THROWN_WITHOUT_MESSAGE } from '../thrown-value';
+import { ReadOfResult, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
   INNER_REALM_GUARD_SOURCE,
   INNER_REALM_SYMBOL_REGISTRY_SOURCE,
@@ -1645,6 +1645,8 @@ export class VmAdapter implements SandboxAdapter {
           executionContext.toolNamespaces,
         )) {
           for (const name of [binding.name, `__safe_${binding.name}`]) {
+            // (A function of the runtime keeps its name: the script reads the namespace under its plain one)
+            if (name !== binding.name && name in baseSandbox) continue;
             Object.defineProperty(baseSandbox, name, {
               value: binding.value,
               writable: false,
@@ -1751,6 +1753,9 @@ export class VmAdapter implements SandboxAdapter {
         filename: 'agentscript.js',
       });
 
+      // The last thing before the script: what the set-up keeps in collections of this realm is not the script's
+      (realmAccounting as RealmAccounting).countCollections();
+
       // Execute script with timeout
       // Note: codeGeneration is set in createContext(), not runInContext()
       const start = (): unknown => {
@@ -1772,6 +1777,7 @@ export class VmAdapter implements SandboxAdapter {
       const endRefusal = chargeAtEnd(memoryTracker, realmAccounting);
       // Reading the result runs the script's getters: a refusal during that read fails the run
       const refusalsBeforeRead = memoryTracker?.getRefusalCount() ?? 0;
+      const read = new ReadOfResult((config.memoryLimit ?? 0) > 0);
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1818,11 +1824,13 @@ export class VmAdapter implements SandboxAdapter {
         const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
           mapsAsEntries: true,
           unwrap: unwrapHostValue,
+          read: read.member,
         });
 
         if (!sizeCheck.ok) {
           // Measuring reads the result too: a getter that was refused then is what the run fails with
           const refusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
+          if (!refusal) read.throwRefusal();
           return {
             success: false,
             error: refusal
@@ -1854,6 +1862,7 @@ export class VmAdapter implements SandboxAdapter {
         // A value of the host that the script returns is read through its target.
         unwrap: unwrapHostValue,
         mapsAsEntries: true,
+        read: read.member,
       });
 
       const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
@@ -1865,6 +1874,7 @@ export class VmAdapter implements SandboxAdapter {
           stats,
         };
       }
+      read.throwRefusal();
 
       return {
         success: true,

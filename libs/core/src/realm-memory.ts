@@ -76,7 +76,7 @@
  * `BigInt.asUintN`.
  *
  * A copy, the arguments of a call, parsed JSON, objects and functions are not charged to the limit (the entries of a
- * Set or Map are, see ./realm-safe-globals). They are added to a second total by `hand`, which may reach a multiple of
+ * Set or Map are: see ./realm-safe-globals, and `countCollections` for the engine's own). They are added to a second total by `hand`, which may reach a multiple of
  * the limit (see ./handed-over). With no limit (0) none of the rules applies, the fourth included.
  * The limit is an estimate, not the engine's: where the host must survive whatever a script
  * allocates, the script belongs in a worker or a process of its own.
@@ -87,7 +87,7 @@
 import { REALM_TICK_FN } from './deadline-guard';
 import { booleanLiteral, numericLiteral } from './enclave-options';
 import { handedOverLimit, MANY_MEMBERS, PRICES } from './handed-over';
-import { MAX_BIGINT_BITS } from './memory-tracker';
+import { COLLECTION_ENTRY_BYTES, MAX_BIGINT_BITS } from './memory-tracker';
 
 /** Bytes an array element is counted as. */
 export const ARRAY_ELEMENT_BYTES = 8;
@@ -117,7 +117,7 @@ export const ARRAY_SET_FN = '__safe_set';
 export const ARRAY_SLOT_FN = '__safe_slot';
 
 /** Characters of a name, or of the text of an error, from which on it is counted: a short one is part of the price of what it is in. */
-const LONG_TEXT = 100;
+export const LONG_TEXT = 100;
 
 /** Source of a list of pairs: a name of the realm's global object and the function defined under it. */
 function helperTable(helpers: readonly (readonly [name: string, implementation: string])[]): string {
@@ -203,6 +203,10 @@ export const REALM_ACCOUNTING_SOURCE = `
   var SetCtor = Set;
   var setProto = SetCtor.prototype;
   var mapProto = Map.prototype;
+  var weakSetProto = WeakSet.prototype;
+  var weakMapProto = WeakMap.prototype;
+  var weakGet = weakMapProto.get;
+  var weakSet = weakMapProto.set;
   var setHas = setProto.has;
   var setAdd = setProto.add;
   var setValues = setProto.values;
@@ -237,6 +241,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   // affordable, and what is pending is at most this much.
   var BATCH = 4096;
   var pending = 0;
+  // What an entry of a Set or a Map is charged, a group of a grouping too
+  var ENTRY = ${COLLECTION_ENTRY_BYTES};
   // How often the tracker has refused an allocation in this run, as the host reports it
   var refusals = 0;
 
@@ -507,12 +513,12 @@ export const REALM_ACCOUNTING_SOURCE = `
     // Like the built-in, it has no prototype of its own to give
     ProxyStandIn.prototype = undefined;
     defineProperty(ProxyStandIn, 'revocable', {
-      value: function revocable(target, handler) {
+      value: { revocable(target, handler) {
         var pair = apply(makeRevocable, ProxyCtor, [target, handler]);
         apply(remember, scriptProxies, [pair.proxy]);
         proxyMade = true;
         return pair;
-      },
+      } }.revocable,
       writable: true,
       enumerable: false,
       configurable: true
@@ -717,7 +723,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   function countedItems(source, another, known) {
     var iterate = source === null || source === undefined ? undefined : source[iteratorSymbol];
     if (typeof iterate !== 'function') {
-      throw new TypeErrorCtor((isObject(source) ? typeof source : StringCtor(source)) + ' is not iterable');
+      throw new TypeErrorCtor((isObject(source) ? typeof source : StringCtor(asText(source))) + ' is not iterable');
     }
     var hasItsItems = iterate === arrayItems && ownArray(source) && stepsAsBuilt(arrayIteratorProto, arrayNext);
     if (hasItsItems) known(source.length);
@@ -2008,14 +2014,14 @@ export const REALM_ACCOUNTING_SOURCE = `
       }
     }
     patch(JSON, 'parse', function (original) {
-      return function parse(text, reviver) {
+      return { parse(text, reviver) {
         var source = toText(text);
         // (A slot takes two characters, itself and its comma)
         if (source.length * (BYTES / 2) > memoryLimit) checkListsIn(source);
         // (What a text makes is estimated by its length and by the lists and objects in it)
         hand(source.length * 3 + (occurrences(source, '[') + occurrences(source, '{')) * (PRICE.list + BYTES));
-        return apply(original, JSON, [source, reviver]);
-      };
+        return apply(original, this, [source, reviver]);
+      } }.parse;
     });
 
     // Promise.all and the functions like it keep something for every item of their source, which is one
@@ -2121,6 +2127,20 @@ export const REALM_ACCOUNTING_SOURCE = `
       } catch (e) {
         cannotInstall(Ctor.name);
       }
+      return standIn;
+    }
+    // The errors an AggregateError is given are copied into one list, held to the limit like that of \`Array.from\`. The
+    // engine reads their Symbol.iterator after the message, the options and \`prototype\`, each of which can be code of
+    // the script: what they are goes through is only known then, for a list and a text too. (\`another\`: see countedSteps)
+    function askedLate(items, another) {
+      if (items === null || items === undefined) return items;
+      var counted = {};
+      counted[iteratorSymbol] = { get: function () {
+        var iterate = items[iteratorSymbol];
+        if (typeof iterate !== 'function') throw new TypeErrorCtor(labelOf(items) + ' is not iterable (cannot read property Symbol(Symbol.iterator))');
+        return function () { return countedSteps(apply(iterate, items, []), another); };
+      } };
+      return objectCreate(null, counted);
     }
     // An error is paid for where it is made, whoever calls its constructor. (Its message can be the text of a BigInt)
     function measuredError(name) {
@@ -2131,21 +2151,8 @@ export const REALM_ACCOUNTING_SOURCE = `
         hand(PRICE.error);
         var list = [];
         for (var i = 0; i < given.length; i++) list[i] = i === message ? asText(given[i]) : given[i];
-        if (name === 'AggregateError' && list.length > 0) list[0] = errorsOf(list[0]);
+        if (name === 'AggregateError' && list.length > 0) list[0] = askedLate(list[0], oneList(name));
         return list;
-      };
-      // The errors an AggregateError is given are copied into one list, held to the limit like that of \`Array.from\`. The
-      // engine reads their Symbol.iterator after the message, the options and \`prototype\`, each of which can be code of
-      // the script: what they are goes through is only known then, for a list and a text too
-      var errorsOf = function (items) {
-        if (items === null || items === undefined) return items;
-        var counted = {};
-        counted[iteratorSymbol] = { get: function () {
-          var iterate = items[iteratorSymbol];
-          if (typeof iterate !== 'function') throw new TypeErrorCtor(labelOf(items) + ' is not iterable (cannot read property Symbol(Symbol.iterator))');
-          return function () { return countedSteps(apply(iterate, items, []), oneList(name)); };
-        } };
-        return objectCreate(null, counted);
       };
       // (That list is new, and counts toward the second total)
       var made = function (error) {
@@ -2155,10 +2162,20 @@ export const REALM_ACCOUNTING_SOURCE = `
       var traps = objectCreate(null);
       traps.apply = function (target, self, given) { return made(apply(target, self, ofError(given))); };
       traps.construct = function (target, given, newTarget) { return made(construct(target, ofError(given), newTarget)); };
-      standsFor(Ctor, traps, globalThis);
+      var standIn = standsFor(Ctor, traps, globalThis);
+      // (The others derive from the Error a script has)
+      if (getPrototypeOf(Ctor) === ErrorCtor) ObjectCtor.setPrototypeOf(Ctor, ErrorStandIn);
+      else if (Ctor === ErrorCtor) ErrorStandIn = standIn;
     }
+    var ErrorCtor = Error;
+    var ErrorStandIn = ErrorCtor;
     var errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'SuppressedError'];
     for (var x = 0; x < errors.length; x++) measuredError(errors[x]);
+    var ofWebAssembly = typeof WebAssembly === 'object' ? ObjectCtor.getOwnPropertyNames(WebAssembly) : [];
+    for (var y = 0; y < ofWebAssembly.length; y++) {
+      var member = WebAssembly[ofWebAssembly[y]];
+      if (typeof member === 'function' && getPrototypeOf(member) === ErrorCtor) ObjectCtor.setPrototypeOf(member, ErrorStandIn);
+    }
     measuredCalls(StringCtor, globalThis);
     if (BigIntCtor !== undefined) measuredCalls(BigIntCtor, globalThis);
     measuredCalls(Symbol, globalThis);
@@ -2220,13 +2237,15 @@ export const REALM_ACCOUNTING_SOURCE = `
     measureAnswers(iteratorProto, 'every find forEach reduce some');
     measureAnswers(JSON, 'isRawJSON parse rawJSON');
     patch(JSON, 'rawJSON', function (original) {
-      return function rawJSON() {
+      return { rawJSON() {
         var result = apply(original, this, arguments);
         handResult(result.rawJSON);
         return result;
-      };
+      } }.rawJSON;
     });
     measureAnswers(Date.prototype, 'valueOf');
+    // (One function under both names, too)
+    defineProperty(Date.prototype, 'toGMTString', { value: Date.prototype.toUTCString, writable: true, enumerable: false, configurable: true });
     if (BigIntCtor !== undefined) {
       measureAnswers(BigIntCtor, '');
       measureAnswers(BigIntCtor.prototype, 'valueOf');
@@ -2244,11 +2263,11 @@ export const REALM_ACCOUNTING_SOURCE = `
       });
       var matches = getPrototypeOf(apply(stringProto.matchAll, '', [new RegExp('', 'g')]));
       patch(matches, 'next', function (original) {
-        return function next() {
+        return { next() {
           var step = apply(original, this, []);
           if (isObject(step.value)) handMatch(step.value);
           return step;
-        };
+        } }.next;
       });
     }
     // (An object of a script has a long name for this only where the script can reach a symbol. Elsewhere it stays the
@@ -2396,6 +2415,131 @@ export const REALM_ACCOUNTING_SOURCE = `
       });
     }
 
+    // Languages: how long a text is, or a list of its parts, is up to what the script gives. A script reaches Intl where
+    // its globals keep their names, too. (Not measured: \`select\` and \`compare\`, whose answers were there before)
+    if (setConstructor && typeof Intl === 'object') measureLanguages();
+    function measureLanguages() {
+      // A part is an object of up to four members, one of them a new text
+      var PART = PRICE.object + 4 * PRICE.member + PRICE.text;
+      function handParts(result, label) {
+        if (!isArray(result)) return handResult(result, PRICE.other);
+        checkLength(result.length, label);
+        var bytes = 0;
+        for (var i = 0; i < result.length; i++) {
+          var part = isObject(result[i]);
+          var text = part ? result[i].value : result[i];
+          bytes += (part ? PART : PRICE.text) + (typeof text === 'string' ? text.length * 2 : 0);
+        }
+        hand(bytes);
+        return handResult(result);
+      }
+      function measureMethods(holder, of) {
+        ObjectCtor.getOwnPropertyNames(holder).forEach(function (name) {
+          var held = getOwnPropertyDescriptor(holder, name);
+          var label = of + '.' + name;
+          if (typeof held.get === 'function' && name === 'format') measureFormat(holder, held, label);
+          else if (typeof held.get === 'function' && name !== 'compare') measureMember(holder, name, held, label);
+          else if (typeof held.value === 'function' && held.value.prototype === undefined && name !== 'select' && name !== 'selectRange') {
+            patch(holder, name, function (original) {
+              return { method() { return handParts(apply(original, this, arguments), label); } }.method;
+            });
+          }
+        });
+      }
+      // A member of a Locale is a text or a list, made anew each time it is read
+      function measureMember(holder, name, held, label) {
+        var read = held.get;
+        held.get = getOwnPropertyDescriptor({ get [name]() { return handParts(apply(read, this, []), label); } }, name).get;
+        defineProperty(holder, name, held);
+      }
+      // For a number or a date \`format\` is read, and each formatter has one function of its own for it
+      function measureFormat(holder, held, label) {
+        var read = held.get;
+        var formats = new WeakMap();
+        held.get = getOwnPropertyDescriptor({ get format() {
+          var format = apply(read, this, []);
+          var own = apply(weakGet, formats, [format]);
+          if (own === undefined) {
+            own = { ''(value) { return handParts(apply(format, undefined, arguments), label); } }[''];
+            apply(weakSet, formats, [format, own]);
+          }
+          return own;
+        } }, 'format').get;
+        defineProperty(holder, 'format', held);
+      }
+      // The texts of a list are gone through once and checked as they come, and one text of them is charged like that of
+      // \`join\`. (Between two parts there is one more. What a language puts between two items has at most 7 characters, as
+      // far as ICU knows them; only before the last item and after it there can be a few more)
+      var BETWEEN = 8;
+      function measureList(name, slots) {
+        var label = 'ListFormat.' + name;
+        patch(Intl.ListFormat.prototype, name, function (original) {
+          return { method(list) {
+            var count = 0;
+            var characters = 0;
+            var result = apply(original, this, [askedLate(list, function (item) {
+              checkLength(++count * slots, label);
+              if (typeof item === 'string') checkText(characters += item.length + BETWEEN, label);
+            })]);
+            if (typeof result === 'string') chargeBytes(result.length * 2);
+            return result;
+          } }.method;
+        });
+      }
+      measureMethods(Intl, 'Intl');
+      ObjectCtor.getOwnPropertyNames(Intl).forEach(function (name) {
+        var Kind = Intl[name];
+        if (typeof Kind !== 'function' || Kind.prototype === undefined) return;
+        measureMethods(Kind, name);
+        if (name !== 'Segmenter') measureMethods(Kind.prototype, name);
+      });
+      if (typeof Intl.ListFormat === 'function') {
+        measureList('format', 1);
+        measureList('formatToParts', 2);
+      }
+      if (typeof Intl.Segmenter === 'function') measureSegments(Intl.Segmenter.prototype);
+      // Segments, and each iterator of them, hold a copy of the text outside of the engine's own memory
+      function measureSegments(segmenterProto) {
+        var lengths = new WeakMap();
+        var segmentsProto = getPrototypeOf(new Intl.Segmenter().segment(''));
+        var segmentsItems = segmentsProto[iteratorSymbol];
+        patch(segmenterProto, 'segment', function (original) {
+          return { segment(input) {
+            var text = input;
+            // (Any other value is made a text when the engine asks for it, once)
+            var segments = apply(original, this, [typeof input === 'string' ? input : objectCreate(null, {
+              toString: { value: function () { return text = toText(input); } }
+            })]);
+            apply(weakSet, lengths, [segments, text.length]);
+            hand(PRICE.other + text.length * 2);
+            return segments;
+          } }.segment;
+        });
+        function handSegment(segment) {
+          if (segment !== undefined) hand(PART + segment.segment.length * 2);
+        }
+        patch(segmentsProto, 'containing', function (original) {
+          return { containing() {
+            var segment = apply(original, this, arguments);
+            handSegment(segment);
+            return segment;
+          } }.containing;
+        });
+        patch(getPrototypeOf(apply(segmentsItems, new Intl.Segmenter().segment(''), [])), 'next', function (original) {
+          return { next() {
+            var step = apply(original, this, []);
+            handSegment(step.value);
+            return step;
+          } }.next;
+        });
+        defineProperty(segmentsProto, iteratorSymbol, { value: { [iteratorSymbol]() {
+          var iterator = apply(segmentsItems, this, []);
+          hand(PRICE.other + apply(weakGet, lengths, [this]) * 2);
+          return iterator;
+        } }[iteratorSymbol], writable: true, enumerable: false, configurable: true });
+      }
+    }
+
     // An object with a member for each pair, and the lists of a grouping. (A long name can be the text of a BigInt)
     function handNames(object) {
       var keys = ownKeys(object);
@@ -2406,67 +2550,126 @@ export const REALM_ACCOUNTING_SOURCE = `
       hand(bytes);
     }
     patch(ObjectCtor, 'fromEntries', function (original) {
-      return function fromEntries() {
+      return { fromEntries() {
         var result = apply(original, this, arguments);
         hand(PRICE.object);
         handNames(result);
         return result;
-      };
+      } }.fromEntries;
     });
+    var mapSize = getOwnPropertyDescriptor(mapProto, 'size').get;
     function grouping(holder) {
       patch(holder, 'groupBy', function (original) {
-        return function groupBy(items, callback) {
+        return { groupBy(items, callback) {
           var result = apply(original, this, [items, typeof callback !== 'function' ? callback : function (item, index) {
             hand(BYTES * 2);
+            charge(1);
             return callback(item, index);
           }]);
           if (holder === ObjectCtor) handNames(result);
-          hand((holder === ObjectCtor ? ownKeys(result).length : result.size * 2) * PRICE.list);
+          var groups = holder === ObjectCtor ? ownKeys(result).length : apply(mapSize, result, []);
+          hand((holder === ObjectCtor ? groups : groups * 2) * PRICE.list);
+          chargeBytes(groups * ENTRY);
           return result;
-        };
+        } }.groupBy;
       });
     }
     grouping(ObjectCtor);
     grouping(Map);
     var ofSets = ['union', 'intersection', 'difference', 'symmetricDifference'];
     var setSize = getOwnPropertyDescriptor(setProto, 'size').get;
-    for (var f = 0; f < ofSets.length; f++) {
-      patch(setProto, ofSets[f], function (original) {
-        return { method() {
-          var made = apply(original, this, arguments);
-          hand(PRICE.made + apply(setSize, made, []) * BYTES * 2);
+    var setIteratorProto = getPrototypeOf(apply(setValues, new SetCtor(), []));
+    var setNext = setIteratorProto.next;
+    // Whether a method of a set reads of \`other\` what the engine keeps for it: as many keys as its size says
+    function isPlainSet(other) {
+      try { apply(setSize, other, []); } catch (e) { return false; }
+      if (getPrototypeOf(other) !== setProto || !stepsAsBuilt(setIteratorProto, setNext)) return false;
+      var keys = getOwnPropertyDescriptor(setProto, 'keys');
+      return keys !== undefined && keys.value === setValues && getOwnPropertyDescriptor(other, 'keys') === undefined;
+    }
+    function countSets(name, addsKeys, copiesSet) {
+      patch(setProto, name, function (original) {
+        return { method(other) {
+          var set = this;
+          var counted = 0;
+          var given = arguments;
+          if (addsKeys && isObject(other) && !isPlainSet(other)) {
+            // One that only looks like a set has as many keys as its iterator yields: each new one is counted before it is added
+            var seen = new SetCtor();
+            given = [standInFor(other, function (key) {
+              if (apply(setHas, set, [key]) || apply(setHas, seen, [key])) return;
+              chargeBytes(ENTRY);
+              counted++;
+              apply(setAdd, seen, [key]);
+            })];
+          }
+          var made = apply(original, set, given);
+          var size = apply(setSize, made, []);
+          // (\`difference\` and \`symmetricDifference\` take keys out of a copy of the set, which keeps the room for them)
+          var room = copiesSet ? apply(setSize, set, []) : 0;
+          hand(PRICE.made + (room > size ? room : size) * BYTES * 2);
+          if (size > counted) chargeBytes((size - counted) * ENTRY);
           return made;
         } }.method;
       });
     }
+    for (var f = 0; f < ofSets.length; f++) countSets(ofSets[f], f === 0 || f === 3, f >= 2);
   }
 
   // \`exec\` of a pattern is paid for where the script calls it by its name. With a function of its own in the
   // place of the built-in every method that takes a pattern leaves the engine's fast path, so it gets one only
   // when a script reads it in another way (see ./handed-over.transform). The same goes for \`constructor\`,
-  // which makes the text of a pattern out of a BigInt.
-  var regExpProto = typeof RegExp === 'function' ? RegExp.prototype : undefined;
+  // which makes the text of a pattern out of a BigInt: with another one there, \`split\` leaves that path in every realm
+  // of the thread, the host's included.
+  // That is after the set-up, when STRICT and SECURE have no \`globalThis\` any more: all it needs is taken here.
+  var realm = globalThis;
+  var PatternCtor = typeof RegExp === 'function' ? RegExp : undefined;
+  var regExpProto = PatternCtor === undefined ? undefined : PatternCtor.prototype;
   var exec = regExpProto === undefined ? undefined : regExpProto.exec;
   var execMeasured = false;
-  function measureExec() {
-    if (!limited || exec === undefined) return;
-    var held = getOwnPropertyDescriptor(regExpProto, 'exec');
-    if (held === undefined || held.value !== exec) return;
-    patch(regExpProto, 'exec', function (original) {
-      return { exec(text) {
-        var result = apply(original, this, [text]);
-        return result === null ? result : handMatch(result);
-      } }.exec;
+  var PatternStandIn;
+  if (limited && PatternCtor !== undefined) {
+    if (ProxyCtor === undefined) cannotInstall('RegExp');
+    var ofPattern = objectCreate(null);
+    ofPattern.apply = function (target, self, given) {
+      var pattern = given[0];
+      // (Called without \`new\`, it answers with a pattern of its own as it is)
+      if (given[1] === undefined && isObject(pattern) && pattern[matchSymbol] && pattern.constructor === PatternStandIn) return pattern;
+      return apply(target, self, [asText(pattern), given[1]]);
+    };
+    ofPattern.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
+    PatternStandIn = new ProxyCtor(PatternCtor, ofPattern);
+    patch(regExpProto, 'compile', function (original) {
+      return { compile(pattern, flags) { return apply(original, this, [asText(pattern), flags]); } }.compile;
     });
-    execMeasured = true;
-    var traps = objectCreate(null);
-    traps.apply = function (target, self, given) { return apply(target, self, [asText(given[0]), given[1]]); };
-    traps.construct = function (target, given, newTarget) { return construct(target, [asText(given[0]), given[1]], newTarget); };
+  }
+  var patternsLeft = PatternStandIn !== undefined;
+  function measureExec() {
+    if (!patternsLeft) return;
+    // (Whole or not at all: where a step fails, it fails at the next read too)
     try {
-      defineProperty(regExpProto, 'constructor', { value: new ProxyCtor(regExpProto.constructor, traps), writable: true, enumerable: false, configurable: true });
+      constructsPatterns(regExpProto, 'constructor');
+      constructsPatterns(realm, 'RegExp');
     } catch (e) {
       cannotInstall('RegExp');
     }
+    var held = getOwnPropertyDescriptor(regExpProto, 'exec');
+    if (held !== undefined && held.value === exec) {
+      patch(regExpProto, 'exec', function (original) {
+        return { exec(text) {
+          var result = apply(original, this, [text]);
+          return result === null ? result : handMatch(result);
+        } }.exec;
+      });
+      execMeasured = true;
+    }
+    patternsLeft = false;
+  }
+  /** (What a script has put in that place stays) */
+  function constructsPatterns(holder, name) {
+    var held = getOwnPropertyDescriptor(holder, name);
+    if (held === undefined || held.value !== PatternCtor) return;
+    defineProperty(holder, name, { value: PatternStandIn, writable: true, enumerable: false, configurable: true });
   }
   /** A key that is only known at run time */
   function named(key) {
@@ -2645,7 +2848,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   var ITEMS = { list: true, rest: true, parts: [] };
   var shapes = objectCreate(null);
   function shapeFrom(text) {
-    text = StringCtor(text);
+    if (typeof text !== 'string') text = StringCtor(text);
     return shapes[text] || (shapes[text] = parseJson(text));
   }
   var standsForSource = new WeakMap();
@@ -2673,7 +2876,7 @@ export const REALM_ACCOUNTING_SOURCE = `
 
   function membersFor(source, shape) {
     if (shape.parts.length === 0 && !isScriptProxy(source)) {
-      handMembers(ownKeys(ObjectCtor(source)));
+      handMembers(ownKeys(isObject(source) ? source : ObjectCtor(source)));
       return source;
     }
     // The pattern reads one member for each of its parts, in their order. What it reads after them is collected
@@ -2766,7 +2969,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   }));
   function labelOf(value) {
     var type = typeof value;
-    return isObject(value) || type === 'symbol' || value === undefined ? type : value === null ? 'null' : type + ' ' + StringCtor(value);
+    // (The text of a BigInt is a new one, and the error can end in a promise)
+    return isObject(value) || type === 'symbol' || value === undefined ? type : value === null ? 'null' : type + ' ' + asText(value);
   }
 
   function restSource(source) {
@@ -2791,47 +2995,111 @@ export const REALM_ACCOUNTING_SOURCE = `
   }
 
   // For a parameter with such a pattern there is a rest parameter: see ./handed-over.transform. The list of that
-  // parameter answers to two names of the runtime: with itself, and with what the function that gave the name was
-  // told. It is new with each call and is no value of the script, so the script cannot answer in its place.
-  var itselfSymbol = Symbol('itself');
-  var givenSymbol = Symbol('given');
-  var toldShape = null;
+  // parameter has no name, and only a getter that is read from it sees it. Where a script can reach symbols it is the one
+  // every object has, \`__proto__\`, so that the script finds nothing of the runtime on its lists. It answers as ever, and
+  // notes the last list it was read from: the call that comes next in the program takes that list. Elsewhere it is one
+  // that no script can name or replace. What the parameters are given they read from an object of the runtime.
+  var objectProto = ObjectCtor.prototype;
+  // (A process can do without it: node --disable-proto=delete)
+  var builtProto = setConstructor ? getOwnPropertyDescriptor(objectProto, '__proto__') : undefined;
+  var noting = builtProto === undefined ? Symbol('itself') : '__proto__';
+  // (Nothing has a value under it, so that a pattern takes its default)
+  var noneSymbol = Symbol('none');
+  var emptyAnswer = ObjectCtor.freeze(objectCreate(null));
+  var notedList;
+  var protoGetter = getOwnPropertyDescriptor({ get __proto__() {
+    if (!isArray(this)) return builtProto === undefined ? emptyAnswer : apply(builtProto.get, this, []);
+    var answer = builtProto === undefined ? emptyAnswer : getPrototypeOf(this);
+    notedList = this;
+    return answer;
+  } }, '__proto__').get;
+  var toldShape;
   var toldValue;
+  // Whether what a list inherits from stays as it was found: it is frozen, or a name no script has is read
+  var settled = builtProto === undefined;
+  var hasOwnKey = ObjectCtor.hasOwn;
+  var isFrozen = ObjectCtor.isFrozen;
   if (limited) {
-    defineProperty(arrayProto, itselfSymbol, {
-      get: function () {
-        var shape = toldShape;
-        toldShape = null;
-        hand(PRICE.list + this.length * BYTES);
-        return shape === null ? this : given(this, shape);
-      },
+    defineProperty(builtProto === undefined ? arrayProto : objectProto, noting, {
+      get: protoGetter,
+      set: builtProto === undefined ? undefined : builtProto.set,
       enumerable: false,
-      configurable: false
+      configurable: builtProto !== undefined
     });
-    defineProperty(arrayProto, givenSymbol, {
-      get: function () {
-        var value = toldValue;
-        toldValue = undefined;
-        return value;
-      },
-      enumerable: false,
-      configurable: false
+    // (Looked for no further than here)
+    if (builtProto === undefined) defineProperty(arrayProto, noneSymbol, { value: undefined, writable: false, enumerable: false, configurable: false });
+    // (Its text is the engine's)
+    if (builtProto !== undefined) patch(Function.prototype, 'toString', function (original) {
+      var replacement = { toString() {
+        return apply(original, this === protoGetter ? builtProto.get : this === replacement ? original : this, []);
+      } }.toString;
+      return replacement;
     });
   }
-  /** The list of a rest element that has a pattern of its own */
+  function settle() {
+    // A script that could put something of its own in the way would get the list instead
+    if (hasOwnKey(arrayProto, noting) || getPrototypeOf(arrayProto) !== objectProto ||
+        getOwnPropertyDescriptor(objectProto, noting).get !== protoGetter) {
+      throw new TypeErrorCtor('A parameter that collects needs the built-in __proto__ of a list');
+    }
+    settled = isFrozen(arrayProto) && isFrozen(objectProto);
+  }
+  /** The name of that getter. Nothing of the script runs between this call, the read of it and the call of \`parts\` */
+  function noted() {
+    if (!settled) settle();
+    return noting;
+  }
+  /** The name nothing has */
+  function none() {
+    if (!settled) settle();
+    return noneSymbol;
+  }
+  /** What the parameters of a call are read from: the list, and what they are given */
+  function Parts(list) {
+    this.list = list;
+  }
+  Parts.prototype = ObjectCtor.freeze({
+    __proto__: null,
+    get value() {
+      var value = toldValue;
+      toldValue = undefined;
+      return value;
+    },
+    get shaped() {
+      return given(this.list, toldShape);
+    }
+  });
+  var withoutList = ObjectCtor.freeze(new Parts(undefined));
+  /** Without one. (A function, as each of these: the double VM gives no script an object that is fixed on its global) */
+  function values() {
+    return withoutList;
+  }
+  /** The name nothing has, for a list of that length that has no name: the engine keeps it as long as the call, which can wait */
+  function counted(length) {
+    hand(PRICE.list + length * BYTES);
+    return none();
+  }
+  /** With the list noted last */
+  function parts() {
+    var list = notedList;
+    notedList = undefined;
+    hand(PRICE.list + list.length * BYTES);
+    return new Parts(list);
+  }
+  /** The list of a rest element whose pattern collects, by the shape of that */
   function rested(text) {
     toldShape = shapeFrom(text);
-    return itselfSymbol;
+    return 'shaped';
   }
   /** A parameter, with the shape of its pattern */
   function parameter(value, text) {
     toldValue = text === undefined ? value : given(value, shapeFrom(text));
-    return givenSymbol;
+    return 'value';
   }
-  /** (A generator exists before its body runs, so its parameters pay for it) */
-  function started(bytes) {
-    hand(bytes);
-    return itselfSymbol;
+  /** (A generator exists before its body runs, so its parameters pay for it, and for the lists of arguments that long) */
+  function started(bytes, lists, length) {
+    hand(bytes + (lists > 0 ? lists * (PRICE.list + length * BYTES) : 0));
+    return 'length';
   }
   function argumentsOf(list) {
     hand(PRICE.list + list.length * BYTES);
@@ -2881,8 +3149,12 @@ export const REALM_ACCOUNTING_SOURCE = `
     ['__safe_membersOf', 'membersOf'],
     ['__safe_from', 'from'],
     ['__safe_source', 'sourceOf'],
+    ['__safe_noted', 'noted'],
+    ['__safe_none', 'none'],
+    ['__safe_parts', 'parts'],
+    ['__safe_values', 'values'],
+    ['__safe_counted', 'counted'],
     ['__safe_given', 'parameter'],
-    ['__safe_itself', 'itselfSymbol'],
     ['__safe_rested', 'rested'],
     ['__safe_started', 'started'],
     ['__safe_arguments', 'argumentsOf'],
@@ -2933,6 +3205,41 @@ export const REALM_ACCOUNTING_SOURCE = `
     };
   }
 
+  /** What a method of a set is given for \`other\`: it reads the same when it reads it, and \`another\` is told each key */
+  function standInFor(other, another) {
+    return objectCreate(null, {
+      size: { get: function () { return other.size; } },
+      has: { get: function () {
+        var has = other.has;
+        return typeof has !== 'function' ? has : function (value) { return apply(has, other, [value]); };
+      } },
+      keys: { get: function () {
+        var keys = other.keys;
+        return typeof keys !== 'function' ? keys : function () { return countedSteps(apply(keys, other, []), another); };
+      } }
+    });
+  }
+
+  /** The engine's own collections: each entry that is not there yet is charged before it is added. */
+  function countEntries(proto, names) {
+    var has = proto.has;
+    for (var n = 0; n < names.length; n++) {
+      patch(proto, names[n], function (original) {
+        return { method(key) {
+          var there = false;
+          try { there = apply(has, this, [key]); } catch (e) { /* no such collection: the method says so */ }
+          if (there) return apply(original, this, arguments);
+          chargeBytes(ENTRY);
+          try { return apply(original, this, arguments); } catch (e) {
+            // (No such collection, or a key that a weak one does not take: nothing was added)
+            pending -= ENTRY;
+            throw e;
+          }
+        } }.method;
+      });
+    }
+  }
+
   /** A set without keys, as far as a method of a set asks */
   var nothing = objectCreate(null, {
     size: { value: 0 },
@@ -2975,6 +3282,8 @@ export const REALM_ACCOUNTING_SOURCE = `
     noteRefusal: function (count) {
       refusals = count;
     },
+    // What a script is given for \`RegExp\`, where it is given one (undefined without a limit)
+    patterns: PatternStandIn,
     // For the membrane, which knows the lists of another realm. With a limit, \`onCopy\` answers for
     // a method that makes a longer list or a text: this realm's method of the name, on a copy of
     // \`list\`. \`fill\` puts the items into the copy, each as the script may hold it, when the method
@@ -3010,17 +3319,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         var other = given[0];
         if (!isObject(other)) return apply(method, undefined, [other]);
         var another = sizeOfSet(method, name === 'union', 'Set.' + name);
-        return apply(method, undefined, [objectCreate(null, {
-          size: { get: function () { return other.size; } },
-          has: { get: function () {
-            var has = other.has;
-            return typeof has !== 'function' ? has : function (value) { return apply(has, other, [value]); };
-          } },
-          keys: { get: function () {
-            var keys = other.keys;
-            return typeof keys !== 'function' ? keys : function () { return countedSteps(apply(keys, other, []), another); };
-          } }
-        })]);
+        return apply(method, undefined, [standInFor(other, another)]);
       });
     },
     // And Symbol.iterator of an iterator helper of another realm, \`helper\` as the script holds it
@@ -3062,6 +3361,19 @@ export const REALM_ACCOUNTING_SOURCE = `
         return iterate !== setValues && canMakePairs(iterator) ? countedSteps(iterator, function () {}) : iterator;
       } };
       return objectCreate(null, items);
+    },
+    // For a script that has the engine's own collections. (Those of the transform count their entries themselves,
+    // and take the engine's methods before this: see ./realm-safe-globals)
+    countCollections: function () {
+      if (!limited) return;
+      countEntries(setProto, ['add']);
+      countEntries(mapProto, ['set', 'getOrInsert', 'getOrInsertComputed']);
+      countEntries(weakSetProto, ['add']);
+      countEntries(weakMapProto, ['set', 'getOrInsert', 'getOrInsertComputed']);
+      // Where patterns do not run, their prototype is frozen by now (see ./realm-regex-backstop), and \`measureExec\` does
+      // nothing there. It is not called before the freeze either: another \`constructor\` on that prototype ends what V8
+      // assumes about patterns, for the whole thread, and \`split\` with a pattern is slower from then on, the host's too.
+      if (exec !== undefined && regExpProto.exec !== exec) patternsLeft = false;
     },
     argumentList: argumentList,
     checkEntries: checkEntries,

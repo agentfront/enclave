@@ -4356,7 +4356,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
-  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted);
+  if (hostReceiveRealmAccounting !== null) {
+    hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted, __ag_deadlineChecks.end);
+  }
   __ag_deadlineChecks.payTo(__ag_realmAccounting.hand);
 
   noteListIterators(new vm.Script('[]').runInContext(innerContext));
@@ -4620,6 +4622,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         configurable: false,
         enumerable: false
       });
+      // (A function of the runtime keeps its name: the script reads the namespace under its plain one)
+      if (__ag_getOwnPropertyDescriptor(innerContext, '__safe_' + toolNamespaceName)) continue;
       __ag_defineProperty(innerContext, '__safe_' + toolNamespaceName, {
         value: toolNamespace,
         writable: false,
@@ -4769,6 +4773,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var script = new vm.Script(getIntrinsicsCode);
     return script.runInContext(innerContext);
   })();
+  // The one that counts the text of a BigInt: the inner realm gets it under this name only once a script reads a member
+  // of a pattern by name, which is too late for the proxies below.
+  if (__ag_realmAccounting.patterns !== undefined) innerIntrinsics.RegExp = __ag_realmAccounting.patterns;
 
   // Object.assign is the inner realm's: where memory is accounted for, that one keeps an array
   // within what the limit holds (see ../realm-memory); this realm's own would write to an
@@ -4989,6 +4996,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // built-ins up at call time; none of them can be replaced any more.
   __ag_lockdownParentRealm();
 
+  // The last thing before the script: what the set-up keeps in collections of this realm is not the script's
+  __ag_realmAccounting.countCollections();
+
   // Note: codeGeneration is set in createContext(), not runInContext()
   var result;
   try {
@@ -5001,7 +5011,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     result = await started;
   } finally {
     // The execution is over, whichever way: nothing the script left behind runs on from here
-    try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
+    // (Where the host can end the realm it does, once it has read the result: that runs the script's getters)
+    if (hostReceiveRealmAccounting === null) try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
   }
 
   return result;

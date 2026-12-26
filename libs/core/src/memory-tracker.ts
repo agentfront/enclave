@@ -426,6 +426,10 @@ export class MemoryTracker {
 export interface RealmAccounting {
   chargePending: () => void;
   noteRefusal: (count: number) => void;
+  /** The realm's `RegExp` with the text of a BigInt counted, for the double VM; undefined without a memory limit */
+  patterns: unknown;
+  /** The realm's own `Set`, `Map`, `WeakSet` and `WeakMap` charge each new entry from here on: called right before the script */
+  countCollections: () => void;
   /** Refuses an item of a list, by how many there are with it, before it is added */
   anotherItem: (count: number) => void;
   /** The slots of the longest list the limit holds */
