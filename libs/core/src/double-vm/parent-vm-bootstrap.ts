@@ -3282,6 +3282,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return recent >= validationConfig.maxOperationsPerSecond;
   }
 
+  /** What a detector is shown of the calls so far: while a replay lasts, the history itself keeps older ones too. */
+  function recentOperations(now) {
+    if (nextReplayedCall >= replayedCalls.length) return operationHistory;
+    var first = 0;
+    while (first < operationHistory.length && now - operationHistory[first].timestamp > 60000) first++;
+    return first === 0 ? operationHistory : operationHistory.slice(first);
+  }
+
   var rateLimitMessage = 'Operation rate limit exceeded (' + validationConfig.maxOperationsPerSecond + ' operations/second)';
 
   function refuseToolCall(code, toolName, message, pattern) {
@@ -3390,11 +3398,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // Suspicious sequence detection. A detector that throws refuses the call, and the refusal
     // names it.
     if (validationConfig.blockSuspiciousSequences && !replayed) {
+      var shownHistory = recentOperations(Date.now());
       for (var j = 0; j < suspiciousPatterns.length; j++) {
         var pattern = suspiciousPatterns[j];
         var detected;
         try {
-          detected = !!pattern.detect(operationName, args, operationHistory);
+          detected = !!pattern.detect(operationName, args, shownHistory);
         } catch (e) {
           throw refuseToolCall('SUSPICIOUS_SEQUENCE', operationName, 'Suspicious pattern detector failed: ' + pattern.description + ' [' + pattern.id + ']', pattern.id);
         }
@@ -3411,13 +3420,25 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     replayResumeAtMs = null;
   }
 
-  function takeReplayedCall(toolName) {
+  function matchReplayedCall(toolName) {
     resumeLive(Date.now());
     var listed = replayedCalls[nextReplayedCall];
-    if (listed && listed.callIndex === passedToolCalls && listed.toolName === toolName) return listed;
+    return listed && listed.callIndex === passedToolCalls && listed.toolName === toolName ? listed : null;
+  }
+
+  /**
+   * Record a call that passed every check. A refused call gets no entry and leaves the replay where it is; the
+   * first live call that passes ends the replay.
+   */
+  function recordPassedCall(toolName, args, replayed) {
+    passedToolCalls++;
+    if (replayed) {
+      operationHistory.push(replayedEntry(replayed, args));
+      return;
+    }
     replayResumeAtMs = null;
     nextReplayedCall = replayedCalls.length;
-    return null;
+    operationHistory.push({ operationName: toolName, timestamp: Date.now(), argKeys: Object.keys(args) });
   }
 
   function replayedEntry(listed, args) {
@@ -3570,18 +3591,18 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * limit, operation-name and suspicious-sequence checks, invalid arguments) still throw.
    */
   function innerCallTool(toolName, args, options) {
-    var throwOnError = readThrowOnError(options);
-
     // Check if aborted
     if (hostAbortCheck()) {
       throw createSafeError('Execution aborted');
     }
 
-    // Increment count and check limit
+    // Count the call before anything is done with it, and check the limit: one that is refused below counts as well
     toolCallCount++;
     if (toolCallCount > ${maxToolCalls}) {
       throw refuseToolCall('MAX_TOOL_CALLS_EXCEEDED', toolName, 'Maximum tool call limit exceeded (${maxToolCalls}). This limit prevents runaway script execution.');
     }
+
+    var throwOnError = readThrowOnError(options);
 
     // Validate args
     if (typeof args !== 'object' || args === null || Array.isArray(args)) {
@@ -3602,17 +3623,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     }
 
     // Enhanced validation
-    var replayed = takeReplayedCall(toolName);
+    var replayed = matchReplayedCall(toolName);
     validateOperation(toolName, sanitizedArgs, replayed !== null);
-
-    // Record in history
-    if (!replayed) {
-      operationHistory.push({
-        operationName: toolName,
-        timestamp: Date.now(),
-        argKeys: Object.keys(sanitizedArgs)
-      });
-    }
 
     // Update host stats
     hostStats.toolCallCount = toolCallCount;
@@ -3629,8 +3641,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       throw createSafeError('Tool request exceeds maximum size (' + toolBridgeMaxPayloadBytes + ' bytes)');
     }
 
-    if (replayed) operationHistory.push(replayedEntry(replayed, sanitizedArgs));
-    passedToolCalls++;
+    recordPassedCall(toolName, sanitizedArgs, replayed);
 
     // Forward to host and wrap the Promise + result in secure proxies
     // This prevents access to Promise.constructor and result object constructors

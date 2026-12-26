@@ -370,6 +370,60 @@ describe('Concatenation Transform', () => {
         expect(read({ 7: 'seven' }, 7)).toBe('seven');
       });
 
+      it.each([
+        ['an assignment', 'o[k] = 1;'],
+        ['a compound assignment', 'o[k] ||= 1;'],
+        ['an update', 'o[k]++;'],
+        ['an array pattern', '[o[k]] = [1];'],
+        ['an object pattern with a default', '({ a: o[k] = 1 } = {});'],
+        ['a rest element', '[...o[k]] = [1];'],
+        ['the target of a for...of loop', 'for (o[k] of [1]) {}'],
+        ['the target of a for...in loop', 'for (o[k] in { a: 1 }) {}'],
+        ['a rewritten `+=`', '((object, __ag_key) => object[__ag_key] = object[__ag_key] + 1)(o, k);'],
+      ])('refuses a write under a refused key also where it does not throw for a read: %s', (_name, source) => {
+        const run = (key: string) => {
+          const o: Record<string, unknown> = {};
+          const ast = parseCode(source);
+          guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
+          let error: unknown;
+          try {
+            new Function('o', 'k', generate(ast))(o, key);
+          } catch (thrown) {
+            error = thrown;
+          }
+          return { keys: Object.keys(o), refused: error instanceof TypeError };
+        };
+        expect(run('constructor')).toEqual({ keys: [], refused: true });
+        expect(run('name')).toEqual({ keys: ['name'], refused: false });
+      });
+
+      it('gives undefined for a read under a refused key where it does not throw, also from a property named undefined', () => {
+        const ast = parseCode('const read = [o[k], typeof o[k], o?.[k], delete o[k], o[other[k] ?? "name"]];');
+        guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
+        const o = { undefined: 'its own', name: 'a name' };
+        const read = new Function('o', 'other', 'k', `${generate(ast)} return read;`)(o, {}, 'constructor');
+
+        expect(read).toEqual([undefined, 'undefined', undefined, true, 'a name']);
+        expect(o).toEqual({ undefined: 'its own', name: 'a name' });
+      });
+
+      it('keeps the directives of a program first, so a strict program stays strict', () => {
+        const source = `'use strict'; 'another directive'; o[k] = function () { return this === undefined; };`;
+        const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script' });
+        guardComputedMemberKeys(ast, parseCode);
+        const o: Record<string, () => boolean> = {};
+        new Function('o', 'k', generate(ast))(o, 'strict');
+
+        const { body } = ast as unknown as { body: Array<{ directive?: string }> };
+        expect(body.slice(0, 3).map(({ directive }) => directive)).toEqual([
+          'use strict',
+          'another directive',
+          undefined,
+        ]);
+        const { strict } = o;
+        expect(strict()).toBe(true);
+      });
+
       it('leaves other operators, and every `+=` where it is switched off', () => {
         expect(rewrite('n -= 1; pick().n *= 2;').transformedCount).toBe(0);
         expect(rewrite('pick().text += more;', { compoundAssignment: false })).toEqual({
