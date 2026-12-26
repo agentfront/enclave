@@ -428,6 +428,56 @@ describe('many steps', () => {
       },
     );
 
+    it('makes the text of a BigInt, and of an object that answers with one, as the engine does', async () => {
+      const code = `const asked = []; const big = 1234567890123456789012n;
+        const values = { big: () => big, text: () => ({ toString() { asked.push('toString'); return big; } }),
+          value: () => ({ toString: () => ({}), valueOf() { asked.push('valueOf'); return big; } }), own: () => ({ [Symbol.toPrimitive](hint) { asked.push(hint); return big; } }) };
+        const uses = {
+          parts: (v) => [''.slice.call(v, 1, 4), ''.substring.call(v, 18), ''.substr.call(v, -3, 2), ''.trim.call(v), ''.trimStart.call(v), ''.trimEnd.call(v), [0].map(''.trim, v)[0]],
+          lists: (v) => [''.split.call(v, '5', 2), ''.match.call(v, /9./g), [...''.matchAll.call(v, /1(.)/g)].map((m) => m[1] + m.input.length)],
+          keys: (v) => { const o = { [v]: 1 }; o[v] += 1; Reflect.set(o, v, o[big] + 1); return Object.entries(o); },
+          errors: (v) => [new Error(v).message, new (class Own extends TypeError {})(v).message, new AggregateError([], v).message, Symbol(v).description, Symbol.keyFor(Symbol.for(v))],
+          patterns: (v) => [new RegExp(v).source, RegExp(v, 'g').flags, /x/.compile(v).source, /5(.)/.exec(v).input, /1/g[Symbol.replace](v, '-'), /5/[Symbol.split](v).length],
+          functions: (v) => { const got = []; const own = /5/; own.exec = (t) => { got.push(typeof t + t.length); return null; };
+            const parts = [''.replace.call(v, /5./, (...a) => a.join()), String(big).replace(v, (m) => m.length), ''.replaceAll.call(v, '9', (m, at) => at)];
+            return [...parts, own.test(v), ''.search.call(v, own), ''.replace.call(v, own, ''), ''.search.call(v, /5/), ''.search.call(v, '9'), /9/.test(v), ...got]; },
+          texts: (v) => [String(new String(v)), 'axb'.replace('x', v), 'a'.concat(v).length, [1, 2].join(v).length],
+        };
+        const out = {}; for (const u in uses) for (const v in values) { asked.length = 0; out[u + ' ' + v] = [uses[u](values[v]()), asked.join()]; }
+        return out;`;
+      const [counted, free] = await Promise.all(
+        [1024 * 1024, 0].map((memoryLimit) => run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit })),
+      );
+
+      expect(counted.error?.message).toBeUndefined();
+      expect(counted.value).toEqual(free.value);
+      expect(counted.value).toMatchObject({
+        'parts own': [
+          ['234', '9012', '01', ...Array(4).fill('1234567890123456789012')],
+          Array(7).fill('string').join(),
+        ],
+        'keys big': [[['1234567890123456789012', 3]], ''],
+        'functions big': [
+          ['123456,4,12345678901234567890127890123456789012', '22', '12345678801234567818012', false, -1]
+            .concat(['1234567890123456789012', 4, 8, true] as never[])
+            .concat(Array(3).fill('string22')),
+          '',
+        ],
+        'errors text': [Array(5).fill('1234567890123456789012'), Array(5).fill('toString').join()],
+      });
+    });
+
+    it('writes a member under the symbol an object answers with', async () => {
+      const code = `const key = Symbol('key'); const o = {}; const at = { [Symbol.toPrimitive]: () => key };
+        o[at] = 1; o[at] += 1; return [o[key], Object.keys(o).length];`;
+      for (const memoryLimit of [1024 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual([2, 0]);
+      }
+    });
+
     it('goes on with the built-ins a script holds after the script deleted their names', async () => {
       const code = `const { parse } = JSON; const { from } = Array; const P = Promise; const key = ['ex', 'ec'].join('');
         for (const name of ['JSON', 'Array', 'Promise', 'Reflect', 'Symbol', 'RegExp']) { try { delete globalThis[name]; } catch { /* it stays */ } }

@@ -560,9 +560,8 @@ export const INNER_REALM_SYMBOL_REGISTRY_SOURCE = `
   var defineProperty = Object.defineProperty;
   var guardedFor = function (key) {
     if (typeof key === 'symbol') throw new RealmTypeError('Cannot convert a Symbol value to a string');
-    var name = typeof key === 'string' ? key : RealmString(key);
     // (The text of a BigInt is one the memory accounting has not seen, see ../realm-memory)
-    if (typeof key === 'bigint') __safe_asText(key);
+    var name = typeof key === 'string' ? key : RealmString(__safe_asText(key));
     if (apply(indexOf, name, ['nodejs.']) === 0) {
       throw new RealmTypeError('Symbol.for: keys in the "nodejs." namespace are not available in this sandbox');
     }

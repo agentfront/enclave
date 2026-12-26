@@ -1332,9 +1332,11 @@ export class Enclave {
 
   /** What the syntax of a script copies goes into the second memory total (see ./handed-over.transform). */
   private measureCopies(ast: acorn.Node): void {
-    // A BigInt is written in the script, or comes from the host: a custom global, a tool result that is no JSON
+    // A BigInt is written in the script, or comes from the host: a custom global, a tool result that is no JSON. Without
+    // the validation or the names of the transforms a script has more ways to one (`BigInt64Array`, `globalThis[name]`)
     const fromHost = Object.keys(this.config.globals ?? {}).length > 0 || this.config.toolBridge?.mode === 'direct';
-    measureHandedOver(ast, { bigInts: fromHost || namesBigInts(ast) });
+    const named = fromHost || namesBigInts(ast);
+    measureHandedOver(ast, { bigInts: named || !this.validateCode || !this.transformCode, named });
   }
 
   /**

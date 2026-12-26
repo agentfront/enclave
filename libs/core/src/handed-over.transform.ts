@@ -34,11 +34,13 @@
  *   it goes on then, with the error of that call, `try { __ag_caught(error); } catch (other) { error = other; }`.
  *   What a parameter of an async function evaluates is in an arrow function that does the same: `async (a = b.c) => a`
  *   becomes `async (a = (() => { try { return b.c; } catch … })()) => a`.
- * - The match `exec` of a pattern answers with is measured where it is called, `__ag_matched(pattern.exec(text))`. A
+ * - The match `exec` of a pattern answers with is measured where it is called, `__ag_matched(pattern.exec(text))`. (With
+ *   `bigInts` it is `pattern.exec(__ag_asked(text))`: a match keeps the text it was found in, which is new for a BigInt.) A
  *   program that has patterns and reads the method in another way has `__ag_measureExec()` at its start, and where a
  *   key is only known at run time `__ag_named(key)` looks at it.
  * - With `bigInts`, the result of an operator that can be a BigInt passes through `__ag_made`, and a computed name of a
- *   member, where the engine makes a text of a BigInt, through `__ag_asText`.
+ *   member, where the engine makes a text of a BigInt, through `__ag_asText`. (`named`: the program says that it has
+ *   them. Only then the `constructor` of patterns is measured, which slows down all of them.)
  *
  * Applied after the memory transforms and before the deadline checks, for the VM adapters only.
  *
@@ -69,6 +71,7 @@ const RUNTIME = {
   __ag_arguments: '__safe_arguments',
   __ag_caught: '__safe_caught',
   __ag_matched: '__safe_matched',
+  __ag_asked: '__safe_asked',
   __ag_made: '__safe_made',
   __ag_asText: '__safe_asText',
   __ag_named: '__safe_named',
@@ -220,7 +223,10 @@ function fitsBlock(body: any): boolean {
  * @param ast The program, changed in place
  * @param options.bigInts Whether a value of the program can be a BigInt
  */
-export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boolean }): void {
+export function measureHandedOver(
+  ast: acorn.Node,
+  { bigInts, named: namesThem = bigInts }: { bigInts: boolean; named?: boolean },
+): void {
   const program = ast as any;
   const used = new Set<RuntimeName>();
   const named = (name: RuntimeName): any => {
@@ -243,7 +249,7 @@ export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boole
     if (node.type === 'Identifier') {
       taken.add(node.name);
       // (A pattern made by `new RegExp` can have the text of a BigInt)
-      if (node.name === 'RegExp') reads ||= bigInts;
+      if (node.name === 'RegExp') reads ||= namesThem;
       patterns ||= node.name === 'RegExp';
       reads ||= node.name === 'Reflect';
     } else if (node.type === 'Literal') patterns ||= node.regex !== undefined;
@@ -438,7 +444,11 @@ export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boole
     const { callee } = node;
     if (!patterns || callee?.type !== 'MemberExpression' || callee.computed || callee.property.name !== 'exec') return;
     measuredCalls.add(callee);
+    const [text] = node.arguments;
+    const isList = text?.type === 'SpreadElement';
+    if (bigInts && text && !isList && !isNoBigInt(text)) node.arguments[0] = call('__ag_asked', text);
     passThrough('__ag_matched', place);
+    if (bigInts && isList) place.arguments.push(literal(1));
   };
 
   walk.ancestor(program, {
@@ -505,7 +515,7 @@ export function measureHandedOver(ast: acorn.Node, { bigInts }: { bigInts: boole
     }),
   } as walk.AncestorVisitors<unknown>);
 
-  const byName = bigInts ? EXEC_OR_CONSTRUCTOR : EXEC_BY_NAME;
+  const byName = namesThem ? EXEC_OR_CONSTRUCTOR : EXEC_BY_NAME;
   const keys: any[] = [];
   const key = (node: any): void => {
     const { computed, key: ofProperty, property = ofProperty } = node;
