@@ -1755,17 +1755,17 @@ export const REALM_ACCOUNTING_SOURCE = `
     }
     if (regExpMatch !== undefined) {
       patch(stringProto, 'match', function (previous) {
-        return function match(pattern) {
+        return { match(pattern) {
           if (this === null || this === undefined) return apply(previous, this, arguments);
           var matcher = hookOf(pattern, matchSymbol);
           // A pattern's own match method gets the receiver as it is
-          if (matcher !== undefined && matcher !== countedMatch) return apply(matcher, pattern, [this]);
+          if (matcher !== undefined && matcher !== countedMatch) return handResult(apply(matcher, pattern, [this]), PRICE.text);
           var text = textOf(this);
           // Without a pattern object the built-in makes one, which is not global
-          // (Its text: the built-in would read the symbol of a pattern a second time)
+          // (Its text: the built-in would read the symbol of a pattern a second time. The method of that pattern counts)
           if (matcher === undefined) return apply(previous, text, [pattern === undefined ? pattern : toText(pattern)]);
-          return matchesIn(text, pattern);
-        };
+          return handResult(matchesIn(text, pattern), PRICE.text);
+        } }.match;
       });
     }
     function matchesIn(text, pattern) {
@@ -2267,7 +2267,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     // characters), or what was there before; or they are measured where they are patched. A method a later
     // engine brings is measured.
     var pieces = objectCreate(null);
-    pieces.split = pieces.match = PRICE.text;
+    pieces.split = PRICE.text;
     pieces.entries = PRICE.pair - BYTES;
     // (The engine gives each object that becomes a prototype a layout of its own)
     pieces.create = PRICE.made;
@@ -2309,7 +2309,8 @@ export const REALM_ACCOUNTING_SOURCE = `
     measureAnswer(setProto, 'entries');
     measureAnswers(StringCtor, '');
     measureAnswers(stringProto, 'at charAt charCodeAt codePointAt endsWith includes indexOf isWellFormed lastIndexOf ' +
-      'localeCompare search slice startsWith substr substring toString trim trimEnd trimLeft trimRight trimStart valueOf');
+      'localeCompare match matchAll search slice startsWith substr substring toString trim trimEnd trimLeft trimRight ' +
+      'trimStart valueOf');
     // (A part of the text of a BigInt keeps that text, which is new)
     var ofParts = ['slice', 'substring', 'substr', 'trim', 'trimStart', 'trimEnd'];
     for (var q = 0; q < ofParts.length; q++) {
@@ -2358,8 +2359,8 @@ export const REALM_ACCOUNTING_SOURCE = `
           var matcher = hookOf(pattern, matchAllSymbol);
           if (matcher === undefined) return apply(original, textOf(this), [asText(pattern)]);
           // (A pattern's own method gets the receiver as it is)
-          if (matcher !== countedMatchAll) return apply(matcher, pattern, [this]);
-          return apply(regExpMatchAll, pattern, [textOf(this)]);
+          if (matcher !== countedMatchAll) return handResult(apply(matcher, pattern, [this]));
+          return handResult(apply(regExpMatchAll, pattern, [textOf(this)]));
         } }.matchAll;
       });
       countedMatchAll = countPattern(matchAllSymbol, function (original) {
@@ -2390,7 +2391,7 @@ export const REALM_ACCOUNTING_SOURCE = `
           return apply(searcher, pattern, [this]);
         } }.search;
       });
-      var matches = getPrototypeOf(apply(stringProto.matchAll, '', [new RegExp('', 'g')]));
+      var matches = getPrototypeOf(apply(regExpMatchAll, new RegExp('', 'g'), ['']));
       patch(matches, 'next', function (original) {
         return { next() {
           var step = apply(original, this, []);
@@ -2777,10 +2778,10 @@ export const REALM_ACCOUNTING_SOURCE = `
       return { compile(pattern, flags) { return withSource(apply(original, this, [sourceOfPattern(pattern), flags]), pattern); } }.compile;
     });
     // (An object that is no pattern can answer with the text of a BigInt, and not for its text alone: what was made of it
-    // is counted)
+    // is counted. Nothing was where \`RegExp\` answers with the object itself)
     function sourceOfPattern(given) { return isObject(given) ? given : asText(given); }
     function withSource(pattern, given) {
-      if (isObject(given) && !isPattern(given)) handResult(apply(regExpSource, pattern, []));
+      if (pattern !== given && isObject(given) && !isPattern(given)) handResult(apply(regExpSource, pattern, []));
       return pattern;
     }
     function isPattern(value) {

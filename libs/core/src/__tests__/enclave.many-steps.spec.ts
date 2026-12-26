@@ -484,6 +484,18 @@ describe('many steps', () => {
       expect(counted.value).toEqual(Array(4).fill([1, 1, 1]));
     });
 
+    it('makes a pattern of an object that says it is one, or answers with it, as the engine does', async () => {
+      const code = `const C = /x/.constructor; const key = ['constr', 'uctor'].join(''); const Pattern = /x/[key];
+        const like = { [Symbol.match]: true, constructor: C, source: 'a.', flags: 'i' };
+        return [Pattern(like) === like, String(Pattern(like, 'g')), String(new Pattern(like)), String(/x/.compile(/b/g))];`;
+      for (const memoryLimit of [1024 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual([true, '/a./g', '/a./i', '/b/g']);
+      }
+    });
+
     it('writes a member under the symbol an object answers with', async () => {
       const code = `const key = Symbol('key'); const o = {}; const at = { [Symbol.toPrimitive]: () => key };
         o[at] = 1; o[at] += 1; return [o[key], Object.keys(o).length];`;
