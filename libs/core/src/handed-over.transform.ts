@@ -36,8 +36,8 @@
  *   becomes `async (a = (() => { try { return b.c; } catch … })()) => a`.
  * - The match `exec` of a pattern answers with is measured where it is called, `__ag_matched(pattern.exec(text))`. (With
  *   `bigInts` it is `pattern.exec(__ag_asked(text))`: a match keeps the text it was found in, which is new for a BigInt.) A
- *   program that has patterns and reads the method in another way has `__ag_measureExec()` at its start, and where a
- *   key is only known at run time `__ag_named(key)` looks at it.
+ *   program that has patterns and reads the method in another way has `__ag_measureExec()` at its start instead: from
+ *   there on `exec` measures every match itself. Where a key is only known at run time `__ag_named(key)` looks at it.
  * - With `bigInts`, the result of an operator that can be a BigInt passes through `__ag_made`, and a computed name of a
  *   member, where the engine makes a text of a BigInt, through `__ag_asText`. (`named`: the program says that it has
  *   them. Only then the `constructor` of patterns is measured, which slows down all of them.)
@@ -86,9 +86,10 @@ const BIGINT_OPERATORS = new Set(['-', '/', '%', '&', '|', '^']);
 
 const identifier = (name: string): any => ({ type: 'Identifier', name });
 const literal = (value: string | number): any => ({ type: 'Literal', value, raw: JSON.stringify(value) });
+/** (Its key is marked as one that is written here) */
 const property = (key: any, value: any): any => ({
   type: 'Property',
-  key,
+  key: Object.assign(key, { __agKey: true }),
   value,
   kind: 'init',
   computed: true,
@@ -141,9 +142,7 @@ export function namesBigInts(program: acorn.Node): boolean {
  * makes a text of a BigInt. (__safe_named knows them as keys)
  */
 const EXEC_BY_NAME = /^(exec|getOwnPropertyDescriptors?|Reflect)$/;
-const EXEC_OR_CONSTRUCTOR = /^(exec|constructor|getOwnPropertyDescriptors?|Reflect)$/;
-/** What a computed key is written with here */
-const NAMES_A_KEY = /^__ag_(noted|none|counted|given|started|rested)$/;
+const EXEC_OR_CONSTRUCTOR = /^(exec|constructor|RegExp|getOwnPropertyDescriptors?|Reflect)$/;
 /** The function that holds a script that was written without one */
 const MAIN_FUNCTION = '__ag_main';
 /** Operators whose result is no name of a member */
@@ -222,10 +221,11 @@ function fitsBlock(body: any): boolean {
  *
  * @param ast The program, changed in place
  * @param options.bigInts Whether a value of the program can be a BigInt
+ * @param options.patterns Whether it is taken to have patterns, whatever is written in it
  */
 export function measureHandedOver(
   ast: acorn.Node,
-  { bigInts, named: namesThem = bigInts }: { bigInts: boolean; named?: boolean },
+  { bigInts, named: namesThem = bigInts, patterns = false }: { bigInts: boolean; named?: boolean; patterns?: boolean },
 ): void {
   const program = ast as any;
   const used = new Set<RuntimeName>();
@@ -243,11 +243,12 @@ export function measureHandedOver(
 
   const taken = new Set<string>();
   // Patterns: `exec` is the one method whose results are measured by its calls
-  let patterns = false;
   let reads = false;
+  let namesOfMain = 0;
   eachNode(program, (node) => {
     if (node.type === 'Identifier') {
       taken.add(node.name);
+      if (node.name === MAIN_FUNCTION) namesOfMain++;
       // (A pattern made by `new RegExp` can have the text of a BigInt)
       if (node.name === 'RegExp') reads ||= namesThem;
       patterns ||= node.name === 'RegExp';
@@ -342,7 +343,9 @@ export function measureHandedOver(
         node.body.body = node.body.body.filter((line: any) => line.directive !== 'use strict');
       }
     }
-    if (node.async && node.id?.name !== MAIN_FUNCTION) measureLeavingErrors(node);
+    // (Not one that ends the script)
+    const isMain = node.id?.name === MAIN_FUNCTION && namesOfMain === 1 && program.body.includes(node);
+    if (node.async && !isMain) measureLeavingErrors(node);
   };
   /** Has `error`, a name, measured. (An error that is not has to go: see the module text) */
   const measureError = (error: any): any => {
@@ -438,12 +441,17 @@ export function measureHandedOver(
     if (bigInts && node.computed) node.key = asText(node.key);
   };
   const measureResult = (node: any): void => passThrough('__ag_made', node);
-  /** The members `exec` of the calls whose match is measured. (One in the middle of `a?.exec(b).c` cannot be) */
-  const measuredCalls = new Set<any>();
+  /**
+   * The calls whose match is measured where they are, by their member `exec`: the call, and what stands in its place.
+   * (One in the middle of `a?.exec(b).c` cannot be)
+   */
+  const measuredCalls = new Map<any, [any, any]>();
   const inCall = (node: any, place: any): void => {
     const { callee } = node;
     if (!patterns || callee?.type !== 'MemberExpression' || callee.computed || callee.property.name !== 'exec') return;
-    measuredCalls.add(callee);
+    measuredCalls.set(callee, [node, place]);
+  };
+  const measureCall = ([node, place]: [any, any]): void => {
     const [text] = node.arguments;
     const isList = text?.type === 'SpreadElement';
     if (bigInts && text && !isList && !isNoBigInt(text)) node.arguments[0] = call('__ag_asked', text);
@@ -532,13 +540,13 @@ export function measureHandedOver(
     });
     for (const node of keys) {
       const place = node.type === 'MemberExpression' ? 'property' : 'key';
-      // (The parameters of the functions a `+=` was compiled to: what it reads becomes a text)
-      const { name, callee } = node[place];
-      if (/^__ag_/.test(name ?? '') || NAMES_A_KEY.test(callee?.name ?? '')) continue;
-      node[place] = call('__ag_named', node[place]);
+      // (The keys written here. What a `+=` reads under one becomes a text)
+      if (!node[place].__agKey) node[place] = call('__ag_named', node[place]);
     }
   }
+  // (Nothing of the script runs before the start of its program, so no call of the built-in is running there)
   const start = patterns && reads ? [statement(call('__ag_measureExec'))] : [];
+  if (start.length === 0) measuredCalls.forEach(measureCall);
 
   if (used.size === 0) return;
   program.body.unshift(

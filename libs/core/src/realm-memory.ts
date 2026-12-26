@@ -2357,7 +2357,8 @@ export const REALM_ACCOUNTING_SOURCE = `
           if (this === null || this === undefined) return apply(original, this, arguments);
           needsGlobal(pattern, 'matchAll', 'The .flags property of the argument to String.prototype.matchAll cannot be null or undefined');
           var matcher = hookOf(pattern, matchAllSymbol);
-          if (matcher === undefined) return apply(original, textOf(this), [asText(pattern)]);
+          // (Its text, as in \`match\`)
+          if (matcher === undefined) return apply(original, textOf(this), [pattern === undefined ? pattern : toText(asText(pattern))]);
           // (A pattern's own method gets the receiver as it is)
           if (matcher !== countedMatchAll) return handResult(apply(matcher, pattern, [this]));
           return handResult(apply(regExpMatchAll, pattern, [textOf(this)]));
@@ -2756,7 +2757,8 @@ export const REALM_ACCOUNTING_SOURCE = `
   var PatternCtor = typeof RegExp === 'function' ? RegExp : undefined;
   var regExpProto = PatternCtor === undefined ? undefined : PatternCtor.prototype;
   var exec = regExpProto === undefined ? undefined : regExpProto.exec;
-  var execMeasured = false;
+  // The last match that was counted, by the function in the place of \`exec\` or where \`exec\` was called
+  var lastCounted;
   var PatternStandIn;
   if (limited && PatternCtor !== undefined) {
     if (ProxyCtor === undefined) cannotInstall('RegExp');
@@ -2785,6 +2787,8 @@ export const REALM_ACCOUNTING_SOURCE = `
       return pattern;
     }
     function isPattern(value) {
+      // (The prototype of patterns has a source and is none)
+      if (value === regExpProto) return false;
       try {
         apply(regExpSource, value, []);
         return true;
@@ -2794,6 +2798,10 @@ export const REALM_ACCOUNTING_SOURCE = `
     }
   }
   var patternsLeft = PatternStandIn !== undefined;
+  /**
+   * Puts a function that counts every match in the place of \`exec\`. Calls of the built-in can be running by then, one
+   * inside the other: those are counted where they were called (see \`matched\`).
+   */
   function measureExec() {
     if (!patternsLeft) return;
     // (Whole or not at all: where a step fails, it fails at the next read too)
@@ -2808,10 +2816,11 @@ export const REALM_ACCOUNTING_SOURCE = `
       patch(regExpProto, 'exec', function (original) {
         return { exec(text) {
           var result = apply(original, this, [text]);
-          return result === null ? result : isNew(text) ? handInput(handMatch(result)) : handMatch(result);
+          if (result === null) return result;
+          lastCounted = result;
+          return isNew(text) ? handInput(handMatch(result)) : handMatch(result);
         } }.exec;
       });
-      execMeasured = true;
     }
     patternsLeft = false;
   }
@@ -2825,7 +2834,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   function named(key) {
     if (typeof key === 'number') return key;
     var k = propertyKey(key);
-    if (k === 'exec' || k === 'constructor' || k === 'getOwnPropertyDescriptor' || k === 'getOwnPropertyDescriptors' || k === 'Reflect') measureExec();
+    if (k === 'exec' || k === 'constructor' || k === 'RegExp' || k === 'getOwnPropertyDescriptor' || k === 'getOwnPropertyDescriptors' || k === 'Reflect') measureExec();
     return k;
   }
 
@@ -3316,10 +3325,15 @@ export const REALM_ACCOUNTING_SOURCE = `
     }
     return true;
   }
-  /** What \`exec\` answered with, where it is the match of a pattern that \`exec\` did not count itself */
+  /**
+   * What a call of \`exec\` answered with, where it is the match of a pattern. Nothing of the script runs between the
+   * function in the place of \`exec\` and this one: a match that function counted is the last one that was counted.
+   */
   function matched(result, givenList) {
     if (givenList) newInputs = true;
-    if (!limited || execMeasured || result === null || !hasArrayItems(result) || !apply(hasOwn, result, ['index'])) return result;
+    if (!limited || result === null || result === lastCounted) return result;
+    if (!hasArrayItems(result) || !apply(hasOwn, result, ['index'])) return result;
+    lastCounted = result;
     return newInputs ? handInput(handMatch(result)) : handMatch(result);
   }
 

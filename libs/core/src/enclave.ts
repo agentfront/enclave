@@ -1336,7 +1336,8 @@ export class Enclave {
     // the validation or the names of the transforms a script has more ways to one (`BigInt64Array`, `globalThis[name]`)
     const fromHost = Object.keys(this.config.globals ?? {}).length > 0 || this.config.toolBridge?.mode === 'direct';
     const named = fromHost || namesBigInts(ast);
-    measureHandedOver(ast, { bigInts: named || !this.validateCode || !this.transformCode, named });
+    const byOtherNames = !this.validateCode || !this.transformCode;
+    measureHandedOver(ast, { bigInts: named || byOtherNames, named, patterns: byOtherNames });
   }
 
   /**

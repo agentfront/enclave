@@ -160,7 +160,7 @@ With `validate: false`, and with the preset `standard` or `permissive`, a memory
 
 `concat`, `flat` and `flatMap` take about 0.05 µs more per call, so it shows with short lists only.
 
-A program there that has regular expressions can do the same to the methods that take one: where it reads `exec` of a pattern without calling it, and with `transform: false` also where it uses `Reflect`, or has BigInts and names `RegExp` or `constructor`. A `split` of a short text by a pattern then takes about 0.8 µs instead of 0.05, and a `replace` 0.25 µs instead of 0.04.
+A program there can do the same to the methods that take a regular expression: where it reads `exec` without calling it, and with `transform: false` also where it uses `Reflect`, or has BigInts and names `RegExp` or `constructor`. A `split` of a short text by a pattern then takes about 0.6 to 1 µs instead of 0.05, and a `replace` 0.25 µs instead of 0.04.
 
 An enclave with validation on and another preset (the default is `agentscript`), or with `memoryLimit: 0`, does not cause this. With `adapter: 'worker_threads'` it stays in the worker's thread, and the arrays of your application are as fast as before.
 

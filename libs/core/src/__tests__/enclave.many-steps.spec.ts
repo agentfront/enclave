@@ -496,6 +496,20 @@ describe('many steps', () => {
       }
     });
 
+    it('takes a symbol, and the prototype of patterns, for a pattern as the engine does', async () => {
+      const code = `const found = []; let reads = 0; const key = ['constr', 'uctor'].join(''); const Pattern = /x/[key];
+        Reflect.defineProperty(Symbol.prototype, Symbol.matchAll, { configurable: true, get() { return reads++ === 0 ? undefined : () => 'own'; } });
+        try { found.push('a'.matchAll(Symbol())); } catch (error) { found.push(error.name); }
+        const proto = Pattern.prototype; proto[Symbol.match] = undefined; const other = /b/;
+        return [...found, Pattern(proto) === proto, String(Pattern(proto)), Pattern(other) === other];`;
+      for (const memoryLimit of [1024 * 1024, 0]) {
+        const result = await run(`async function __ag_main() { ${code} }`, { ...WIDE, memoryLimit });
+
+        expect(result.error?.message).toBeUndefined();
+        expect(result.value).toEqual(['TypeError', false, String.raw`/\/(?:)\//`, true]);
+      }
+    });
+
     it('writes a member under the symbol an object answers with', async () => {
       const code = `const key = Symbol('key'); const o = {}; const at = { [Symbol.toPrimitive]: () => key };
         o[at] = 1; o[at] += 1; return [o[key], Object.keys(o).length];`;
