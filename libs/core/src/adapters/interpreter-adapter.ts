@@ -29,6 +29,7 @@ import {
   DeadlineError,
   Interpreter,
   MAX_JOIN_LENGTH,
+  REFUSED_KEY,
   StepLimitError,
   handsOutPairs,
   isBlockedKey,
@@ -514,6 +515,7 @@ export class InterpreterAdapter implements SandboxAdapter {
       // the interpreter does not measure it first (as it does for a built-in that might).
       __safe_forOf: takesArraysAsData(forOf),
       __safe_parallel: takesArraysAsData(parallel),
+      __safe_refusedKey: () => REFUSED_KEY,
       __maxIterations: maxIterations,
     };
 

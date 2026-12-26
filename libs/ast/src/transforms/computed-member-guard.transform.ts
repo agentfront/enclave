@@ -11,9 +11,9 @@
  * Design notes:
  * - Applied AFTER validation, so it neither masks the static rules nor trips `no-user-functions`
  *   / reserved-prefix on its injected helper.
- * - The helper is injected at PROGRAM scope (before `__ag_main`), so its `String` reference and
- *   the intrinsic it captures resolve outside any user scope. It is a constant, so user code
- *   cannot reassign it. Its `__ag_` name is reserved: whoever applies the transform refuses a
+ * - The helper is injected at PROGRAM scope (before `__ag_main`), so its `String` and `Symbol`
+ *   references resolve outside any user scope. The helper is a constant, so user code cannot
+ *   reassign it. Its `__ag_` name is reserved: whoever applies the transform refuses a
  *   program that declares it (`ReservedPrefixRule`, or `@enclave-vm/core` with every preset).
  * - The guard returns the ALREADY-COERCED string, so the subsequent property read cannot
  *   re-coerce a crafted `toString`/`Symbol.toPrimitive` to a different (dangerous) value (TOCTOU).
@@ -54,10 +54,13 @@ const GUARD_COERCE_INTRINSIC = '__ag_guardCoerce';
 const GUARD_REPORT_INTRINSIC = '__ag_guardReport';
 
 /**
- * The key a refused read is given when the guard does not throw, a reserved name: the read gives `undefined`,
- * except on an object that has a property of this very name.
+ * Name of the captured function that makes the key of a refused read when the guard does not throw: a new symbol
+ * each time, so no object has a property under it. The read gives `undefined`, and a `delete` removes nothing.
  */
-const REFUSED_READ_KEY = '__ag_refusedKey';
+const GUARD_REFUSED_KEY = '__ag_guardRefused';
+
+/** The function a runtime provides for that where its programs have no `Symbol` */
+const RUNTIME_REFUSED_KEY = '__safe_refusedKey';
 
 /**
  * Options controlling the guard's blocked-key set and behaviour so it mirrors the runtime
@@ -102,7 +105,7 @@ function buildGuardHelperSource(blockedKeys: string[], throwOnBlocked: boolean):
        throw new Error("Security violation: computed access to '" + __s + "' is blocked. " +
        "This property can be used for sandbox escape attacks.");`
     : `if (__write) throw new TypeError("Cannot write the property '" + __s + "'");
-       return ${JSON.stringify(REFUSED_READ_KEY)};`;
+       return ${GUARD_REFUSED_KEY}('refused key');`;
   // `__ag_reportViolation__` exists only at STRICT/SECURE. Reporting through it makes a refused
   // access FAIL-CLOSED (the run fails even if user code catches the throw). `typeof` on an
   // undeclared global is safe (no ReferenceError), matching the code-generation detector.
@@ -110,9 +113,11 @@ function buildGuardHelperSource(blockedKeys: string[], throwOnBlocked: boolean):
   const handedOn = blockedKeys.some((key) => String(Number(key)) === key)
     ? `typeof __k === 'symbol'`
     : `typeof __k === 'symbol' || typeof __k === 'number'`;
+  const refusedKey = `const ${GUARD_REFUSED_KEY} = (typeof ${RUNTIME_REFUSED_KEY} === 'function') ? ${RUNTIME_REFUSED_KEY} : Symbol;`;
   return `
 const ${GUARD_COERCE_INTRINSIC} = String;
 const ${GUARD_REPORT_INTRINSIC} = (typeof __ag_reportViolation__ === 'function') ? __ag_reportViolation__ : null;
+${throwOnBlocked ? '' : refusedKey}
 const ${GUARD_KEY_FN} = (__k${throwOnBlocked ? '' : ', __write'}) => {
   if (${handedOn}) return __k;
   const __s = typeof __k === 'string' ? __k : ${GUARD_COERCE_INTRINSIC}(__k);

@@ -29,7 +29,8 @@ const CONFLICT_STATES = {
   DD: 'deleted on both sides',
 };
 
-const CONFLICT_MARKERS = /^(<{7}|\|{7}|>{7})( |$)|^={7}$/gm;
+/** The first and the last line of a conflict. Git writes a label behind both; `=======` can also underline a heading. */
+const CONFLICT_MARKERS = /^(<{7}|>{7})( .*)?$/gm;
 
 const ANSWER_SCHEMA = {
   type: 'object',
@@ -100,20 +101,29 @@ function squashedChange(commits) {
   ]);
 }
 
-/** How many lines of a file look like a conflict marker, at a commit or, with `ref` '', in the index. */
+/** How often a file has each line that looks like a conflict marker, at a commit or, with `ref` '', in the index. */
 function markerLines(ref, file) {
   const shown = spawnSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8', maxBuffer: Number.POSITIVE_INFINITY });
-  return shown.status === 0 ? (shown.stdout.match(CONFLICT_MARKERS) ?? []).length : 0;
+  const counts = new Map();
+  for (const line of (shown.status === 0 && shown.stdout.match(CONFLICT_MARKERS)) || []) {
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+  }
+  return counts;
 }
 
-/** The staged files with more such lines than on HEAD and in the PR: a heading can be underlined with `=======`. */
+/** The staged files that have such a line more often than on HEAD and in the PR: a text about Git can have its own. */
 function filesWithMarkers(commits) {
   const changed = run('git', ['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=d', 'HEAD']);
   const before = ['HEAD', commits[commits.length - 1]];
   return changed
     .split('\0')
     .filter(Boolean)
-    .filter((file) => markerLines('', file) > Math.max(...before.map((ref) => markerLines(ref, file))));
+    .filter((file) => {
+      const inputs = before.map((ref) => markerLines(ref, file));
+      return [...markerLines('', file)].some(([line, count]) =>
+        inputs.every((input) => count > (input.get(line) ?? 0)),
+      );
+    });
 }
 
 function readAnswer(dir) {

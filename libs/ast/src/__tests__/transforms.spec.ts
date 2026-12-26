@@ -397,14 +397,33 @@ describe('Concatenation Transform', () => {
         expect(run('name')).toEqual({ keys: ['name'], refused: false });
       });
 
-      it('gives undefined for a read under a refused key where it does not throw, also from a property named undefined', () => {
+      it('gives undefined for a read under a refused key where it does not throw, whatever the object has', () => {
         const ast = parseCode('const read = [o[k], typeof o[k], o?.[k], delete o[k], o[other[k] ?? "name"]];');
         guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
-        const o = { undefined: 'its own', name: 'a name' };
+        const members = { undefined: 'its own', __ag_refusedKey: 'its own', name: 'a name' };
+        const o = { ...members };
         const read = new Function('o', 'other', 'k', `${generate(ast)} return read;`)(o, {}, 'constructor');
 
         expect(read).toEqual([undefined, 'undefined', undefined, true, 'a name']);
-        expect(o).toEqual({ undefined: 'its own', name: 'a name' });
+        expect(o).toEqual(members);
+      });
+
+      it('makes a new key for each refused read, with the function of the runtime where there is one', () => {
+        const keys = (names: string[], values: unknown[]) => {
+          const ast = parseCode('o[k]; o[k];');
+          guardComputedMemberKeys(ast, parseCode, { blockedKeys: ['constructor'], throwOnBlocked: false });
+          const seen: Array<string | symbol> = [];
+          const o = new Proxy({}, { get: (_target, key) => void seen.push(key) });
+          new Function('o', 'k', ...names, generate(ast))(o, 'constructor', ...values);
+          return seen;
+        };
+        const [first, second] = keys([], []);
+        expect([typeof first, typeof second]).toEqual(['symbol', 'symbol']);
+        expect(first).not.toBe(second);
+
+        let made = 0;
+        const own = keys(['__safe_refusedKey', 'Symbol'], [() => `key ${++made}`, undefined]);
+        expect(own).toEqual(['key 1', 'key 2']);
       });
 
       it('keeps the directives of a program first, so a strict program stays strict', () => {

@@ -538,7 +538,8 @@ export const INNER_REALM_GUARD_SOURCE = `
 
 /**
  * Source of a statement evaluated in the inner realm: `Symbol.for` refuses keys in the
- * `nodejs.` namespace.
+ * `nodejs.` namespace, and `__safe_refusedKey` makes the keys of the reads the computed-key guard
+ * refuses without throwing (an allowlist can leave the realm no `Symbol`).
  *
  * The symbol registry is the isolate's, shared with the host, and Node.js looks up some of its
  * own protocols there. `util.inspect` calls the method an object has under
@@ -569,6 +570,7 @@ export const INNER_REALM_SYMBOL_REGISTRY_SOURCE = `
   };
   defineProperty(guardedFor, 'name', { value: 'for', configurable: true });
   defineProperty(RealmSymbol, 'for', { value: guardedFor, writable: false, enumerable: false, configurable: false });
+  defineProperty(globalThis, '__safe_refusedKey', { value: () => RealmSymbol('refused key') });
 })();
 `.trim();
 
