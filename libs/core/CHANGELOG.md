@@ -72,6 +72,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Not the same on purpose: calls are awaited as they are made (only `parallel()` runs calls side by side), a host function that throws gives `Global function failed`, and a caught error of a tool keeps its `code`. See "The Interpreter Adapter" in the configuration docs.
 
+### Fixed
+
+- **`replayedCalls`: a refused call does not end the replay.** A call the enclave refuses (for its size or its name, by the rate limit or a detector) is not recorded: it does not end the replay, and it does not count toward the rate limit or the detectors. Such a call used to end the replay, so the next recorded call was checked as a live one and could be refused. On the double VM, a request over `toolBridge.maxPayloadBytes` whose arguments alone were within it used to count toward the rate limit and the detectors.
+- **`maxToolCalls` counts every call a script makes, refused ones included, in every runtime.** A call over the limit is refused at once, also with `toolResultOrder: 'call'`.
+- **`PERMISSIVE`, or `secureProxyConfig.throwOnBlocked: false`: a computed key the runtime refuses.** A read gives `undefined`; it used to give the object's own property named `undefined`, if there was one. A write is a `TypeError` and changes nothing; it used to set that property.
+
 ## [2.21.0] - 2026-11-24
 
 ### Changed
