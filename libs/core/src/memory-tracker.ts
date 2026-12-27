@@ -456,6 +456,8 @@ export interface RealmAccounting {
   checkLength: (length: number, label: string) => void;
   /** Counts the text of an error a script gets, once. Null without a memory limit */
   caught: ((error: unknown) => void) | null;
+  /** Counts what a call of `then` holds (1) until its promise has settled (-1). Null without a memory limit */
+  countThen: ((calls: 1 | -1) => void) | null;
   /** The list of arguments that is given to `apply`, within what the limit holds */
   argumentList: (given: unknown, label: string) => unknown;
   /** What a `for...of` over a value goes through */

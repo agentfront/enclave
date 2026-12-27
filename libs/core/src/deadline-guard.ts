@@ -410,7 +410,7 @@ function costOfCall(node: any, costs: FixedCosts): any {
   // ./handed-over.transform)
   const own = node.type !== 'ArrowFunctionExpression' && !node.generator;
   if (own && readsOfArguments([...node.params, node.body]).length > 0) lists.push('arguments');
-  const started = node.async && !node.generator ? PRICES.made + variablesOf(node) * PRICES.variable : 0;
+  const started = node.async && !node.generator ? PRICES.promise + variablesOf(node) * PRICES.variable : 0;
   return costOf(costs.of(node.params, node.body) + started + PRICES.list * lists.length, lists);
 }
 

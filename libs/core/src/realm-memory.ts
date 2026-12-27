@@ -265,12 +265,22 @@ export const REALM_ACCOUNTING_SOURCE = `
   // place that adds to it. Past its limit every addition is refused, the next one too.
   var PRICE = ${JSON.stringify(PRICES)};
   var handed = 0;
+  // What counts for a time only: calls of \`then\` until the promise has settled, and of async functions until they end. (With
+  // \`transform: false\` a script can call \`begins\` and \`ends\` itself. It takes off what it has added, and no more)
+  var waiting = 0;
+  var running = 0;
 
+  function countThen(calls) {
+    waiting += calls * PRICE.waiting;
+    if (calls > 0) hand(PRICE.promise);
+  }
+  function begins() { running += PRICE.running; }
+  function ends() { if (running > 0) running -= PRICE.running; }
   function hand(bytes) {
     if (!limited) return;
     // (A script can call the helpers itself, with anything)
     if (typeof bytes === 'number' && bytes > 0) handed += bytes;
-    if (handed > handedMost) {
+    if (handed + waiting + running > handedMost) {
       if (askAgain !== null) {
         askAgain();
         askAgain = null;
@@ -2306,8 +2316,8 @@ export const REALM_ACCOUNTING_SOURCE = `
       measureAnswers(BigIntCtor, '');
       measureAnswers(BigIntCtor.prototype, 'valueOf');
     }
-    // (With the functions that settle one, or the error it is rejected with. Not \`resolve\`, nor \`then\` of a promise: a
-    // realm that replaces one of them slows down the promises of the whole thread, those of the host included)
+    // (With the functions that settle one, or the error it is rejected with. Not \`resolve\`: a realm that replaces it slows
+    // down the promises of the whole thread, those of the host included. \`then\`: see \`countThen\`)
     if (PromiseCtor !== undefined) measureAnswers(PromiseCtor, 'resolve', PRICE.other);
     if (typeof Iterator === 'function') measureAnswers(Iterator, '');
     if (RegExpProto !== undefined) {
@@ -3331,6 +3341,8 @@ export const REALM_ACCOUNTING_SOURCE = `
     ['__safe_started', 'started'],
     ['__safe_arguments', 'argumentsOf'],
     ['__safe_caught', 'caught'],
+    ['__safe_begins', 'begins'],
+    ['__safe_ends', 'ends'],
     ['__safe_matched', 'matched'],
     ['__safe_asked', 'asked'],
     ['__safe_made', 'made'],
@@ -3561,6 +3573,8 @@ export const REALM_ACCOUNTING_SOURCE = `
     argumentList: argumentList,
     checkLength: checkLength,
     caught: limited ? caught : null,
+    // (\`then\` is replaced for \`caught\` anyway, see ./realm-checked-built-ins. \`catch\` and \`finally\` call it)
+    countThen: limited ? countThen : null,
     checkEntries: checkEntries,
     // The second total, and a list of names that goes into it
     hand: hand,

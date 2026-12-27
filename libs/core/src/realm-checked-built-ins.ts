@@ -201,7 +201,7 @@ const REALM_CHECKED_BUILT_INS_SOURCE = `(function () {
     }
   }
 
-  function checkBuiltIns(tick, all, collections, isProxy, isPromise, caught) {
+  function checkBuiltIns(tick, all, collections, isProxy, isPromise, caught, countThen) {
     collections.forEach(add);
     // (A constructor can be behind a proxy: \`String\` in both VMs, all of them in the double VM. And the accounting replaces
     // \`exec\` when the script comes to its first pattern)
@@ -230,11 +230,19 @@ const REALM_CHECKED_BUILT_INS_SOURCE = `(function () {
       return { then(onFulfilled, onRejected) {
         try {
           tick();
-        } catch (timeout) {
+          if (countThen !== null) countThen(1);
+        } catch (refusal) {
           handled(this);
-          throw timeout;
+          throw refusal;
         }
-        return apply(original, this, [handler(onFulfilled), handler(onRejected)]);
+        if (countThen === null) return apply(original, this, [handler(onFulfilled, false), handler(onRejected, true)]);
+        try {
+          return apply(original, this, [handler(onFulfilled, false), handler(onRejected, true)]);
+        } catch (error) {
+          // (It is no promise, or cannot make another one)
+          countThen(-1);
+          throw error;
+        }
       } }.then;
     }
     // \`rows.map(Number)\` and \`Number.bind(null, text)\`: a function of the script has the check of its own code, these have
@@ -302,10 +310,16 @@ const REALM_CHECKED_BUILT_INS_SOURCE = `(function () {
       } }[key];
     }
     // (After the deadline it does nothing: an error in here would leave a promise that is rejected and nobody has)
-    function handler(value) {
+    // (With a memory limit there are always two functions: one of them runs, once, and what the call held is free then)
+    function handler(value, isRejection) {
       var isUnchecked = all && goesUnchecked(value);
-      if (typeof value !== 'function' || (caught === null && !isUnchecked)) return value;
-      return function () {
+      if (caught === null && !isUnchecked) return value;
+      return function (settled) {
+        if (countThen !== null) countThen(-1);
+        if (typeof value !== 'function') {
+          if (isRejection) throw settled;
+          return settled;
+        }
         if (isUnchecked) {
           try {
             beforeCall(arguments);
@@ -466,12 +480,13 @@ export interface RealmChecks {
    * Into the rest, after the scripts of the runtime have taken what they use, and before the prototypes are frozen
    *
    * @param collections The prototypes of the script's `Map` and `Set` (see ./realm-safe-globals), which are frozen here
-   * @param accounting What refuses a list of arguments that is too long for the memory limit, and counts the text of an error
+   * @param accounting What refuses a list of arguments that is too long for the memory limit, and counts the text of an
+   *   error and what a call of `then` makes
    */
   intoBuiltIns(
     tick: (isLong?: boolean) => void,
     collections: unknown,
-    accounting: Pick<RealmAccounting, 'checkLength' | 'caught'>,
+    accounting: Pick<RealmAccounting, 'checkLength' | 'caught' | 'countThen'>,
   ): void;
 }
 
@@ -489,6 +504,7 @@ export function prepareRealmChecks(realm: vm.Context, all: boolean): RealmChecks
       isProxy: unknown,
       isPromise: unknown,
       caught: RealmAccounting['caught'],
+      countThen: RealmAccounting['countThen'],
     ) => void;
   };
   const checkLists = LONG_LISTS_SCRIPT.runInContext(realm) as (
@@ -504,7 +520,15 @@ export function prepareRealmChecks(realm: vm.Context, all: boolean): RealmChecks
     afterAccounting: readGlobals,
     intoBuiltIns(tick, collections, accounting) {
       intoCalls(accounting.checkLength);
-      checkBuiltIns(tick, all, collections, utilTypes.isProxy, utilTypes.isPromise, accounting.caught);
+      checkBuiltIns(
+        tick,
+        all,
+        collections,
+        utilTypes.isProxy,
+        utilTypes.isPromise,
+        accounting.caught,
+        accounting.countThen,
+      );
     },
   };
 }

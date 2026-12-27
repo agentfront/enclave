@@ -144,6 +144,28 @@ describe.each<[string, CreateEnclaveOptions]>([
     }
   });
 
+  it.each([
+    ['promise of `then`', 'one.then(next)'],
+    ['call of an async function', 'step(1)'],
+  ])('lets a loop go on that awaits each %s before it makes the next one', async (_what, promise) => {
+    const enclave = new Enclave({
+      preset: 'permissive',
+      memoryLimit: 64 * 1024,
+      maxIterations: 1e5,
+      timeout: 60000,
+      ...given,
+    });
+    const result = await enclave.run(`
+      const one = (async () => 1)();
+      const next = (value) => value;
+      const step = async (value) => value;
+      let sum = 0;
+      for (let i = 0; i < 60000; i++) { sum = sum + await ${promise}; }
+      return sum;`);
+    enclave.dispose();
+    expect(result.value ?? result.error).toBe(60000);
+  });
+
   it('has one function where the engine has one under two names', async () => {
     const enclave = new Enclave({ preset: 'permissive', validate: false, transform: false, timeout: 20000, ...given });
     const result = await enclave.run(`async function __ag_main() {

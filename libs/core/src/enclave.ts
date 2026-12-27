@@ -1369,7 +1369,12 @@ export class Enclave {
     const fromHost = Object.keys(this.config.globals ?? {}).length > 0 || this.config.toolBridge?.mode === 'direct';
     const named = fromHost || namesBigInts(ast);
     const byOtherNames = !this.validateCode || !this.transformCode;
-    measureHandedOver(ast, { bigInts: named || byOtherNames, named, patterns: byOtherNames });
+    measureHandedOver(ast, {
+      bigInts: named || byOtherNames,
+      named,
+      patterns: byOtherNames,
+      calls: this.transformCode,
+    });
   }
 
   /**
