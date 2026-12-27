@@ -84,6 +84,8 @@ export class OperationPolicy {
   private readonly globalCallTimes: number[] = [];
   private readonly replay: ReplayedCallCursor;
   private readonly rateLimitMessage: string;
+  /** Whether a rule looks at the names and arguments of earlier calls. (The rate needs only their times.) */
+  private readonly looksBack: boolean;
   private replayShift = 0;
 
   constructor(
@@ -93,6 +95,10 @@ export class OperationPolicy {
     private replayResumeAtMs?: number,
   ) {
     this.replay = new ReplayedCallCursor(replayedCalls);
+    this.looksBack =
+      rules.detectors.length > 0 ||
+      rules.rapidEnumerationThreshold !== undefined ||
+      Object.keys(rules.rapidEnumerationOverrides).length > 0;
     this.rateLimitMessage = `Operation rate limit exceeded (${rules.maxOperationsPerSecond} operations/second)`;
   }
 
@@ -153,7 +159,11 @@ export class OperationPolicy {
     this.history.push(
       replayed
         ? this.replayedEntry(replayed, args, now)
-        : { operationName: name, timestamp: now, argKeys: Object.keys(args) },
+        : {
+            operationName: this.looksBack ? name : '',
+            timestamp: now,
+            argKeys: this.looksBack ? Object.keys(args) : [],
+          },
     );
     this.replay.pass(replayed);
     if (!replayed) this.replayResumeAtMs = undefined;

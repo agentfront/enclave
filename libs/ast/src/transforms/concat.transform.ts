@@ -201,7 +201,8 @@ function appendOnce(
   const member = (): Node => ({
     type: 'MemberExpression',
     object: isSuper ? { type: 'Super' } : identifier(names.object),
-    property: keyed ? identifier(names.key) : cloneNode(target.property),
+    // (Marked as a key that is written here, for a later transform of the same program)
+    property: keyed ? { ...identifier(names.key), __agKey: true } : cloneNode(target.property),
     computed: target.computed,
     optional: false,
   });
