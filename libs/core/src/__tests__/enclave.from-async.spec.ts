@@ -32,6 +32,20 @@ describe.each(VMS)('Array.fromAsync, %s', (_vm, vm) => {
     expect(await run(script, limits)).toEqual([100000, 99999]);
   });
 
+  it.each([
+    ['as a method of `Array`', 'Array.fromAsync(source, at)'],
+    ['on its own', '(0, Array.fromAsync)(source, at)'],
+  ])('counts each item of an object with a length once, called %s', async (_how, call) => {
+    const script = `
+      const source = { length: 100000 };
+      const at = (item, index) => index;
+      const made = await ${call};
+      return [made.length, made[99999]];
+    `;
+    const limits = { memoryLimit: 1024 * 1024, maxIterations: 1e6, timeout: 20_000 };
+    expect(await run(script, limits)).toEqual([100000, 99999]);
+  });
+
   describe.each([1_000_000, 0])('memoryLimit %s', (memoryLimit) => {
     it.each<[string, string, unknown]>([
       ['a list', '[1, 2, 3]', [1, 2, 3]],

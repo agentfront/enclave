@@ -1508,7 +1508,8 @@ export const REALM_ACCOUNTING_SOURCE = `
           fresh(value);
         },
         caught: caught,
-        define: defineItem
+        define: defineItem,
+        array: ArrayCtor
       });
       return function fromAsync() {
         return apply(method, this === guardedArray ? ArrayCtor : this, arguments);

@@ -30,13 +30,14 @@ export const IS_CONSTRUCTOR_SOURCE = `function isConstructor(value) {
  * - `accounting.caught(error)` is given each error the method answers with.
  * - `accounting.define` is the engine's `Reflect.defineProperty`: the one of the realm counts what it adds to a list, and an
  *   item is counted already.
+ * - `accounting.array` is the engine's `Array`, for the same reason: the one of the realm counts the length it is given.
  */
 export const REALM_FROM_ASYNC_SOURCE = `(function (tick, accounting) {
   'use strict';
   // (Every name that a function in here uses later is taken now: a script can delete or replace it)
   var apply = Reflect.apply;
   var define = accounting !== null ? accounting.define : Reflect.defineProperty;
-  var ArrayCtor = Array;
+  var ArrayCtor = accounting !== null ? accounting.array : Array;
   var listFrom = Array.from;
   var ObjectCtor = Object;
   var ProxyCtor = Proxy;
