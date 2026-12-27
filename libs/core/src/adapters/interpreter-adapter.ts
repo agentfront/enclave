@@ -62,6 +62,7 @@ import type {
   StatementEvent,
 } from '../types';
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
+import { isRunOver } from '../execution-deadline';
 
 const DEFAULT_MAX_STEPS = 5_000_000;
 const DEFAULT_MAX_CALL_DEPTH = 256;
@@ -289,6 +290,11 @@ export class InterpreterAdapter implements SandboxAdapter {
     };
     const callbacks: CallbackInvoker = { runBatch: notRunning, waitForHost: notRunning };
     const isOver = (): boolean => context.aborted === true;
+    // A script that is refused something because its time is over has timed out, also when it catches that and returns
+    let isRefusedForTime = false;
+    context.refusedForTime = () => {
+      if (context.deadline !== undefined && Date.now() >= context.deadline) isRefusedForTime = true;
+    };
     try {
       const safe = createSafeGlobals(
         {
@@ -372,7 +378,7 @@ export class InterpreterAdapter implements SandboxAdapter {
         throw error;
       });
       const outcome = await Promise.race(deadline ? [run, deadline, ended] : [run, ended]);
-      if (outcome === TIMED_OUT) return timedOut();
+      if (outcome === TIMED_OUT || isRefusedForTime) return timedOut();
       return this.succeed<T>(outcome, context, startTime, stats.toolCallCount, interpreter.stepCount);
     } catch (error) {
       // The deadline, met while the script was computing: the same outcome as when it is met
@@ -602,7 +608,7 @@ export class InterpreterAdapter implements SandboxAdapter {
         (name: string, fn: (...args: unknown[]) => unknown) =>
         (...args: unknown[]): unknown => {
           if (isOver()) throw executionOver();
-          if (context.aborted) throw sandboxError('Execution aborted');
+          if (isRunOver(context)) throw sandboxError('Execution aborted');
           if (++globalCalls > maxGlobalCalls) throw sandboxError(globalFunctionLimitMessage(maxGlobalCalls));
           if (context.beforeGlobalCall && context.beforeGlobalCall() !== true) {
             throw sandboxError('Global function policy refused the call');

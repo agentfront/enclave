@@ -5,7 +5,7 @@
  */
 
 import { setFlagsFromString } from 'node:v8';
-import { runInNewContext } from 'node:vm';
+import { createContext, runInContext, runInNewContext, Script } from 'node:vm';
 import { Enclave } from '../../enclave';
 import type { ToolHandler, SecurityLevel } from '../../types';
 import { benchmark } from './utils/perf-utils';
@@ -149,7 +149,7 @@ describe('Enclave Performance', () => {
       // Record metrics for JSON output (minimum threshold: 20 exec/sec)
       recordMetric('throughput_simple', 'throughput_simple', throughput, 'exec/sec', 20, 'min');
 
-      // About 100 on Node.js 24, where compiled code is not shared, and 250 on 22 and 26: less on a slow or busy machine
+      // About 100 on Node.js 24 before 24.22.0, where compiled code is not shared, and 250 on others: less on a slow or busy machine
       expect(throughput).toBeGreaterThan(20);
     });
 
@@ -343,7 +343,69 @@ describe('Enclave Performance', () => {
     });
   });
 
+  describe('Operators', () => {
+    // `+` is a call of the runtime in every pass of a loop that adds something up. A loop in a context of Node's `vm`, which
+    // calls a function of that context behind a proxy, stands for the speed of the machine and of the engine: `+` takes about as
+    // long as that call.
+    it.each([
+      ['double VM', 'double', true],
+      ['single VM', 'single', false],
+    ] as const)('takes about as long for `+` as for one call (%s)', async (name, key, enabled) => {
+      const passes = 200_000;
+      const enclave = new Enclave({ doubleVm: { enabled }, timeout: 60_000, maxIterations: 1e9 });
+      const inLoop = (statement: string) => async () => {
+        const result = await enclave.run(`let x = 0; for (let i = 0; i < ${passes}; i++) { ${statement} } return x;`);
+        if (!result.success) throw new Error(`execution failed: ${result.error?.message}`);
+      };
+      const context = createContext({});
+      runInContext(
+        `globalThis.add = new Proxy((a, b) => (typeof a === 'number' && typeof b === 'number' ? a + b : NaN), {});`,
+        context,
+      );
+      const calls = new Script(`(() => { let x = 0; for (let i = 0; i < ${passes}; i++) x = add(x, 1); return x; })()`);
+      const loops: Record<string, () => unknown> = {
+        empty: inLoop(';'),
+        plus: inLoop('x = x + 1;'),
+        call: () => calls.runInContext(context),
+      };
+
+      // The CPU time, and the lowest of several rounds: other processes and the garbage collector are not part of the question
+      const lowest: Record<string, number> = {};
+      for (let round = 0; round < 8; round++) {
+        for (const [kind, run] of Object.entries(loops)) {
+          const start = process.cpuUsage();
+          await run();
+          const { user, system } = process.cpuUsage(start);
+          lowest[kind] = Math.min(lowest[kind] ?? Infinity, ((user + system) * 1000) / passes);
+        }
+      }
+      enclave.dispose();
+
+      const plus = lowest['plus'] - lowest['empty'];
+      const ratio = plus / lowest['call'];
+      console.log(
+        `\nOne \`+\` (${name}): ${plus.toFixed(0)}ns, one call ${lowest['call'].toFixed(0)}ns (${ratio.toFixed(2)}x)`,
+      );
+      const most = 1.8;
+      recordMetric(`operators_plus_${key}`, `operators_plus_${key}_ratio`, ratio, 'x', most);
+
+      expect(ratio).toBeLessThanOrEqual(most);
+    });
+  });
+
   describe('Memory Usage', () => {
+    /** What the heap holds, in bytes, without the garbage and without what the engine keeps for later */
+    async function used(): Promise<number> {
+      setFlagsFromString('--expose-gc');
+      const collect = runInNewContext('gc') as (options: object) => void;
+      for (let i = 0; i < 3; i++) {
+        // `last-resort` empties the engine's cache of compiled scripts too: before 24.22.0, Node.js 24 keeps about 1 MB there for each run
+        collect({ type: 'major', execution: 'sync', flavor: 'last-resort' });
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      return process.memoryUsage().heapUsed;
+    }
+
     it('measures Enclave instance memory footprint', async () => {
       const memResult = await trackMemory(async () => {
         const enclave = new Enclave({ securityLevel: 'STANDARD' });
@@ -364,6 +426,7 @@ describe('Enclave Performance', () => {
     it('measures memory with repeated executions', async () => {
       const enclave = new Enclave({ securityLevel: 'STANDARD' });
 
+      const before = await used();
       const memResult = await trackMemory(async () => {
         for (let i = 0; i < 100; i++) {
           await enclave.run(`return ${i}`);
@@ -374,23 +437,14 @@ describe('Enclave Performance', () => {
       console.log('\n100 Executions Memory:');
       console.log(formatMemorySummary(memResult));
 
+      const growth = (await used()) - before;
       enclave.dispose();
 
       // Memory should not grow unboundedly
-      expect(memResult.heapDelta).toBeLessThan(100 * 1024 * 1024); // Less than 100MB growth
+      expect(growth).toBeLessThan(100 * 1024 * 1024); // Less than 100MB growth
     });
 
     it('keeps nothing of enclaves that were disposed', async () => {
-      setFlagsFromString('--expose-gc');
-      const collect = runInNewContext('gc') as (options: object) => void;
-      const used = async (): Promise<number> => {
-        for (let i = 0; i < 3; i++) {
-          // `last-resort` empties the engine's cache of compiled scripts too: Node.js 24 keeps about 1 MB there for each run
-          collect({ type: 'major', execution: 'sync', flavor: 'last-resort' });
-          await new Promise((resolve) => setImmediate(resolve));
-        }
-        return process.memoryUsage().heapUsed;
-      };
       const cycles = async (): Promise<void> => {
         for (let i = 0; i < 10; i++) {
           const enclave = new Enclave({ securityLevel: 'STANDARD' });

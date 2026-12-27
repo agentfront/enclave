@@ -23,7 +23,9 @@ import {
 } from '../global-function-gate';
 import { globalFunctionLimitMessage } from '../tool-bridge';
 import { TOOL_NAMESPACE_FACTORY_SOURCE } from '../tool-namespaces';
+import { MEMBERS_PER_TICK } from '../bounded-json';
 import { CONSOLE_FACTORY_SOURCE, TEXT_WITHIN_SOURCE, UTF8_LENGTH_SOURCE } from '../console-handler';
+import { REALM_STEPS_FN } from '../realm-long-lists';
 import { REALM_REGEX_BACKSTOP_SOURCE as INNER_REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import { REALM_TICK_FN, realmTickSource } from '../deadline-guard';
 import { PRICES } from '../handed-over';
@@ -32,6 +34,7 @@ import { booleanLiteral, numericLiteral } from '../enclave-options';
 import { STACK_CAPTURE_OFF_SOURCE } from '../realm-stack';
 import { realmArrayAccountingSource } from '../realm-memory';
 import { REALM_FOR_OF_SOURCE } from '../realm-for-of';
+import { START_OF_MAIN } from '../script-jobs';
 import { realmJsonSource } from '../realm-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
@@ -64,9 +67,6 @@ export interface ParentVmBootstrapOptions {
 
   /** Timeout for the inner VM in milliseconds */
   innerTimeout: number;
-
-  /** See `ExecutionContext.withoutVmTimeout` */
-  withoutVmTimeout?: boolean;
 
   /** Maximum iterations allowed in loops */
   maxIterations: number;
@@ -219,6 +219,7 @@ const NODEJS_24_DANGEROUS_GLOBALS: Record<SecurityLevel, string[]> = {
     'gc', // Shouldn't be exposed at all
     'SharedArrayBuffer', // Spectre risk
     'Atomics', // Goes with SharedArrayBuffer
+    'FinalizationRegistry', // The collector calls its functions, at a time of its own
   ],
 };
 
@@ -739,6 +740,7 @@ function generateSanitizeContextCode(securityLevel: SecurityLevel, hasRealmAllow
     for (var d = 0; d < defined.length; d++) {
       var name = defined[d];
       if (typeof name !== 'string') continue;
+      if (replacedBuiltIns[name] !== undefined && replacedBuiltIns[name] === innerContext[name] && name.indexOf('__safe_') !== 0) continue;
       if (__ag_realmAllowed[name] === true || name.indexOf('__safe_') === 0 || name.indexOf('__ag_') === 0) {
         keep.push(name);
       }
@@ -874,6 +876,7 @@ ${stackTraceHardeningCode}
 	    }
 
 	    var proxy = new __ag_Proxy(obj, {
+	      __proto__: null,
 	      get: function(target, property, receiver) {
 	        var propName = __ag_String(property);
 	        if (__ag_blocked.has(propName)) {
@@ -896,9 +899,8 @@ ${stackTraceHardeningCode}
         }
         return value;
 	      },
-	      apply: function(target, thisArg, args) {
-	        return __ag_Reflect.apply(target, thisArg, args);
-	      },
+	      // (No trap: every \`+\` is a call)
+	      apply: undefined,
 	      construct: function(target, args, newTarget) {
 	        return __ag_Reflect.construct(target, args, newTarget);
 	      }
@@ -1088,7 +1090,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   const {
     userCode,
     innerTimeout,
-    withoutVmTimeout = false,
     maxIterations,
     maxToolCalls,
     toolBridgeMode = 'string',
@@ -1118,7 +1119,6 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   numericLiteral('toolBridgeMaxPayloadBytes', toolBridgeMaxPayloadBytes);
   numericLiteral('memoryLimit', memoryLimit);
   numericLiteral('maxGlobalFunctionCalls', maxGlobalFunctionCalls);
-  booleanLiteral('withoutVmTimeout', withoutVmTimeout);
   booleanLiteral('sanitizeStackTraces', sanitizeStackTraces);
   booleanLiteral('allowComposites', allowComposites);
   booleanLiteral('setsArrayConstructor', setsArrayConstructor);
@@ -1270,6 +1270,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     if (!Ctor || !__ag_Proxy || !__ag_Reflect || !__ag_Object) return;
     try {
       var proxy = new __ag_Proxy(Ctor, {
+        __proto__: null,
         apply: function(target, thisArg, args) {
           __ag_reportOnce(kind);
           return __ag_Reflect.apply(target, thisArg, args);
@@ -1347,7 +1348,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
 // Parent VM Bootstrap Script
 // This code runs inside the Parent VM and creates/manages the Inner VM
 
-  (async function parentVmMain() {
+  ${START_OF_MAIN}async function parentVmMain() {
     // The script to run. It is the first thing in this text so that the bootstraps of two
     // different scripts differ near their start: the engine's compilation cache compares a new
     // source with the sources of the same length it still holds, character by character.
@@ -1360,7 +1361,13 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const vm = __host_vm_module__;
     const hostCallTool = __host_callTool__;
     const hostStats = __host_stats__;
-    const hostAbortCheck = __host_abort_check__;
+    const hostIsOver = __host_abort_check__;
+    // (Where it is over because the time is, the script gets the timeout, as from its own checks)
+    const hostAbortCheck = function() {
+      if (!hostIsOver()) return false;
+      if (__ag_deadlineChecks !== undefined) __ag_deadlineChecks.refusedForTime();
+      return true;
+    };
     const hostReportViolation = __host_reportViolation__;
     const hostConfig = __host_config__;
     const hostMemoryTrack = typeof __host_memory_track__ === 'function' ? __host_memory_track__ : function(){};
@@ -1368,6 +1375,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     const hostSizeOfBuiltinResult = typeof __host_sizeOfBuiltinResult__ === 'function' ? __host_sizeOfBuiltinResult__ : function() { return 0; };
     const hostIsBuiltinMethod = typeof __host_isBuiltinMethod__ === 'function' ? __host_isBuiltinMethod__ : function() { return false; };
     const hostChainedByScript = typeof __host_chainedByScript__ === 'function' ? __host_chainedByScript__ : function(method, made) { return made; };
+    const hostScriptJobs = __host_scriptJobs__;
+    const hostPrepareRealmChecks = __host_prepareRealmChecks__;
     const hostReadByScript = typeof __host_readByScript__ === 'function' ? __host_readByScript__ : function(holder, property, value) { return value; };
     // Fail closed without the classifier: every built-in method of host data counts as mutating.
     const hostIsMutatingBuiltin = typeof __host_isMutatingBuiltin__ === 'function' ? __host_isMutatingBuiltin__ : function() { return true; };
@@ -1400,6 +1409,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try { delete globalThis.__host_memory_track__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_invokeGlobal__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_isBuiltinMethod__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_scriptJobs__; } catch (e) { /* ignore */ }
+    try { delete globalThis.__host_prepareRealmChecks__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_chainedByScript__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_readByScript__; } catch (e) { /* ignore */ }
     try { delete globalThis.__host_sizeOfBuiltinResult__; } catch (e) { /* ignore */ }
@@ -1898,13 +1909,38 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * Settle a promise of this realm the way a HOST promise settles, so the sandbox never holds
    * the host promise (whose 'then', 'catch' and 'finally' are host functions). A rejection
    * reason is a host value like any other, so it goes through launderThrown.
+   * The script goes on right after it (see ScriptJobs.settle in ../script-jobs).
    */
   function adoptHostPromise(hostPromise) {
     return new __ag_Promise(function(resolve, reject) {
-      hostPromise.then(resolve, function(reason) {
-        reject(launderThrown(reason));
+      hostPromise.then(function(value) {
+        hostScriptJobs.settle(function() { resolve(value); });
+      }, function(reason) {
+        hostScriptJobs.settle(function() { reject(launderThrown(reason)); });
       });
     });
+  }
+
+  /**
+   * A promise of the script's realm that settles like one of this realm. Where the script has a queue of
+   * its own it waits for it there, and goes on when the host has it run (see ../script-jobs).
+   */
+  function promiseForScript(promise) {
+    var own = newScriptPromise();
+    function settleWith(settle) {
+      return function(value) {
+        hostScriptJobs.settle(function() {
+          try {
+            settle(toScriptValue(value));
+          } catch (thrown) {
+            own.reject(launderThrown(thrown));
+          }
+        });
+      };
+    }
+    promise.then(settleWith(own.resolve), settleWith(own.reject));
+    scriptValues.add(own.promise);
+    return own.promise;
   }
 
   // Host bridge calls that have not been started yet (see deferHostCall).
@@ -1981,6 +2017,14 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       if (proto === hostObjectPrototype) return OWNER_HOST;
     }
     return OWNER_UNKNOWN;
+  }
+
+  function isScriptPromise(value) {
+    try {
+      return __ag_ReflectGetPrototypeOf(value) === innerPromisePrototype;
+    } catch (e) {
+      return false;
+    }
   }
 
   function belongsToScript(value) {
@@ -3189,6 +3233,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return cache.get(obj);
     }
 
+    // A promise of the script's realm is held without the membrane, like the ones its async functions make. (To
+    // wait for one behind it is to read its 'then', and where that is refused nobody has the promise any more)
+    if (!host && isScriptPromise(obj)) {
+      return obj;
+    }
+
     // However the script came by it: read, answered by a method, or an item of what it goes through
     if (host && typeof obj === 'function' && hostCompilesSource(obj)) {
       return createSecureProxy(refuseCompiling, depth + 1, false);
@@ -3353,6 +3403,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // already calls it on that object, and a bare host function has no receiver to honor. The
     // host sanitizes the arguments into plain host data before the function sees them.
     var outcome = hostInvokeGlobal(target, undefined, args);
+    __ag_deadlineChecks.callbackReturned();
     if (typeof outcome === 'string') {
       return createSecureProxy(decodeGlobalFunctionResult(outcome));
     }
@@ -3501,6 +3552,11 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return false;
   }
 
+  /** The deadline check of the script's realm */
+  function checkDeadline() {
+    __ag_deadlineChecks.builtIn();
+  }
+
   /** Whether a value has the internal slot that a built-in's valueOf reads. */
   function hasSlot(valueOf, value) {
     try {
@@ -3542,7 +3598,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var TOO_LARGE = {};
   // More members to visit than the limit has bytes: a tool request is refused, a console object is written as text
   var TOO_MANY = {};
-  var textWithin = ${TEXT_WITHIN_SOURCE}(__ag_ArrayIsArray, __ag_String, WeakSet, __ag_objectCreate, TOO_LARGE);
+  var textWithin = ${TEXT_WITHIN_SOURCE}(__ag_ArrayIsArray, __ag_String, WeakSet, __ag_objectCreate, TOO_LARGE, checkDeadline);
   var utf8Length = ${UTF8_LENGTH_SOURCE}(__ag_StringCharCodeAt);
   function stringifyWithin(value, limit) {
     var bytes = 0;
@@ -3550,9 +3606,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var root = true;
     return __ag_JSONStringify(value, function(key, member) {
       if (++visits > limit) throw TOO_MANY;
+      if (visits % ${MEMBERS_PER_TICK} === 0) checkDeadline();
       // A String or Number object is written as what it converts to; converted here, the way
-      // JSON.stringify converts it and once, so the count is of what is written.
-      if (member !== null && typeof member === 'object') {
+      // JSON.stringify converts it and once, so the count is of what is written. (An array is neither)
+      if (member !== null && typeof member === 'object' && !__ag_ArrayIsArray(member)) {
         if (hasSlot(__ag_StringValueOf, member)) member = __ag_String(member);
         else if (hasSlot(__ag_NumberValueOf, member)) member = +member;
       }
@@ -3594,6 +3651,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
    * limit, operation-name and suspicious-sequence checks, invalid arguments) still throw.
    */
   function innerCallTool(toolName, args, options) {
+    // (The call can take long, as long texts are measured, written and read)
+    __ag_deadlineChecks.builtIn(true);
     // Check if aborted
     if (hostAbortCheck()) {
       throw createSafeError('Execution aborted');
@@ -3619,6 +3678,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     try {
       sanitizedArgs = JSON.parse(stringifyWithin(args, toolBridgeMaxPayloadBytes));
     } catch (e) {
+      // (Throws again where the time is over)
+      checkDeadline();
       if (e === TOO_LARGE || e === TOO_MANY) {
         throw createSafeError('Tool request exceeds maximum size (' + toolBridgeMaxPayloadBytes + ' bytes)');
       }
@@ -3754,7 +3815,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // Note: We can't just wrap the promise because Promise.then/catch/finally must work
     // Instead, we chain the promise to wrap the result
     // The object that reports success or failure is made here, whoever owns the data in it.
-    return createSecureProxy(promise.then(function(result) {
+    return promiseForScript(promise.then(function(result) {
       return createSecureProxy(result, 0, hostOwnedResult && throwOnError);
     }, function(error) {
       throw launderThrown(error);
@@ -3985,6 +4046,12 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     return innerParallelRuntime(items, len, fn);
   }
 
+  function parallelForScript(items, fn) {
+    // Thrown, not a rejected promise: that would not end the built-in this is called from (see ../realm-checked-built-ins)
+    if (hostAbortCheck()) throw createSafeError('Execution aborted');
+    return promiseForScript(innerParallel(items, fn));
+  }
+
   /**
    * Rate-limited console for inner VM
    */
@@ -4018,6 +4085,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
               if (text === undefined) text = '';
             } catch (e) {
               if (e === TOO_LARGE) throw e;
+              // (Throws again where the time is over)
+              checkDeadline();
               // An object JSON cannot write within the room is written as text, within the room too
               text = textWithin(a, room);
             }
@@ -4046,7 +4115,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
         }
       } finally {
         // (Also when the console of the host throws: it has had the thread all the same)
-        __ag_deadlineChecks.consoleCallReturned();
+        __ag_deadlineChecks.callbackReturned();
       }
     };
   }
@@ -4067,7 +4136,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     var writeToSink = createSecureProxy(function(level, line) {
       __ag_deadlineChecks.consoleCallStarts();
       hostConsoleSink(level, line);
-      __ag_deadlineChecks.consoleCallReturned();
+      __ag_deadlineChecks.callbackReturned();
     });
     return installConsole(writeToSink, maxConsoleCalls, maxConsoleBytes);
   }
@@ -4085,8 +4154,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // valueOf, hasOwnProperty, __lookupGetter__, ... were THIS realm's Object.prototype members:
   // raw parent-realm functions in the script's hands, with no membrane in between.
   var innerContext = vm.createContext(__ag_objectCreate(null), {
-    codeGeneration: { strings: false, wasm: false }
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: hostScriptJobs.contextOptions.microtaskMode
   });
+  hostScriptJobs.open(innerContext);
 
   // The inner realm captures no stack traces, at every security level (see ../realm-stack): the
   // first thing that runs there, while its Error is the intrinsic one.
@@ -4107,6 +4178,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var __ag_installProxyGuard = new vm.Script(${JSON.stringify(REALM_PROXY_GUARD_SOURCE)}, {
     filename: 'inner-proxy-guard.js'
   }).runInContext(innerContext);
+
+  // Puts the deadline check into the built-ins (see ../realm-checked-built-ins), later on
+  var realmChecks = hostPrepareRealmChecks(innerContext);
 
   // The inner half of the membrane (see INNER_REALM_GUARD_SOURCE): makes the proxies, and wraps
   // every function of this realm or of the host that inner-realm code is handed directly.
@@ -4156,14 +4230,24 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       'return function() { return apply(bind, function() {}, []); }; })()',
     { filename: 'inner-constructor-shell.js' }
   ).runInContext(innerContext);
+  // A promise of that realm, with what settles it (see promiseForScript)
+  var newScriptPromise = new vm.Script(
+    '(function() { "use strict"; var RealmPromise = Promise; return function() { ' +
+      'var own = { __proto__: null, promise: undefined, resolve: undefined, reject: undefined }; ' +
+      'own.promise = new RealmPromise(function(resolve, reject) { own.resolve = resolve; own.reject = reject; }); ' +
+      'return own; }; })()',
+    { filename: 'inner-promise.js' }
+  ).runInContext(innerContext);
   var innerObjectPrototype = new vm.Script('Object.prototype', {
     filename: 'inner-object-prototype.js'
   }).runInContext(innerContext);
+  var innerPromisePrototype = new vm.Script('Promise.prototype', {
+    filename: 'inner-promise-prototype.js'
+  }).runInContext(innerContext);
 
-  // The script's cooperative deadline (see ../deadline-guard): the inner realm's __safe_tick,
-  // which the transformed script calls at every function entry and loop iteration. vm's timeout
-  // below only covers the script up to its first await, and is not set where the script can call
-  // the application.
+  // The script's cooperative deadline (see ../deadline-guard): the inner realm's __safe_tick, which the
+  // transformed script calls at every function entry and loop iteration, and the built-ins as well.
+  // vm's timeout ends what passes no check, where the script cannot call the application (see ../script-jobs).
   // What that script evaluates to also ends the checks: called when the script has settled, end()
   // makes whatever the script left behind stop at its next function entry or loop iteration.
   var __ag_deadlineChecks = new vm.Script(${JSON.stringify(realmTickSource(innerTimeout))}, {
@@ -4350,6 +4434,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   }).runInContext(innerContext);
   try { delete innerContext['__host_is_boxed__']; } catch (e) { /* ignore */ }
 
+  // Before the accounting, which works with what these leave in the realm
+  var definedBefore = __ag_ReflectOwnKeys(innerContext);
+  realmChecks.intoLists(__ag_deadlineChecks.builtIn);
+  // The constructors that got a stand-in by that. They have become properties of this object, but are none that the
+  // runtime gives the script (see generateSanitizeContextCode)
+  var replacedBuiltIns = __ag_objectCreate(null);
+  __ag_ReflectOwnKeys(innerContext).forEach(function(name) {
+    if (definedBefore.indexOf(name) < 0) replacedBuiltIns[name] = innerContext[name];
+  });
+
   // Arrays that grow are accounted for like strings that grow (see ../realm-memory), and the
   // helpers the transformed code calls around an array literal with spreads are defined. Always:
   // without a memory limit the helpers count nothing.
@@ -4357,9 +4451,8 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   var __ag_realmAccounting = new vm.Script(${JSON.stringify(realmArrayAccountingSource(memoryLimit, setsArrayConstructor))}, {
     filename: 'inner-array-accounting.js'
   }).runInContext(innerContext);
-  if (hostReceiveRealmAccounting !== null) {
-    hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted, __ag_deadlineChecks.end);
-  }
+  realmChecks.afterAccounting();
+  if (hostReceiveRealmAccounting !== null) hostReceiveRealmAccounting(__ag_realmAccounting, __ag_deadlineChecks.payNoted);
   __ag_deadlineChecks.payTo(__ag_realmAccounting.hand);
 
   noteListIterators(new vm.Script('[]').runInContext(innerContext));
@@ -4368,7 +4461,7 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     filename: 'inner-for-of.js'
   }).runInContext(innerContext)(__ag_innerMembrane.wrap(startForOf, false), __ag_realmAccounting.oneByOne);
 
-  new vm.Script(${JSON.stringify(realmSafeGlobalsSource(memoryLimit))}, {
+  var innerCollections = new vm.Script(${JSON.stringify(realmSafeGlobalsSource(memoryLimit))}, {
     filename: 'inner-safe-globals.js'
   }).runInContext(innerContext);
 
@@ -4453,6 +4546,9 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       });
     }
   })();
+
+  // The deadline check in the built-ins (see ../realm-checked-built-ins): before the freeze as well
+  realmChecks.intoBuiltIns(__ag_deadlineChecks.builtIn, innerCollections, __ag_realmAccounting);
 
   // HARDENING 4: Block legacy prototype methods in INNER VM
   // MUST run before freeze!
@@ -4572,10 +4668,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     __safe_for: createSecureProxy(innerFor),
     __safe_while: createSecureProxy(innerWhile),
     __safe_doWhile: createSecureProxy(innerDoWhile),
-    __safe_parallel: createSecureProxy(innerParallel),
+    __safe_parallel: createSecureProxy(parallelForScript),
     __safe_console: hostConsoleSink ? createHandlerConsole() : createSecureProxy(innerConsole),
     callTool: createSecureProxy(innerCallTool),
-    parallel: createSecureProxy(innerParallel),
+    parallel: createSecureProxy(parallelForScript),
     // Loop transformation runtime support
     __maxIterations: ${maxIterations}
   };
@@ -4704,8 +4800,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
       return made;
     } }[name];
   });
+  // Where the script runs without a watchdog, what goes through an iterator makes the deadline check at each step
+  const checkedSteps = innerContext[${JSON.stringify(REALM_STEPS_FN)}];
   SafeObject.fromEntries = { fromEntries(items) {
-    var made = Object.fromEntries(items);
+    var made = Object.fromEntries(checkedSteps === undefined ? items : checkedSteps(items));
     if (!(memoryLimit > 0)) return made;
     var bytes = ${PRICES.object};
     __ag_ReflectOwnKeys(made).forEach(function(key) {
@@ -4730,6 +4828,18 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   };
 
   SafeObject.prototype = Object.prototype;
+  if (checkedSteps !== undefined) {
+    // And so does each of these when it is called. The ones of the inner realm have the check (see ../realm-checked-built-ins)
+    safeObjectMethods.concat('create').forEach(function(name) {
+      const method = SafeObject[name];
+      if (typeof method !== 'function') return;
+      SafeObject[name] = { [name]() {
+        __ag_deadlineChecks.builtIn();
+        return __ag_ReflectApply(method, undefined, arguments);
+      } }[name];
+      Object.defineProperty(SafeObject[name], 'length', { value: method.length, configurable: true });
+    });
+  }
 
   // Block dangerous methods with helpful errors
   for (var i = 0; i < DANGEROUS_OBJECT_STATIC_METHODS.length; i++) {
@@ -4976,10 +5086,10 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
     // arrow function inside it), an assignment to an undeclared name is an error instead of a new
     // global, a write that cannot happen throws instead of being silently dropped, and a function
     // of the script has no \`caller\` or \`arguments.callee\` to walk the stack with.
-    '(async function() { "use strict"; ' +
+    ${JSON.stringify(START_OF_MAIN)} + 'async function() { "use strict"; ' +
     __ag_stackHardenPrefix +
     userCode +
-    ' return typeof __ag_main === "function" ? await __ag_main() : undefined; })()';
+    ' return typeof __ag_main === "function" ? await __ag_main() : undefined; })';
 
   var script = new vm.Script(wrappedCode, { filename: 'inner-agentscript.js' });
 
@@ -5003,20 +5113,16 @@ export function generateParentVmBootstrap(options: ParentVmBootstrapOptions): st
   // Note: codeGeneration is set in createContext(), not runInContext()
   var result;
   try {
-    ${withoutVmTimeout ? '__ag_deadlineChecks.scriptStarts();' : ''}
-    var started = script.runInContext(innerContext, {
-      timeout: ${withoutVmTimeout ? 'undefined' : innerTimeout},
-      breakOnSigint: true
-    });
-    __ag_deadlineChecks.startIsOver();
-    result = await started;
+    result = await hostScriptJobs.start(function(timeout) {
+      return script.runInContext(innerContext, { timeout: timeout, breakOnSigint: true });
+    }, __ag_deadlineChecks);
   } finally {
     // The execution is over, whichever way: nothing the script left behind runs on from here
-    // (Where the host can end the realm it does, once it has read the result: that runs the script's getters)
-    if (hostReceiveRealmAccounting === null) try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
+    // (The getters of the result do while the host reads it, see ../script-jobs)
+    try { __ag_deadlineChecks.end(); } catch (e) { /* the realm is gone */ }
   }
 
   return result;
-})();
+});
 `.trim();
 }

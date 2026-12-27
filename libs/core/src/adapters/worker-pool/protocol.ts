@@ -157,6 +157,8 @@ export interface ExecuteMessage {
   code: string;
   /** Serialized execution config */
   config: SerializedConfig;
+  /** When the time of the script is over, on the clock of `Date.now()`: waiting for a free worker counts */
+  deadline?: number;
 }
 
 /**

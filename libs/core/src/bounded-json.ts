@@ -11,6 +11,12 @@
  * @packageDocumentation
  */
 
+/**
+ * How many members a walk through a value of a script goes through for one check of its deadline (see ./deadline-guard).
+ * A value referenced many times makes a long walk of few steps of the script.
+ */
+export const MEMBERS_PER_TICK = 32;
+
 const JSONStringify = JSON.stringify;
 const ReflectApply = Reflect.apply;
 const ArrayIsArray = Array.isArray;
@@ -54,8 +60,8 @@ export class JsonTraversalLimitError extends Error {
   }
 }
 
-/** `value` as `String` writes it, or a JsonTooLargeError past `limit` chars; an array is joined here, visiting at most `limit + 1` elements. */
-export function textWithin(value: unknown, limit: number): string {
+/** `value` as `String` writes it, or a JsonTooLargeError past `limit` chars; an array is joined here, visiting at most `limit + 1` elements. (`tick`: see {@link stringifyWithin}) */
+export function textWithin(value: unknown, limit: number, tick?: () => void): string {
   if (!Array.isArray(value)) {
     const converted = String(value);
     if (converted.length > limit) throw new JsonTooLargeError(limit);
@@ -76,6 +82,7 @@ export function textWithin(value: unknown, limit: number): string {
       continue;
     }
     if (++visits > limit + 1) throw new JsonTooLargeError(limit);
+    if (tick && visits % MEMBERS_PER_TICK === 0) tick();
     const index = top.next++;
     if (index > 0) {
       text += ',';
@@ -120,17 +127,20 @@ function hasSlot(valueOf: () => unknown, value: unknown): boolean {
  * undefined). The work cap allows at least 10,000 visits and at most 1,000,000. A traversal
  * refusal raises {@link JsonTraversalLimitError}. Any other error of `JSON.stringify` (a cycle, a BigInt,
  * a getter that throws) is thrown as it is.
+ *
+ * @param tick The deadline check of the script the value belongs to, made every {@link MEMBERS_PER_TICK} members
  */
-export function stringifyWithin(value: unknown, limit: number): string | undefined {
+export function stringifyWithin(value: unknown, limit: number, tick?: () => void): string | undefined {
   let bytes = 0;
   let visits = 0;
   const maxVisits = Math.max(10_000, Math.min(1_000_000, limit * 10));
   let root = true;
   return JSONStringify(value, function (this: unknown, key: string, member: unknown): unknown {
     if (++visits > maxVisits) throw new JsonTraversalLimitError(maxVisits);
+    if (tick && visits % MEMBERS_PER_TICK === 0) tick();
     // A String or Number object is written as what it converts to; converted here, the way
-    // JSON.stringify converts it and once, so the count is of what is written.
-    if (member !== null && typeof member === 'object') {
+    // JSON.stringify converts it and once, so the count is of what is written. (An array is neither)
+    if (member !== null && typeof member === 'object' && !ArrayIsArray(member)) {
       if (hasSlot(StringValueOf, member)) member = String(member);
       else if (hasSlot(NumberValueOf, member)) member = Number(member);
     }

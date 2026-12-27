@@ -120,7 +120,7 @@ describe('the limit of the second memory total', () => {
 });
 
 describe('the costs of a deadline check', () => {
-  const { object, member, list, made, other, newMember, generator, variable, instance } = PRICES;
+  const { object, member, list, made, promise, other, newMember, generator, variable, instance } = PRICES;
   const injected = (source: string): string => {
     const ast = parse(source);
     injectDeadlineChecks(ast, parse, true);
@@ -178,11 +178,11 @@ describe('the costs of a deadline check', () => {
       'function f(...all) { return arguments; }',
       `function f(...all) { __ag_tick(${object + 2 * list} + 8 * all.length + 8 * arguments.length); return arguments; }`,
     ],
-    ['the start of an async function', 'f = async () => 1;', `f = async () => { __ag_tick(${made}); return 1; };`],
+    ['the start of an async function', 'f = async () => 1;', `f = async () => { __ag_tick(${promise}); return 1; };`],
     [
       'the variables of an async function, which are kept while it waits',
       'f = async (a) => { const [b] = a; };',
-      `f = async a => { __ag_tick(${made + 2 * variable}); const [b] = a; };`,
+      `f = async a => { __ag_tick(${promise + 2 * variable}); const [b] = a; };`,
     ],
     [
       'the variables a function inside reads',
@@ -479,9 +479,9 @@ describe('what a built-in of the host answered with', () => {
 });
 
 describe('what the syntax of a program copies', () => {
-  const measured = (source: string): string => {
+  const measured = (source: string, calls = false): string => {
     const ast = parse(source);
-    measureHandedOver(ast, { bigInts: namesBigInts(ast) });
+    measureHandedOver(ast, { bigInts: namesBigInts(ast), calls });
     return text(ast);
   };
   /** How an error that leaves is measured, from a part of that number on */
@@ -628,5 +628,18 @@ describe('what the syntax of a program copies', () => {
     ],
   ])('%s', (_what, source, expected) => {
     expect(measured(source)).toBe(expected);
+  });
+
+  it('counts a call of an async function until it has ended, and not one of a generator', () => {
+    const start = names('__ag_caught', '__ag_begins', '__ag_ends');
+    const ends =
+      'catch (__ag_part0) { try { __ag_caught(__ag_part0); } catch (__ag_part1) { __ag_part0 = __ag_part1; } throw __ag_part0; } finally { __ag_ends(); }';
+    expect(measured('f = async () => { g(); };', true)).toBe(
+      `${start}f = async () => { __ag_begins(); try { g(); } ${ends} };`,
+    );
+    expect(measured('f = async (a) => a;', true)).toBe(
+      `${start}f = async a => { __ag_begins(); try { return a; } ${ends} };`,
+    );
+    expect(measured('async function* g() { a(); }', true)).toBe(measured('async function* g() { a(); }'));
   });
 });

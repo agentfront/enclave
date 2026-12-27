@@ -1,7 +1,11 @@
 import { numericLiteral } from './enclave-options';
 import { COLLECTION_ENTRY_BYTES } from './memory-tracker';
 
-/** Source that defines the realm's `__safe_` Set, Map and error types; `add` and `set` charge each new entry. */
+/**
+ * Source that defines the realm's `__safe_` Set, Map and error types; `add` and `set` charge each new entry. Its value is
+ * the list of the prototypes of the two collections, for the deadline check (see `RealmChecks.intoBuiltIns`, which
+ * freezes them).
+ */
 export function realmSafeGlobalsSource(memoryLimit: number): string {
   return `
 (function (memoryLimit, track) {
@@ -56,6 +60,7 @@ export function realmSafeGlobalsSource(memoryLimit: number): string {
     return items;
   }
 
+  var prototypes = [];
   function makeCollection(BuiltIn, name, readerNames, grow, toJSON) {
     var builtInPrototype = BuiltIn.prototype;
     var prototype = {};
@@ -76,7 +81,9 @@ export function realmSafeGlobalsSource(memoryLimit: number): string {
     defineProperty(prototype, 'size', { get: sizeGetter, configurable: true });
     defineProperty(prototype, toStringTagSymbol, { value: name, configurable: true });
     defineProperty(Collection, 'name', { value: name, configurable: true });
-    Collection.prototype = freeze(prototype);
+    Collection.prototype = prototype;
+    // (The accounting would count a \`push\` as the script's)
+    prototypes[prototypes.length] = prototype;
     return freeze(Collection);
   }
 
@@ -124,6 +131,7 @@ export function realmSafeGlobalsSource(memoryLimit: number): string {
     // Configurable: a custom global of the same name is defined after it, under its __safe_ name too
     defineProperty(globalThis, safeGlobals[g][0], { value: safeGlobals[g][1], configurable: true });
   }
+  return prototypes;
 })(
   ${numericLiteral('memoryLimit', memoryLimit)},
   (typeof __host_memory_track__ === 'function') ? __host_memory_track__ : null

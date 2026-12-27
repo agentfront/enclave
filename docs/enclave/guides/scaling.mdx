@@ -322,7 +322,7 @@ For a browser, serve the broker under the origin of the page: a path of the appl
 
 ## Performance
 
-Measure with your own scripts and tools: throughput depends on what a script does and on how long its tools take. As a baseline, a small script that makes one tool call costs about 5.9 ms per execution with the double VM on Node.js 24 and 2.7 ms on Node.js 22 (2.9 ms and 1.6 ms with the single VM), measured on arm64. See the runtime notes in the `@enclave-vm/core` README for what the numbers depend on.
+Measure with your own scripts and tools: throughput depends on what a script does and on how long its tools take. As a baseline, a small script that makes one tool call takes about 8 ms of CPU time with the double VM on Node.js 24.22 and 26, 10 ms on Node.js 22 and 20 ms on Node.js 24 before 24.22.0 (6 ms, 7 ms and 13 ms with the single VM), measured on a busy arm64 machine. See the runtime notes in the `@enclave-vm/core` README for what the numbers depend on.
 
 ## Monitoring at Scale
 
