@@ -1,17 +1,18 @@
 /**
- * When a script's own deadline checks read the clock (see ../deadline-guard): every 256th check, and
- * more often until the first `await` of a script that is started without the `timeout` of `vm`. The
- * clock of these tests is a number that a test moves on, so nothing here depends on the machine.
+ * When a script's own deadline checks read the clock (see ../deadline-guard): every 256th check, and far more often where
+ * no watchdog of the engine stands behind them. The clock of these tests is a number that a test moves on, so nothing here
+ * depends on the machine.
  */
 
 import * as vm from 'node:vm';
 import {
-  MAX_TICKS_PER_CLOCK_CHECK_AT_START,
+  MAX_TICKS_WITHOUT_WATCHDOG,
   realmTickSource,
   TICKS_PER_CLOCK_CHECK,
   type RealmDeadlineChecks,
 } from '../deadline-guard';
 import { Enclave } from '../enclave';
+import { LAST_STEPS_MS } from '../execution-deadline';
 
 const TIMEOUT = 800;
 const TIMED_OUT = `Script execution timed out after ${TIMEOUT}ms`;
@@ -43,6 +44,14 @@ function realm() {
   return { clock, checks, passes };
 }
 
+/** The checks of a script that has started without a watchdog */
+function realmAlone() {
+  const made = realm();
+  made.checks.scriptStarts();
+  made.checks.goOnAlone();
+  return made;
+}
+
 /** Starts a console line: what ended the script instead, or `undefined` */
 function lineStarts(checks: RealmDeadlineChecks): unknown {
   try {
@@ -53,40 +62,43 @@ function lineStarts(checks: RealmDeadlineChecks): unknown {
   }
 }
 
-describe('deadline checks until the first await, without the timeout of vm', () => {
+describe('deadline checks without a watchdog', () => {
   it('ends steps that take long at the timeout', () => {
-    const { checks, passes } = realm();
-    checks.scriptStarts();
+    const { passes } = realmAlone();
     expect(passes(200, 14)).toBe(Math.floor(TIMEOUT / 14));
   });
 
   it('notices within a few steps that they take long after many quick ones', () => {
-    const { checks, passes } = realm();
-    checks.scriptStarts();
+    const { passes } = realmAlone();
     expect(passes(10_000, 0)).toBe(10_000);
     const passed = passes(200, 14);
     expect(passed).toBeGreaterThanOrEqual(Math.floor(TIMEOUT / 14));
-    expect(passed).toBeLessThan(Math.floor(TIMEOUT / 14) + MAX_TICKS_PER_CLOCK_CHECK_AT_START);
+    expect(passed).toBeLessThan(Math.floor(TIMEOUT / 14) + MAX_TICKS_WITHOUT_WATCHDOG);
   });
 
   it('ends the script at the fourth step at the latest when steps longer than the timeout follow quick ones', () => {
-    const { checks, passes } = realm();
-    checks.scriptStarts();
+    const { passes } = realmAlone();
+    expect(passes(10_000, 0)).toBe(10_000);
+    expect(passes(100, TIMEOUT)).toBeLessThan(4);
+  });
+
+  it('does so after an await as well', async () => {
+    const { passes } = realmAlone();
+    expect(passes(100, 0)).toBe(100);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(passes(10_000, 0)).toBe(10_000);
     expect(passes(100, TIMEOUT)).toBeLessThan(4);
   });
 
   it('reads the clock seldom while the steps are quick', () => {
-    const { clock, checks, passes } = realm();
-    checks.scriptStarts();
+    const { clock, passes } = realmAlone();
     clock.readings = 0;
     passes(16_000, 0);
-    expect(clock.readings).toBeLessThan(16_000 / MAX_TICKS_PER_CLOCK_CHECK_AT_START + 10);
+    expect(clock.readings).toBeLessThan(16_000 / MAX_TICKS_WITHOUT_WATCHDOG + 10);
   });
 
   it('starts no console line after the timeout, whether or not the check before it has read the clock', () => {
-    const { clock, checks, passes } = realm();
-    checks.scriptStarts();
+    const { clock, checks, passes } = realmAlone();
     // (After these the next check does not read it)
     expect(passes(8, 0)).toBe(8);
     clock.time += TIMEOUT;
@@ -99,16 +111,8 @@ describe('deadline checks until the first await, without the timeout of vm', () 
     const { clock, checks, passes } = realm();
     clock.time += 2 * TIMEOUT;
     checks.scriptStarts();
+    checks.goOnAlone();
     expect(passes(200, 100)).toBe(TIMEOUT / 100 - 1);
-  });
-
-  it('goes back to every 256th check when the start is over', () => {
-    const { clock, checks, passes } = realm();
-    checks.scriptStarts();
-    passes(3, 10);
-    checks.startIsOver();
-    clock.time += TIMEOUT;
-    expect(passes(1000, 0)).toBe(TICKS_PER_CLOCK_CHECK - 1);
   });
 });
 
@@ -119,50 +123,115 @@ describe('deadline checks of every other script', () => {
     expect(passes(1000, 0)).toBe(TICKS_PER_CLOCK_CHECK - 1);
   });
 
-  it('end the script at the next check when the timeout passes in a console call', () => {
+  it('end the script at the next check when the timeout passes in a callback of the application', () => {
     const { clock, checks, passes } = realm();
     checks.consoleCallStarts();
     clock.time += TIMEOUT;
-    checks.consoleCallReturned();
+    checks.callbackReturned();
     expect(passes(1000, 0)).toBe(0);
   });
 
-  it('end the script at the next check when the timeout passes after a console call, and it keeps the thread', () => {
+  it('end the script at the next check when the timeout passes in a built-in that can take long', () => {
     const { clock, checks, passes } = realm();
-    checks.consoleCallStarts();
-    checks.consoleCallReturned();
-    expect(passes(10, 0)).toBe(10);
-    checks.consoleCallStarts();
-    checks.consoleCallReturned();
+    checks.builtIn(true);
     clock.time += TIMEOUT;
-    // (Another line is not started)
+    expect(passes(1000, 0)).toBe(0);
+  });
+
+  it('start no console line after the timeout', () => {
+    const { clock, checks, passes } = realm();
+    expect(lineStarts(checks)).toBeUndefined();
+    checks.callbackReturned();
+    expect(passes(10, 0)).toBe(10);
+    clock.time += TIMEOUT;
     expect(lineStarts(checks)).toBe(TIMED_OUT);
     expect(passes(1000, 0)).toBe(0);
   });
 
-  it('end the script at the next check after a short await when the timeout passes in a console call', async () => {
+  it('end the script at the next check after a short await when the timeout passes in a callback of the application', async () => {
     const { clock, checks, passes } = realm();
-    checks.consoleCallStarts();
     clock.time += TIMEOUT;
-    checks.consoleCallReturned();
+    checks.callbackReturned();
     await undefined;
     await undefined;
     expect(passes(1000, 0)).toBe(0);
   });
+});
 
-  it('count on when it waited in between, and after a console call that started late', async () => {
-    const { clock, checks, passes } = realm();
-    const writeLine = (ms: number) => {
-      checks.consoleCallStarts();
-      clock.time += ms;
-      checks.consoleCallReturned();
-    };
-    writeLine(TIMEOUT / 4);
-    writeLine(TIMEOUT / 4);
-    await new Promise((resolve) => setImmediate(resolve));
-    clock.time += TIMEOUT;
-    writeLine(TIMEOUT / 4);
-    expect(passes(1000, 0)).toBe(TICKS_PER_CLOCK_CHECK - 1);
+describe.each([
+  ['with a watchdog', realm],
+  ['without one', realmAlone],
+])('the end of the time of a script (%s)', (_kind, make) => {
+  /** The next check reads the clock */
+  const passesOne = ({ checks, passes }: ReturnType<typeof realm>): boolean => {
+    checks.callbackReturned();
+    return passes(1, 0) === 1;
+  };
+
+  it('is noticed when the script has answered, also between two checks', () => {
+    const { clock, checks } = make();
+    clock.time += TIMEOUT - 1;
+    expect(checks.isTimeOver()).toBe(false);
+    clock.time += 1;
+    expect(checks.isTimeOver()).toBe(true);
+  });
+
+  it('is not taken back when the script catches what a check threw', () => {
+    const made = make();
+    made.clock.time += TIMEOUT;
+    expect(passesOne(made)).toBe(false);
+    expect(made.checks.resultArrives()).toBe(false);
+    expect(passesOne(made)).toBe(false);
+    expect(made.checks.isTimeOver()).toBe(true);
+  });
+
+  it('leaves some time to finish with a result that arrives later', () => {
+    const made = make();
+    made.clock.time += 2 * TIMEOUT;
+    made.checks.resultArrives();
+    made.clock.time += LAST_STEPS_MS - 1;
+    expect(passesOne(made)).toBe(true);
+    expect(lineStarts(made.checks)).toBeUndefined();
+    expect(made.checks.isTimeOver()).toBe(false);
+    made.clock.time += 1;
+    expect(passesOne(made)).toBe(false);
+  });
+
+  it('leaves that time once for all results, however long the script waits for them', () => {
+    const made = make();
+    made.clock.time += TIMEOUT;
+    for (let i = 0; i < 2; i++) {
+      expect(made.checks.resultArrives()).toBe(true);
+      expect(passesOne(made)).toBe(true);
+      // (No check follows this step)
+      made.clock.time += LAST_STEPS_MS / 2 - 1;
+      made.checks.stepsAreDone();
+      made.clock.time += TIMEOUT;
+    }
+    expect(made.checks.resultArrives()).toBe(true);
+    made.clock.time += 1;
+    expect(passesOne(made)).toBe(true);
+    made.clock.time += 1;
+    expect(passesOne(made)).toBe(false);
+  });
+
+  it('delivers no result when that time is used up', () => {
+    const made = make();
+    made.clock.time += TIMEOUT;
+    expect(made.checks.resultArrives()).toBe(true);
+    // (Another one that comes while the script goes on with the first)
+    expect(made.checks.resultArrives()).toBe(true);
+    made.clock.time += LAST_STEPS_MS;
+    made.checks.stepsAreDone();
+    expect(made.checks.resultArrives()).toBe(false);
+  });
+
+  it('is no matter of a result that arrives in time', () => {
+    const made = make();
+    made.clock.time += TIMEOUT - 1;
+    made.checks.resultArrives();
+    made.clock.time += 1;
+    expect(passesOne(made)).toBe(false);
   });
 });
 

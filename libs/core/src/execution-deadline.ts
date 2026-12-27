@@ -33,6 +33,8 @@
  */
 
 import { CallRefusedError } from './refused-call';
+import { createSafeError } from './safe-error';
+import type { ExecutionContext } from './types';
 
 /**
  * How long a script gets, after the deadline, to finish with the result of the last host call
@@ -40,6 +42,9 @@ import { CallRefusedError } from './refused-call';
  * for an adapter of the application's that runs the script somewhere else.
  */
 export const IDLE_GRACE_MS = 250;
+
+/** What a script gets, in milliseconds, for its steps with a result that arrives after the deadline */
+export const LAST_STEPS_MS = 100;
 
 /** The longest delay a timer takes; a longer wait is treated as this one */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -53,6 +58,51 @@ export class ExecutionAbortedError extends CallRefusedError {
   constructor(message = 'Execution aborted') {
     super(message, 'EXECUTION_ABORTED');
   }
+}
+
+/**
+ * Refuses the script what it asks the host for, where its run is over: with the timeout if its own time is, as its own
+ * checks do, and otherwise (it goes on with a late result, or the enclave was disposed) with "Execution aborted"
+ */
+export function refuseWhenOver(context: Pick<ExecutionContext, 'aborted' | 'refusedForTime'>): void {
+  if (!context.aborted) return;
+  context.refusedForTime?.();
+  throw createSafeError('Execution aborted');
+}
+
+/** The same for a call that is answered: where the time is over, the script does not go on with the answer */
+export function isRunOver(context: Pick<ExecutionContext, 'aborted' | 'refusedForTime'>): boolean {
+  if (!context.aborted) return false;
+  try {
+    context.refusedForTime?.();
+  } catch {
+    // Its checks have seen that the time is over, and end it
+  }
+  return true;
+}
+
+/**
+ * Calls `over` when the time is over. The timer looks at the time when it comes, as a script that starts moves it.
+ *
+ * @param time When that is, on the clock of `Date.now()`, which the script reads, and on the one of `performance.now()`,
+ *   which nobody sets
+ * @returns Stops the timer
+ */
+export function atDeadline(time: () => { deadline: number; endsAt: number }, over: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout>;
+  const left = (): number => {
+    const { deadline, endsAt } = time();
+    // (A timer can come before the script's clock is there, by a millisecond. By more only where that clock was set)
+    const behind = deadline - Date.now();
+    return Math.max(Math.ceil(endsAt - performance.now()), behind < 10 ? behind : 0, 0);
+  };
+  const look = (): void => {
+    const ms = left();
+    if (ms > 0) timer = setTimeout(look, ms);
+    else over();
+  };
+  timer = setTimeout(look, left());
+  return () => clearTimeout(timer);
 }
 
 /** What the host has in flight for one execution, and when that makes the execution over */

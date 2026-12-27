@@ -48,8 +48,9 @@
  *    for its length and for each slot through an accessor, differently every time: where a
  *    decision rests on it, it is read here, once (its length, then each slot, with the object
  *    itself as the receiver of the read), and the built-in works on the plain copy.
- *    (`Array.from` and `Array.fromAsync` hand a mapping function one slot before they read the
- *    next: of them the length is read here, once, and each slot when the built-in asks.) `flat`
+ *    (`Array.from` hands a mapping function one slot before it reads the next: of it the
+ *    length is read here, once, and each slot when the built-in asks. `Array.fromAsync` is the
+ *    enclave's own, see ./realm-from-async.) `flat`
  *    reads the elements of arrays too, and `concat` asks every value whether it is spread,
  *    which code of the script can answer, for an array as for anything else; so the result of
  *    these two is built in the pass that counts it, and the built-in does not run (for
@@ -88,6 +89,7 @@ import { REALM_TICK_FN } from './deadline-guard';
 import { booleanLiteral, numericLiteral } from './enclave-options';
 import { handedOverLimit, MANY_MEMBERS, PRICES } from './handed-over';
 import { COLLECTION_ENTRY_BYTES, MAX_BIGINT_BITS } from './memory-tracker';
+import { REALM_FROM_ASYNC_SOURCE } from './realm-from-async';
 
 /** Bytes an array element is counted as. */
 export const ARRAY_ELEMENT_BYTES = 8;
@@ -231,7 +233,6 @@ export const REALM_ACCOUNTING_SOURCE = `
   var primitiveSymbol = Symbol.toPrimitive;
   var ordinaryToPrimitive = Date.prototype[primitiveSymbol];
   var spreadableSymbol = Symbol.isConcatSpreadable;
-  var asyncIteratorSymbol = Symbol.asyncIterator;
   var arrayIteratorProto = getPrototypeOf([][iteratorSymbol]());
   var arrayNext = arrayIteratorProto.next;
   var textIteratorProto = getPrototypeOf(''[iteratorSymbol]());
@@ -329,10 +330,15 @@ export const REALM_ACCOUNTING_SOURCE = `
 
   /** A BigInt an operator made. (One of 64 bits takes what a member or a slot is charged) */
   function handBig(value) {
-    if (limited && !fitsWord(value)) hand(PRICE.other + bitsOf(value) / 8);
+    if (!limited || fitsWord(value)) return;
+    // (Making a long one takes its time, and no other check may follow for many of them)
+    if (tick !== null) tick();
+    hand(PRICE.other + bitsOf(value) / 8);
   }
 
   function handMembers(keys) {
+    // (One call can copy any number of large objects)
+    if (tick !== null) for (var left = keys.length; left > 1000; left -= 1000) tick();
     hand(keys.length * (keys.length > ${MANY_MEMBERS} ? PRICE.copiedMember : PRICE.member));
   }
 
@@ -709,6 +715,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         if (step.done) return { done: true, value: undefined };
         var value = step.value;
         try {
+          if (tick !== null) tick();
           another(value);
           fresh(value);
         } catch (refusal) {
@@ -793,7 +800,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     var items = source.length;
     if (typeof source !== 'string' || (before + items) * BYTES + pending <= memoryLimit) return items;
     for (var i = items - 1; i > 0; i--) {
-      if (tick !== null && (i & 4095) === 0) tick();
+      if (tick !== null && (i & 255) === 0) tick();
       if ((apply(charCodeAt, source, [i]) & 0xfc00) === 0xdc00 && (apply(charCodeAt, source, [i - 1]) & 0xfc00) === 0xd800) {
         items--;
         i--;
@@ -1021,6 +1028,7 @@ export const REALM_ACCOUNTING_SOURCE = `
         if (!(index in source)) continue;
         var item = source[index];
         if (depths[top] >= 1 && isArray(item)) {
+          if (tick !== null) tick();
           // The slot gives way to what the array holds
           var length = toLength(item.length);
           slots += length - 1;
@@ -1477,65 +1485,21 @@ export const REALM_ACCOUNTING_SOURCE = `
       }
     }
 
-    // Array.fromAsync: like Array.from. How the source is read is decided here, once, and what
-    // it yields is counted as it comes. The built-in answers every failure with a promise that
-    // is rejected, never with an error at the call. So an iterator that cannot be called is
-    // handed on as the value it is, and an error the source raises while it is read here is
-    // kept and raised again by the source the built-in is given: the answer is the built-in's
-    // own, and the source is not asked a second time. The limit's refusal is not an answer of
-    // the built-in: it ends the call.
-    patch(ArrayCtor, 'fromAsync', function (original) {
-      return function fromAsync(items, mapFn, thisArg) {
-        if (items === null || items === undefined) return apply(original, this, arguments);
-        if (mapFn !== undefined && typeof mapFn !== 'function') return apply(original, this, arguments);
-        var source;
-        var receiver;
-        var length = -1;
-        var failed = false;
-        var failure;
-        try {
-          var iterate = asyncIteratorSymbol === undefined ? undefined : items[asyncIteratorSymbol];
-          var symbol = asyncIteratorSymbol;
-          if (iterate === undefined || iterate === null) {
-            iterate = items[iteratorSymbol];
-            symbol = iteratorSymbol;
-          }
-          if (iterate === undefined || iterate === null) {
-            receiver = toObject(items);
-            length = toLength(receiver.length);
-          } else {
-            var held = {};
-            held[symbol] = {
-              value: typeof iterate === 'function' ? function () { return apply(iterate, items, []); } : iterate
-            };
-            source = objectCreate(null, held);
-          }
-        } catch (error) {
-          failed = true;
-          failure = error;
-        }
-        if (!failed && length >= 0) {
-          checkLength(length, 'Array.fromAsync');
-          source = slotsOf(receiver, length);
-        }
-        if (failed) {
-          var raising = {};
-          raising[asyncIteratorSymbol === undefined ? iteratorSymbol : asyncIteratorSymbol] = {
-            get: function () { throw failure; }
-          };
-          source = objectCreate(null, raising);
-        }
-        // (It waits like an async generator)
-        hand(PRICE.generator);
-        var produced = 0;
-        var mapped = mapFn !== undefined;
-        return apply(original, this === guardedArray ? ArrayCtor : this, [source, function (value, index) {
-          produced++;
-          if (produced * BYTES > memoryLimit) refuse('Array.fromAsync', produced * BYTES);
+    // Array.fromAsync: like Array.from, each item is counted as it comes. (It waits like an async generator.) Its promise is
+    // counted before there is one: nobody would have it where that is refused
+    patch(ArrayCtor, 'fromAsync', function () {
+      var method = ${REALM_FROM_ASYNC_SOURCE}(tick === null ? function () {} : tick, {
+        begins: function () { hand(PRICE.generator + PRICE.other); },
+        length: function (length) { checkLength(length, 'Array.fromAsync'); },
+        item: function (value, count) {
+          if (count * BYTES > memoryLimit) refuse('Array.fromAsync', count * BYTES);
           charge(1);
           fresh(value);
-          return mapped ? apply(mapFn, this, [value, index]) : value;
-        }, thisArg]);
+        },
+        caught: caught
+      });
+      return function fromAsync() {
+        return apply(method, this === guardedArray ? ArrayCtor : this, arguments);
       };
     });
 
@@ -2297,7 +2261,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     }
     measureAnswers(ObjectCtor, 'keys getOwnPropertyNames assign defineProperties defineProperty freeze fromEntries getOwnPropertyDescriptor ' +
       'getOwnPropertyDescriptors getPrototypeOf groupBy hasOwn is isExtensible isFrozen isSealed preventExtensions seal setPrototypeOf');
-    measureAnswers(ArrayCtor, 'isArray');
+    measureAnswers(ArrayCtor, 'isArray fromAsync');
     measureAnswers(arrayProto, 'at copyWithin every fill find findIndex findLast findLastIndex forEach includes ' +
       'indexOf lastIndexOf pop push reduce reduceRight reverse shift some sort toString unshift');
     var ofItems = ['entries', 'keys', 'values'];
@@ -2860,6 +2824,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     if (fitsWord(value)) return value;
     var bits = bitsOf(value);
     if (bits > MAX_BITS) tooLarge();
+    if (tick !== null) tick();
     hand(PRICE.other + bits / 8);
     return value;
   }
@@ -3121,6 +3086,7 @@ export const REALM_ACCOUNTING_SOURCE = `
     var reads = 0;
     return objectCreate(null, {
       next: { value: function () {
+        if (tick !== null) tick();
         var step = apply(next, iterator, []);
         var part = partFor(shape, reads++);
         return (part === null && count === null) || !isObject(step) ? step : new Step(step, part, count);
@@ -3291,7 +3257,8 @@ export const REALM_ACCOUNTING_SOURCE = `
     if (!limited || !isObject(error) || isScriptProxy(error)) return;
     var text;
     try {
-      if (!apply(isPrototypeOf, errorProto, [error])) return;
+      // (An error that the runtime of the double VM made has no prototype)
+      if (getPrototypeOf(error) !== null && !apply(isPrototypeOf, errorProto, [error])) return;
       var held = getOwnPropertyDescriptor(error, 'message');
       text = held === undefined ? undefined : held.value;
     } catch (e) {
@@ -3579,9 +3546,21 @@ export const REALM_ACCOUNTING_SOURCE = `
       // Where patterns do not run, their prototype is frozen by now (see ./realm-regex-backstop), and \`measureExec\` does
       // nothing there. It is not called before the freeze either: another \`constructor\` on that prototype ends what V8
       // assumes about patterns, for the whole thread, and \`split\` with a pattern is slower from then on, the host's too.
-      if (exec !== undefined && regExpProto.exec !== exec) patternsLeft = false;
+      if (exec === undefined) return;
+      if (regExpProto.exec !== exec) {
+        patternsLeft = false;
+        return;
+      }
+      // (The checks of ./realm-checked-built-ins are around these by now. The methods of a text have to know them)
+      countedMatch = regExpProto[matchSymbol];
+      countedMatchAll = regExpProto[matchAllSymbol];
+      countedReplace = regExpProto[replaceSymbol];
+      countedSearch = regExpProto[searchSymbol];
+      countedSplit = regExpProto[splitSymbol];
     },
     argumentList: argumentList,
+    checkLength: checkLength,
+    caught: limited ? caught : null,
     checkEntries: checkEntries,
     // The second total, and a list of names that goes into it
     hand: hand,

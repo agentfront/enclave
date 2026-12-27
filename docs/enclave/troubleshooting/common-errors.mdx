@@ -52,7 +52,7 @@ const enclave = new Enclave({
 });
 ```
 
-In process the deadline is cooperative: it is checked between the steps of the script's own code. With `adapter: 'worker_threads'`, a script that is still running five seconds after its timeout is terminated with its worker, and the error is `WorkerTimeoutError` with the code `EXECUTION_ERROR`.
+In process the script checks the deadline itself, and Node's `vm` interrupts what passes no check where the script cannot call your code synchronously. With `adapter: 'worker_threads'`, a script that is still running five seconds after its timeout is terminated with its worker, and the error is `WorkerTimeoutError` with the code `EXECUTION_ERROR`.
 
 #### Tool call limit
 

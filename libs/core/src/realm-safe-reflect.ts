@@ -14,7 +14,8 @@ export function realmReflectBlockedMethods(securityLevel: SecurityLevel): string
  * `createSafeReflect(blocked, argumentList)`: a frozen copy of the realm's own `Reflect` without the
  * methods named in `blocked` (comma-separated), whose `construct` refuses the realm's function
  * constructors. `apply` and `construct` read their list of arguments with `argumentList` (see
- * ./realm-memory). It captures the realm's intrinsics when it is evaluated.
+ * ./realm-memory). It captures the realm's intrinsics when it is evaluated, and the methods of `Reflect` when it is
+ * called: after the deadline check was put into them (see ./realm-checked-built-ins).
  */
 export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   'use strict';
@@ -22,9 +23,6 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   var getOwnPropertyNames = Object.getOwnPropertyNames;
   var defineProperty = Object.defineProperty;
   var RealmReflect = Reflect;
-  var realmApply = Reflect.apply;
-  var realmConstruct = Reflect.construct;
-  var realmOwnKeys = Reflect.ownKeys;
   var RealmError = Error;
   var FunctionCtor = Function;
   var AsyncFunctionCtor = (async function () {}).constructor;
@@ -39,6 +37,9 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
 
   return function createSafeReflect(blocked, accounting) {
     var argumentList = accounting.argumentList;
+    var realmApply = RealmReflect.apply;
+    var realmConstruct = RealmReflect.construct;
+    var realmOwnKeys = RealmReflect.ownKeys;
     var safe = {};
     var names = getOwnPropertyNames(RealmReflect);
     for (var i = 0; i < names.length; i++) {

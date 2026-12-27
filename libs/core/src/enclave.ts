@@ -76,7 +76,7 @@ import { sanitizeStackTrace } from './stack-trace';
 import { injectDeadlineChecks, PROGRAM_COSTS } from './deadline-guard';
 import { measureHandedOver, namesBigInts } from './handed-over.transform';
 import { guardSandboxRejections } from './sandbox-rejections';
-import { createHostActivity, trackToolCalls } from './execution-deadline';
+import { atDeadline, createHostActivity, trackToolCalls } from './execution-deadline';
 import { DisposedBeforeStartError, disposedBeforeStart, refuseWhenDisposed } from './disposal';
 import { createNativeSandboxAdapter, NATIVE_SANDBOX_UNAVAILABLE } from './native-adapters';
 import { assertRunToolHandler, normalizeEnclaveOptions } from './enclave-options';
@@ -161,7 +161,7 @@ const SWITCHED_OFF_WARNINGS = {
   validate:
     "[SECURITY WARNING] validate: false: scripts are not validated or pre-scanned before they run, and the realm keeps the standard globals the security level does not remove (realmGlobals defaults to 'security-level'). Run code you do not trust with validation on.",
   transform:
-    '[SECURITY WARNING] transform: false: loops are not counted against maxIterations, the objects, lists and functions a script writes are not counted toward memoryLimit, and timeout does not stop the script after its first await. Run code you do not trust with the transform on.',
+    '[SECURITY WARNING] transform: false: loops are not counted against maxIterations, the objects, lists and functions a script writes are not counted toward memoryLimit, and the script has no checks of its own for the timeout, which does not stop it after its first await where it can call your code or an async hook is active (see the README). Run code you do not trust with the transform on.',
 } as const;
 
 const warnedSwitches = new Set<keyof typeof SWITCHED_OFF_WARNINGS>();
@@ -319,8 +319,8 @@ export class Enclave {
   private readonly freezeBuiltinPrototypes: boolean;
   /** See `ExecutionContext.setsArrayConstructor` */
   private readonly setsArrayConstructor: boolean;
-  /** See `ExecutionContext.withoutVmTimeout` */
-  private readonly withoutVmTimeout: boolean;
+  /** Whether every script may call the application synchronously, whatever it names (see {@link mayCallHost}) */
+  private readonly alwaysCallsHost: boolean;
   private adapter?: SandboxAdapter;
   /** The adapter while it is being created: executions that start at once share it */
   private adapterCreation?: Promise<SandboxAdapter>;
@@ -591,17 +591,13 @@ export class Enclave {
       this.hostPolicy = operationPolicyOf(options.doubleVm?.parentValidation);
     }
 
-    // What a script can call of the application before its first `await`. (`console` without a handler
-    // is the console of the host; without an AgentScript validator nothing keeps a script off it. A
-    // tool handler starts later, except behind the direct bridge of a single VM.)
-    const callsHost =
-      securityConfig.allowFunctionsInGlobals ||
+    // Built-ins read a clock, without validation nothing says what a script reaches, and the direct bridge
+    // hands objects of the application to the script, and functions of the script to the application.
+    this.alwaysCallsHost =
       options.clock !== undefined ||
       options.random !== undefined ||
-      this.freezeBuiltinPrototypes ||
-      this.buildAllowedGlobals([]).includes('console') ||
-      (normalizedToolBridge.mode === 'direct' && (this.sandboxAdapter !== undefined || !this.doubleVmConfig.enabled));
-    this.withoutVmTimeout = this.transformCode && callsHost;
+      !this.validateCode ||
+      normalizedToolBridge.mode === 'direct';
 
     // Adapter will be lazy-loaded based on config.adapter
   }
@@ -876,9 +872,9 @@ export class Enclave {
         transformedCode = this.applyMemoryTrackingTransforms(transformedCode);
       }
 
-      // Step 2.15: Cooperative deadline checks. vm's timeout stops watching at the script's first
-      // `await`; these make the script itself check the clock at every function entry and loop
-      // iteration, so synchronous work is stopped at the deadline whatever it awaited before.
+      // Step 2.15: Cooperative deadline checks. The script itself checks the clock at every function entry
+      // and loop iteration, so synchronous work is stopped at the deadline whatever it awaited before, and
+      // not in the middle of a callback of the application, as vm's timeout does (see ./script-jobs).
       // Runs AFTER validation (the injected helper uses the reserved `__ag_` prefix) and before the
       // computed-key guard, so that guard's own helper is not instrumented.
       if (this.transformCode) {
@@ -1026,6 +1022,7 @@ export class Enclave {
         return policy ? withOperationPolicy(numbered, policy) : numbered;
       };
       const hostConsoleHandler = this.consoleHandler;
+      const runsAlone = options.onStatement === undefined && !this.mayCallHost(transformedCode);
       const context: ExecutionContext = {
         config: this.config,
         stats,
@@ -1036,6 +1033,9 @@ export class Enclave {
         },
         set aborted(value: boolean) {
           abortRequested = value;
+        },
+        get deadline(): number {
+          return deadline;
         },
         isDisposed,
         toolHandler: hostToolHandler ? refuseWhenDisposed(policed(hostToolHandler), isDisposed) : undefined,
@@ -1078,7 +1078,9 @@ export class Enclave {
         realmGlobalAllowlist: this.realmGlobalAllowlist,
         freezeBuiltinPrototypes: this.freezeBuiltinPrototypes,
         setsArrayConstructor: this.setsArrayConstructor,
-        withoutVmTimeout: this.withoutVmTimeout,
+        withoutVmTimeout: !runsAlone && this.transformCode,
+        runsAlone,
+        checksItself: this.transformCode,
       };
 
       endExecution = () => {
@@ -1087,7 +1089,8 @@ export class Enclave {
         context.abortController.abort();
       };
 
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let endsAt = Number.POSITIVE_INFINITY;
+      let stopTimer: (() => void) | undefined;
       const ONLY_WAITING = Symbol('only waiting');
       // Whether an adapter has been given the script
       let handedOver = false;
@@ -1106,12 +1109,22 @@ export class Enclave {
         // Set up timeout. From here on the time is the script's: with a pool that was still
         // starting its workers, a short timeout would otherwise be over before the script began,
         // and a script is never started once its deadline has passed.
-        deadline = Date.now() + this.config.timeout;
-        timeoutId = setTimeout(() => {
-          context.aborted = true;
-          context.abortController.abort();
-          hostActivity.deadlinePassed();
-        }, this.config.timeout);
+        const startClock = (): void => {
+          deadline = Date.now() + this.config.timeout;
+          endsAt = performance.now() + this.config.timeout;
+        };
+        startClock();
+        stopTimer = atDeadline(
+          () => ({ deadline, endsAt }),
+          () => {
+            context.aborted = true;
+            context.abortController.abort();
+            hostActivity.deadlinePassed();
+          },
+        );
+        // Once more when the script itself starts. (That can be in a call of `vm`, which the engine may end: only the
+        // numbers change there, and the timer looks at them when it comes)
+        context.scriptStarts = startClock;
         // A promise rejection the script leaves unhandled must not end the host process (the
         // built-in adapters do this themselves; a host-supplied adapter may not)
         guardSandboxRejections();
@@ -1125,7 +1138,7 @@ export class Enclave {
         const outcome = await Promise.race(waits);
 
         // Clear timeout
-        clearTimeout(timeoutId);
+        stopTimer?.();
         // Tool calls and host functions that had not settled when the execution was ended
         const pendingHostCalls = hostActivity.inFlight;
         hostActivity.close();
@@ -1156,9 +1169,14 @@ export class Enclave {
           return review ? await review.finish(timedOut, stats) : timedOut;
         }
         let ended = outcome as ExecutionResult<T> | typeof REVIEW_HALTED;
-        // The memory limit too can end a run that waits for the host: its error says how many calls are still running
-        if (ended !== REVIEW_HALTED && ended.error?.code === 'MEMORY_LIMIT_EXCEEDED' && pendingHostCalls > 0) {
-          ended = { ...ended, error: { ...ended.error, data: { ...ended.error.data, pendingHostCalls } } };
+        // The memory limit too can end a run that waits for the host, and so can the script's own checks: the error says how
+        // many calls are still running
+        if (ended !== REVIEW_HALTED && ended.error && pendingHostCalls > 0) {
+          const { error } = ended;
+          const timedOut = error.message === `Script execution timed out after ${this.config.timeout}ms`;
+          if (timedOut || error.code === 'MEMORY_LIMIT_EXCEEDED') {
+            ended = { ...ended, error: { ...error, data: { ...error.data, pendingHostCalls } } };
+          }
         }
         const result = review ? await review.finish(ended, stats) : (ended as ExecutionResult<T>);
 
@@ -1170,7 +1188,7 @@ export class Enclave {
         return result;
       } catch (error: unknown) {
         // Clear timeout
-        clearTimeout(timeoutId);
+        stopTimer?.();
         hostActivity.close();
         if (review) endExecution?.();
         // Disposed while the adapter was being created, or while the script waited for a worker
@@ -1269,6 +1287,18 @@ export class Enclave {
   }
 
   /**
+   * Whether the script may call the application synchronously (a console, a function or a getter from `globals`), now
+   * or after an `await`. For that it has to name the console, an object or a function in `globals`, or the global object.
+   */
+  private mayCallHost(code: string): boolean {
+    // (The transform writes `__safe_console`. An escape can stand for any name.)
+    if (this.alwaysCallsHost || /console|globalThis|\bthis\b|\\u/.test(code)) return true;
+    return Object.entries(this.config.globals ?? {}).some(
+      ([name, value]) => (typeof value === 'object' || typeof value === 'function') && code.includes(name),
+    );
+  }
+
+  /**
    * Insert cooperative deadline checks (see ./deadline-guard).
    *
    * @param code The validated, transformed code
@@ -1282,6 +1312,8 @@ export class Enclave {
       ast,
       parseModule,
       this.accountsForArrays() && !!this.config.memoryLimit,
+      // (An adapter of the host has a clock of its own, and the interpreter counts each step)
+      this.sandboxAdapter === undefined,
     );
     if (guardedCount === 0) {
       return code;

@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Review hooks, a call allowed after the deadline.** When `pre` allows a tool call after `timeout`, the call is refused with `Execution aborted`, like every call made after the deadline, and its handler does not start. It is thrown with `throwOnError: false` too. Applies to the VM adapters and the interpreter.
 - **`Proxy` in a script.** Where the realm of a script has a `Proxy`, it is a constructor of the runtime with every setting, also with `memoryLimit: 0`. It behaves like the built-in one: every trap, `Proxy.revocable`, a handler that changes later, and the engine's checks of what a trap answers.
-- **Host callbacks before the first `await`.** A `consoleHandler`, a function from `globals`, a `clock` or a `random` that a script calls there runs in the async resource of the script, with the `AsyncLocalStorage` stores of the caller of `run()`. When `timeout` passes while it runs, it is finished, its `finally` blocks included, and the script ends at its next deadline check, as after an `await`; a script that has none left to pass returns its value. A script that can call your code there is started without the `timeout` of Node's `vm`, which would end the callback with the script. Its own checks end it, and read the clock more often until the first `await`, so a loop whose steps are slow ends at `timeout` as before. Built-in calls with no function entry or loop pass between them are not bounded by `timeout` there, as after an `await`, and `doubleVm.parentTimeoutBuffer` has no effect. An enclave whose scripts can only call tools (the default) keeps the `timeout` of `vm`. The README section "How `timeout` Is Enforced" has the list. With `transform: false` nothing changes: a script has no checks of its own, and `vm` still ends a running callback with it.
+- **Host callbacks before the first `await`.** A `consoleHandler`, a function from `globals`, a `clock` or a `random` that a script calls there runs in the async resource of the script, with the `AsyncLocalStorage` stores of the caller of `run()`. When `timeout` passes while it runs, it is finished, its `finally` blocks included, and the script ends at its next deadline check, as after an `await`, or when it returns.
+- **How `timeout` is enforced.** The built-in functions of a script's realm check the deadline, as the script's own code does. `Array.fromAsync` runs in the enclave's own code, so that each of its steps is counted and checked, and a promise of a subclass settles in the enclave's own code. A script that cannot call your code synchronously has its promise jobs on a queue of its own, in calls of Node's `vm` with a time limit, so `vm` ends what makes no check, a tenth of a second after `timeout`. A script that can call your code is started without that limit and ended by its checks, which read the clock more often there: with the transform on, a callback of yours is always finished. The README section "How `timeout` Is Enforced" says which scripts these are. "Notes for Hosts" below lists what else a host may notice.
 - **Console calls and `timeout`.** Every console call is a deadline check, also in `rows.forEach(console.log)`, and the check after one always reads the clock, so a script that writes to a slow `consoleHandler` ends at `timeout`, after its first `await` too once it has written a line before `timeout`. Until the first `await` no line is started after `timeout`. A script that gets a tool result after `timeout` can still go on for a few steps, as before.
 - **`clock` and `random` after `timeout`.** A read that is refused because the run is over fails with `Execution aborted`, like a tool call. `The host clock failed` and `The host random source failed` now say only what they mean.
 - **`dispose()`.** A run whose script has not started ends with `EXECUTION_ABORTED`, whatever it waits for: validation, a scorer, a review hook, the adapter or a free worker. Further tool calls of a running script, and a call that is waiting for a review hook, are refused with the message `Execution aborted: the enclave was disposed`. A call the handler already has may finish. The script itself is not interrupted, except with `adapter: 'worker_threads'`, where its worker is ended, as before. A `run()` that starts after `dispose()` works, as before.
@@ -85,6 +86,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`maxToolCalls` counts every call a script makes, refused ones included, in every runtime.** A call over the limit is refused at once, also with `toolResultOrder: 'call'`.
 - **`PERMISSIVE`, or `secureProxyConfig.throwOnBlocked: false`: a computed key the runtime refuses.** A read gives `undefined`; it used to give the object's own property named `undefined`, if there was one. A write is a `TypeError` and changes nothing; it used to set that property.
 - **`memoryLimit`, a key an object answers with.** With a memory limit, an object that answers with a symbol can be the key of a write, as without a limit.
+
+### Notes for Hosts
+
+What a host may notice of the changes to `timeout` and `memoryLimit` in the VM adapters. Numbers compare with 2.21.9.
+
+**When a script is ended**
+
+- A script that cannot call your code synchronously ends at its next deadline check, or a tenth of a second after `timeout` by Node's `vm`. The README section "How `timeout` Is Enforced" says which scripts these are.
+- A script that can call your code ends by its own checks alone, so that with the transform on your code is never stopped half way. With the preset `standard` or `permissive`, or with `validate: false`, it also finishes a slow regular expression that is running at the deadline, before its first `await` as well, and holds the thread until then. (The default preset has no regular expressions.)
+- On Node.js 24 and later, a script that is waiting when your application enables its first async hook with `createHook()` ends with `EXECUTION_ABORTED`, unless it can call your code synchronously. The first use of an `AsyncLocalStorage` ends no script.
+- In process, the time of a script still starts when its sandbox is ready. `run()` can take longer than `timeout` by the time it takes to make one: 5 to 22 ms in the double VM and 3 to 9 ms in the single VM (medians by version of Node.js, measured on a busy machine), and up to about 40 ms in the first run of a process.
+- With the worker pool, `timeout` now always covers making the sandbox as well: about 25 ms of CPU time in a new worker, which is about 10 ms more than before, and 8 to 20 ms in a used one (medians by version of Node.js, measured on a busy machine). A `timeout` below about 500 ms can end a correct script on a busy machine: raise it there.
+- A script that returns after its `timeout` is reported as timed out, also when it caught the timeout error. With the result of a tool call that arrives later it can still finish, within a tenth of a second for all such results. A script that is refused something because its time is over, such as a tool call, and catches that error ends as timed out too: what it returns is not delivered, the late result of another call included.
+- Reading a result may take what is left of `timeout`, or 250 ms.
+- What a script left in its queue when it answered is run before `run()` returns, until its next check. What it does with several results that arrive together runs after your own microtasks that are ready.
+- A tool call starts when the script waits for the host. One that the script makes right before it passes the memory limit is not started.
+
+**What counts toward `memoryLimit`**
+
+- A long text that the engine writes into an error counts toward that total where the error ends in a promise as well: thrown by a callback of `then`, `catch` or `finally`, or by a call of an async generator's `next` on another value.
+- With and without a limit, a script gets a `RangeError` for `normalize`, `localeCompare` or an `Intl.Collator` on a text with more than 500 combining marks in a row, for `Intl.ListFormat` on a list with more than 10 million characters, and for `Promise.all` or `Promise.allSettled` on an array that grows past 1,000 items while it is read.
+
+**What it costs**
+
+- A run of a small script with one tool call takes this much CPU time in the double VM and in the single VM (medians, measured on a busy machine):
+  - Node.js 26.13.0: 8 and 6 ms (2.21.9: 4 and 3 ms).
+  - Node.js 22.17.1: 10 and 7 ms (5 and 3 ms).
+  - Node.js 24.18.1: 20 and 13 ms (10 and 5 ms). Node.js 24 takes longer, because the scripts of the runtime are compiled anew for every run there.
+- The first run of a script that the process has not run before takes longer. In the double VM: 15 ms on Node.js 22.17.1 (2.21.9: 7 ms), 14 ms on Node.js 26.13.0 (7 ms).
+- In a loop of 100 tool calls, each call of a script that cannot call your code synchronously takes 0.2 to 0.4 ms (0.02 to 0.05 ms). A call of `parallel()` with two items takes 0.3 to 0.5 ms there in the double VM (about 0.1 ms). A tool call of a script that can call your code takes as long as before.
+- A script that can call your code reads the clock more often. In the double VM a run with a loop of 100,000 short passes takes 31 ms on Node.js 24.18.1 (2.21.9: 20 ms) and 21 ms on Node.js 26.13.0 (15 ms). One with 30,000 passes of a long body takes 37 ms on Node.js 22.17.1 (2.21.9: 27 ms), 46 ms on Node.js 24.18.1 (30 ms) and 36 ms on Node.js 26.13.0 (28 ms). On the other versions the difference was within the noise of the measurement.
+- Once a script has run, the promises of your application take a little longer, in the whole thread and until it ends: `then` about 15 ns, `catch` about 20 ns, `finally` about 85 ns, `Promise.all` about 30 ns for each promise, and `await` 2 to 4 ns. That holds on every version of Node.js and with every setting, also with `memoryLimit: 0`; with `adapter: 'worker_threads'` it is the worker's thread. `slice` and `subarray` of a typed array take about 20 ns longer there, those of a `Buffer` do not.
+
+**What needs a setting**
+
+- Use `adapter: 'worker_threads'` for scripts whose regular expressions you do not trust: such a script ends with its worker, five seconds after the deadline.
+- If your application uses `createHook()`, enable the hook before the first run.
+- Do not start an application that runs scripts with `--unhandled-rejections=strict`, where Node.js ends the process for a promise that a script leaves rejected (README, "Promise rejections a script leaves behind").
+
+**What a script finds different**
+
+- `String(fn)` shows another text for a built-in function.
+- One call of `Math.hypot` or `Array.of` takes fewer arguments before the stack is full (about 30,000 and 20,000 in the double VM), and `concat` about 43,000 with the default `memoryLimit` in a script that can call your code synchronously, or in any on Node.js 22. `push`, `unshift` and `splice` take as many as before.
+- With `validate: false` the name `FinalizationRegistry` does not exist, unless `globals` has a value of that name.
+- Dates have no `toTemporalInstant` (Node.js 26), as `Temporal` is no global of a script. On a date from `globals` it is refused.
+- In the double VM `callTool`, `parallel` and `Array.fromAsync` return a promise of the script's realm.
+- A script that freezes a promise of a subclass together with that class can no longer wait for it (`TypeError`).
+- A function that calls itself through the callback of a built-in (`children.forEach(walk)`) fills the stack earlier and then gets a `RangeError` it can catch: on Node.js 22 the methods of arrays still nest at least 650 levels deep (1,160 with 2.21.9), `Array.from` 380 (590) and `replace` with a function 350 (480), and later versions nest deeper.
 
 ## [2.21.0] - 2026-11-24
 

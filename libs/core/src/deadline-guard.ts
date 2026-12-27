@@ -1,17 +1,11 @@
 /**
  * Deadline Guard Transform (cooperative timeout)
  *
- * `vm`'s `timeout` only bounds the synchronous run of the script evaluation that it was passed to.
- * A script is an async function: everything after its first `await` runs as a promise job on the
- * host's event loop, outside that watchdog. The enclave's own timer cannot stop it either, because a
- * timer only fires between jobs, and a script that never yields never lets one fire. So
- * `await 0; <busy work>` used to run for as long as it liked, on the host's only thread.
- *
- * Nor is that watchdog set for every script. It ends all JavaScript it finds in the call, without
- * running a `finally` block, a console handler or a function of the application included. A script
- * that can call the application before its first `await` is therefore started without it
- * (`ExecutionContext.withoutVmTimeout`): the callback runs to its end, and the checks below end the
- * script.
+ * The engine's watchdog, the `timeout` of `vm`, ends all JavaScript it finds in the call it is given to,
+ * without running a `finally` block, a console handler or a function of the application included. A script
+ * that can call the application is therefore started without it (`ExecutionContext.withoutVmTimeout`), and no
+ * watchdog runs after its first `await` either (see ./script-jobs): the callback runs to its end, and the checks
+ * below end the script.
  *
  * This transform makes the script check the clock itself. It inserts a call to `__ag_tick()`:
  * - at the start of every function body (arrow functions with an expression body get a block body),
@@ -19,7 +13,8 @@
  *   `toString` called by a coercion, ...);
  * - in front of what a parameter evaluates before the body starts (a default value, a computed
  *   key of a destructuring pattern);
- * - at the start of every loop body.
+ * - at the start of every loop body;
+ * - in long code without a loop, after a number of operations (./deadline-spacing).
  *
  * `__ag_tick` is the sandbox realm's `__safe_tick`, captured once at program scope. The adapter
  * defines it; it samples the realm's clock and throws once the execution's deadline has passed, and
@@ -36,9 +31,9 @@
  * or a `catch` that makes something only notes it (`__ag_costs.spent += 148`), and the next check pays:
  * so they are no place where a deadline ends a script, and run at a full stack as they do without a limit.
  *
- * What this does not bound: built-in calls that do all their work natively, one or several with no
- * function entry or loop iteration between them (the memory limits bound those), and a script run
- * with `transform: false`.
+ * What passes none of these checks is a built-in that calls other built-ins. The built-ins of the realm make
+ * the same check ({@link RealmDeadlineChecks.builtIn}). What neither of them ends, a slow pattern for example, only
+ * the watchdog does.
  *
  * @packageDocumentation
  */
@@ -46,10 +41,16 @@
 import * as walk from 'acorn-walk';
 import type * as acorn from 'acorn';
 import { readStatementMarker } from '@enclave-vm/ast';
+import { spaceChecks } from './deadline-spacing';
+import { IDLE_GRACE_MS, LAST_STEPS_MS } from './execution-deadline';
 import { FREE_MEMBERS, FixedCosts, PRICES, namesOf, readsOfArguments, variablesOf } from './handed-over';
+import { REALM_STEPS_FN } from './realm-long-lists';
 
 /** Name of the injected local that holds the realm's tick function. */
 export const TICK_FN = '__ag_tick';
+
+/** Name of the injected local for what a script spreads, where no accounting counts it (see `stepping` in ./realm-long-lists). */
+const STEPS_FN = '__ag_steps';
 
 /** Name of the tick function an adapter defines in the sandbox realm. */
 export const REALM_TICK_FN = '__safe_tick';
@@ -64,14 +65,16 @@ const REALM_COSTS = '__safe_costs';
  */
 export const TICKS_PER_CLOCK_CHECK = 256;
 
+/** The same for the calls of built-ins that make the check themselves: one of them can take far longer than a step of the script. */
+export const CALLS_PER_CLOCK_CHECK = 16;
+
 /**
- * The same until the first `await` of a script that is started without the `timeout` of `vm` (see
- * `ExecutionContext.withoutVmTimeout`): the most ticks between two readings. The distance starts at
- * one, doubles while the ticks follow each other quickly, and is one again after a reading that
- * found more than a millisecond gone, so steps that take long (a sort of a large list in each pass
- * of a loop) are looked at one by one.
+ * The same where no watchdog of the engine stands behind the checks (see ./script-jobs): the most ticks between two
+ * readings. The distance starts at one, doubles while the ticks follow each other quickly, and is one again after a
+ * reading that found more than a millisecond gone, so steps that take long (a sort of a large list in each pass of a
+ * loop) are looked at one by one.
  */
-export const MAX_TICKS_PER_CLOCK_CHECK_AT_START = 4;
+export const MAX_TICKS_WITHOUT_WATCHDOG = 4;
 
 /**
  * How many more checks pass once an execution has ended, before every further check throws.
@@ -95,6 +98,8 @@ export interface RealmDeadlineChecks {
    * deadline.
    */
   end(): void;
+  /** Takes `end` back while the host reads the result: its getters have the time of the script, up to the deadline */
+  goesOn(): void;
   /**
    * Called with the accounting before the script starts: from here on the checks hand it what the
    * passes cost (see ./handed-over), in batches. It answers a sum that is too large with a call of the
@@ -107,35 +112,56 @@ export interface RealmDeadlineChecks {
    */
   payNoted(): void;
   /**
-   * Called right before a script that is started without the `timeout` of `vm`. Until its first
-   * `await` these checks stand in for it: the time counts from here, as it does for `vm`, and the
-   * clock is read at least every `MAX_TICKS_PER_CLOCK_CHECK_AT_START` checks.
+   * Called right before the script starts: the time counts from here, as it does for `vm`, or ends when it is said to, on
+   * the clock of `Date.now()`.
    */
-  scriptStarts(): void;
+  scriptStarts(givenDeadline?: number): void;
   /**
-   * Called when that start has returned, at the script's first `await` or its end: from here on the
-   * clock is read every `TICKS_PER_CLOCK_CHECK` checks, as in every other script.
+   * From here on no watchdog of the engine stands behind the checks. A step of the script can take any time (an operator
+   * on two long BigInts, a copy of a long list), so the clock is read at least every `MAX_TICKS_WITHOUT_WATCHDOG` checks.
    */
-  startIsOver(): void;
+  goOnAlone(): void;
   /**
-   * Called around each line that the console handler or the console of the application writes. The
-   * application has the thread there, for a time that has nothing to do with the number of checks, so
-   * the next check reads the clock. That holds from the first line that starts before the deadline
-   * until the script gives up the thread in time: one that goes on after the deadline with a tool
-   * result that was delivered late may go on for a few steps.
+   * The host is about to deliver a result. One that comes after the deadline gives the script `LAST_STEPS_MS` to finish
+   * with it. All of them together do: the time a script has used after the results before this one counts.
    *
-   * `consoleCallStarts` is called when the line is ready. Where the script has had the thread since
-   * before the deadline, as until its first `await`, and the deadline has passed (at the start of the
-   * console call no check may have read the clock, and an object that is written can take time), it
-   * throws what a check throws, and the line is not written.
+   * @returns Whether there is time left. Otherwise the run is over, and the result is not delivered
+   */
+  resultArrives(): boolean;
+  /** Called when the script has given up the thread after a result, which ends the time it uses for that one */
+  stepsAreDone(): void;
+  /**
+   * Whether the time of the script is over, by the clock: asked when it has answered. It can have come to its end between
+   * two readings, or have caught what a check threw. (What the accounting refused is no matter of time)
+   */
+  isTimeOver(): boolean;
+  /**
+   * The check for the built-ins of the realm (see ./realm-checked-built-ins). Unlike the checks in the script it goes by
+   * the clock after `end` as well.
+   * `isLong`: what follows can take long, whether it answers or throws, so the check after this one reads the clock.
+   */
+  builtIn(isLong?: boolean): void;
+  /**
+   * Called where the host refuses the script something because its run is over: throws the timeout where that is the
+   * reason. After that a script has timed out, also when it catches the error and returns.
+   */
+  refusedForTime(): void;
+  /**
+   * Called when a line for the console handler or the console of the application is ready. No check may have read the
+   * clock at the start of the console call, and an object that is written can take time: where the time is over it throws
+   * what a check throws, and the line is not written.
    */
   consoleCallStarts(): void;
-  consoleCallReturned(): void;
+  /**
+   * Called when a callback of the application has returned that the script has called: the application had the thread, for
+   * a time that has nothing to do with the number of checks, so the next check reads the clock.
+   */
+  callbackReturned(): void;
 }
 
 /** Result of the deadline-guard transform. */
 export interface DeadlineGuardResult {
-  /** Number of function and loop bodies that received a deadline check. */
+  /** Number of deadline checks that were put into the program. */
   guardedCount: number;
 }
 
@@ -427,7 +453,9 @@ function guardLoop(node: any, cost?: any): boolean {
  */
 function helperSource(withCosts: boolean): string {
   const tick = `const ${TICK_FN} = (typeof ${REALM_TICK_FN} === 'function') ? ${REALM_TICK_FN} : () => {};`;
-  if (!withCosts) return tick;
+  if (!withCosts) {
+    return `${tick} const ${STEPS_FN} = (typeof ${REALM_STEPS_FN} === 'function') ? ${REALM_STEPS_FN} : (source) => source;`;
+  }
   return `${tick} const ${PROGRAM_COSTS} = (typeof ${REALM_COSTS} === 'function') ? ${REALM_COSTS}() : { spent: 0, passedOn: (list) => list };`;
 }
 
@@ -440,12 +468,14 @@ function helperSource(withCosts: boolean): string {
  * @param ast Program AST to transform
  * @param parse Acorn parse function, used to build the injected helper statement
  * @param withCosts Whether each check is told what the pass it stands for makes (see ./handed-over)
+ * @param isSpaced Whether long code without a loop gets checks (see ./deadline-spacing)
  * @returns Number of bodies guarded, and of fields and constructors that only got a cost
  */
 export function injectDeadlineChecks(
   ast: acorn.Node,
   parse: (source: string) => acorn.Node,
   withCosts = false,
+  isSpaced = true,
 ): DeadlineGuardResult {
   const program = ast as unknown as { type?: string; body?: unknown[] };
   if (program.type !== 'Program' || !Array.isArray(program.body)) {
@@ -486,7 +516,35 @@ export function injectDeadlineChecks(
       bytes = 0;
     }
   };
+  // A spread, and the rest of a list pattern, are loops of the engine. The accounting counts their steps
+  const checkSteps = (source: any): any => ({
+    type: 'CallExpression',
+    callee: { type: 'Identifier', name: STEPS_FN },
+    arguments: [source],
+    optional: false,
+  });
+  const onSpread =
+    (list: 'arguments' | 'elements') =>
+    (node: any): void => {
+      if (withCosts) return;
+      for (const item of node[list]) if (item?.type === 'SpreadElement') item.argument = checkSteps(item.argument);
+    };
+  const collects = (pattern: any): boolean =>
+    !withCosts && pattern.type === 'ArrayPattern' && pattern.elements.at(-1)?.type === 'RestElement';
+
   walk.simple(ast, {
+    ArrayExpression: onSpread('elements'),
+    CallExpression: onSpread('arguments'),
+    NewExpression: onSpread('arguments'),
+    VariableDeclarator: (node: any) => {
+      if (node.init && collects(node.id)) node.init = checkSteps(node.init);
+    },
+    ExpressionStatement: ({ expression }: any) => {
+      // (Anywhere else the assignment has a value, which is the source itself)
+      if (expression.type === 'AssignmentExpression' && collects(expression.left)) {
+        expression.right = checkSteps(expression.right);
+      }
+    },
     ArrowFunctionExpression: onFunction,
     FunctionExpression: onFunction,
     FunctionDeclaration: onFunction,
@@ -506,6 +564,12 @@ export function injectDeadlineChecks(
       count(guardField(ofClass));
     },
   });
+
+  if (isSpaced) {
+    // (`true`: each stands for many operations, so it reads the clock)
+    const check = (): any => tickStatement({ type: 'Literal', value: true, raw: 'true' });
+    guardedCount += spaceChecks(program, check, (expression) => precede(expression, check().expression));
+  }
 
   if (guardedCount > 0) {
     const helper = parse(helperSource(withCosts)) as unknown as { body: unknown[] };
@@ -537,20 +601,18 @@ export function realmTickSource(timeoutMs: number): string {
   // The checks since the clock was read, and how many of them make the next reading
   var count = 0;
   var distance = ${TICKS_PER_CLOCK_CHECK};
-  // Between scriptStarts and startIsOver the distance follows the time the steps of the script take
-  var starting = false;
+  // The same for the calls of built-ins
+  var calls = 0;
+  // Without a watchdog the distance follows the time the steps of the script take
+  var isAlone = false;
   var lastReading = 0;
-  // The script has the thread since before the deadline, and has made a console call
-  var inTime = false;
   // The next check reads the clock, whatever the count is
   var readNext = false;
-  // A promise job: it runs when the script gives up the thread, before all that a later result starts
-  async function forgetConsoleCalls() {
-    await undefined;
-    inTime = false;
-    // (Kept when the script had the thread until after the deadline: its next check ends it)
-    if (now() < deadline) readNext = false;
-  }
+  // After the deadline: when the result came that the script goes on with, how much time is left for such results in all,
+  // and until when that is
+  var arrival = 0;
+  var stepsLeft = ${LAST_STEPS_MS};
+  var lastSteps = 0;
   // Set when the execution has ended; what the script left behind then gets graceLeft more
   // checks to settle in.
   var ended = false;
@@ -563,7 +625,8 @@ export function realmTickSource(timeoutMs: number): string {
   Object.seal(costs);
   // (The program asks for it once, before the script runs: no value of the script is what the checks read)
   var forProgram = costs;
-  var message = 'Script execution timed out after ' + timeoutMs + 'ms';
+  var timeoutMessage = 'Script execution timed out after ' + timeoutMs + 'ms';
+  var message = timeoutMessage;
   // A constructor that is not written passes its arguments on as they are. One that is written spreads them: the iterator
   // it uses yields as many as there are
   var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -607,12 +670,12 @@ export function realmTickSource(timeoutMs: number): string {
         count = 0;
         readNext = false;
         var reading = now();
-        if (reading < deadline) {
-          if (starting) {
+        if (reading < deadline || reading < lastSteps) {
+          if (isAlone) {
             if (reading - lastReading > 1) distance = 1;
-            else if (distance < ${MAX_TICKS_PER_CLOCK_CHECK_AT_START}) distance *= 2;
-            lastReading = reading;
+            else if (distance < ${MAX_TICKS_WITHOUT_WATCHDOG}) distance *= 2;
           }
+          lastReading = reading;
           return;
         }
       }
@@ -625,7 +688,7 @@ export function realmTickSource(timeoutMs: number): string {
     value: function (cost, refusal) {
       if (typeof cost === 'number' && cost > 0) costs.spent += cost;
       if (costs.spent >= ${COST_BATCH}) pay(refusal);
-      if (expired || ended || readNext || ++count >= distance) check();
+      if (expired || ended || readNext || ++count >= distance || (cost === true && isAlone)) check();
     },
     writable: false,
     configurable: false,
@@ -649,33 +712,68 @@ export function realmTickSource(timeoutMs: number): string {
         message = ${JSON.stringify(EXECUTION_ENDED_MESSAGE)};
       }
     },
+    goesOn: function () {
+      if (!ended) return;
+      ended = false;
+      message = timeoutMessage;
+    },
     payTo: function (accounting) {
       hand = accounting;
     },
     payNoted: function () {
       pay();
     },
-    scriptStarts: function () {
-      starting = true;
-      distance = 1;
+    scriptStarts: function (givenDeadline) {
       lastReading = now();
-      if (timeoutMs > 0) deadline = lastReading + timeoutMs;
+      if (timeoutMs > 0) deadline = givenDeadline === undefined ? lastReading + timeoutMs : givenDeadline;
     },
-    startIsOver: function () {
-      starting = false;
-      distance = ${TICKS_PER_CLOCK_CHECK};
+    goOnAlone: function () {
+      if (isAlone) return;
+      isAlone = true;
+      distance = 1;
+    },
+    resultArrives: function () {
+      var reading = now();
+      if (reading < deadline || arrival > 0) return true;
+      if (stepsLeft <= 0 || (expired && message === timeoutMessage)) return false;
+      arrival = lastReading = reading;
+      lastSteps = reading + stepsLeft;
+      return true;
+    },
+    stepsAreDone: function () {
+      if (arrival === 0) return;
+      stepsLeft -= now() - arrival;
+      arrival = 0;
+    },
+    isTimeOver: function () {
+      if (!expired && !ended) {
+        var reading = now();
+        expired = reading >= deadline && reading >= lastSteps;
+      }
+      return expired && message === timeoutMessage;
+    },
+    builtIn: function (isLong) {
+      if (expired || readNext || ++calls >= ${CALLS_PER_CLOCK_CHECK} || calls >= distance) {
+        calls = 0;
+        if (expired || !ended || now() >= deadline + ${IDLE_GRACE_MS}) check();
+      }
+      if (isLong === true) readNext = true;
+    },
+    // (With a late result the script has a little more time. The error it gets then is the one of the host, but it does
+    // not go on after it)
+    refusedForTime: function () {
+      if (ended) return;
+      var reading = now();
+      if (reading < deadline) return;
+      var hasLateResult = !expired && reading < lastSteps;
+      expired = true;
+      if (!hasLateResult) throw message;
     },
     consoleCallStarts: function () {
-      if (now() < deadline) {
-        if (!inTime) forgetConsoleCalls();
-        inTime = true;
-      } else if ((starting || inTime) && !ended) {
-        expired = true;
-        throw message;
-      }
+      if (!ended) check();
     },
-    consoleCallReturned: function () {
-      readNext = inTime;
+    callbackReturned: function () {
+      readNext = true;
     }
   });
 })(${timeout})

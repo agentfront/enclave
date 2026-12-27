@@ -849,6 +849,7 @@ export class WorkerPoolAdapter implements SandboxAdapter {
           requestId,
           code,
           config: serializedConfig,
+          deadline: context.deadline,
         });
       } catch (error) {
         // The script was not sent: nothing of it is in the worker

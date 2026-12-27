@@ -452,6 +452,10 @@ export interface RealmAccounting {
   onText: ((name: string, arity: number, text: unknown) => (...args: unknown[]) => unknown) | null;
   onSet: ((name: string, arity: number, set: unknown, method: unknown) => (...args: unknown[]) => unknown) | null;
   onHelper: ((helper: unknown) => () => unknown) | null;
+  /** Refuses a list by the length it states, before anything of it is read */
+  checkLength: (length: number, label: string) => void;
+  /** Counts the text of an error a script gets, once. Null without a memory limit */
+  caught: ((error: unknown) => void) | null;
   /** The list of arguments that is given to `apply`, within what the limit holds */
   argumentList: (given: unknown, label: string) => unknown;
   /** What a `for...of` over a value goes through */

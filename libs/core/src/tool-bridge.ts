@@ -5,6 +5,7 @@ import { ReferenceResolver, ResolutionLimitError } from './sidecar/reference-res
 import { JsonTooLargeError, JsonTraversalLimitError, stringifyWithin } from './bounded-json';
 import { isCallRefused } from './refused-call';
 import { thrownMember } from './safe-error';
+import { isRunOver } from './execution-deadline';
 
 const TOOL_BRIDGE_PROTOCOL_VERSION = 1 as const;
 
@@ -327,7 +328,7 @@ function createRelayedToolBridge(
           maxPayloadBytes,
         );
       }
-      if (executionContext.aborted) {
+      if (isRunOver(executionContext)) {
         return encodeToolBridgeFailure('AbortError', 'Execution aborted', 'EXECUTION_ABORTED', maxPayloadBytes);
       }
       if (options.updateStats) {
@@ -461,7 +462,7 @@ function createUnorderedToolBridge(
         );
       }
 
-      if (executionContext.aborted) {
+      if (isRunOver(executionContext)) {
         return serializeResponse(
           {
             v: TOOL_BRIDGE_PROTOCOL_VERSION,
