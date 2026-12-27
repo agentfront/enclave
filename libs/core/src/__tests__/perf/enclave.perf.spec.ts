@@ -149,7 +149,7 @@ describe('Enclave Performance', () => {
       // Record metrics for JSON output (minimum threshold: 20 exec/sec)
       recordMetric('throughput_simple', 'throughput_simple', throughput, 'exec/sec', 20, 'min');
 
-      // About 100 on Node.js 24, where compiled code is not shared, and 250 on 22 and 26: less on a slow or busy machine
+      // About 100 on Node.js 24 before 24.22.0, where compiled code is not shared, and 250 on others: less on a slow or busy machine
       expect(throughput).toBeGreaterThan(20);
     });
 
@@ -398,7 +398,7 @@ describe('Enclave Performance', () => {
       setFlagsFromString('--expose-gc');
       const collect = runInNewContext('gc') as (options: object) => void;
       for (let i = 0; i < 3; i++) {
-        // `last-resort` empties the engine's cache of compiled scripts too: Node.js 24 keeps about 1 MB there for each run
+        // `last-resort` empties the engine's cache of compiled scripts too: before 24.22.0, Node.js 24 keeps about 1 MB there for each run
         collect({ type: 'major', execution: 'sync', flavor: 'last-resort' });
         await new Promise((resolve) => setImmediate(resolve));
       }

@@ -1192,9 +1192,11 @@ const second = await enclave.run(code2, undefined, {
 ## Runtime Notes
 
 <details>
-<summary>Node.js 24 (V8 13.x): compiled code is not shared between sandboxes</summary>
+<summary>Node.js 24 before 24.22.0 (V8 13.x): compiled code is not shared between sandboxes</summary>
 
-V8 13.x, which every Node.js 24 release ships, can crash the process when the same compiled code is instantiated in a second context: once a function has baseline (Sparkplug) code, a garbage collection that starts while a fresh closure of it is being entered reads a stale register (`SIGSEGV` in `ClearStaleLeftTrimmedPointerVisitor`). Running one script repeatedly, in fresh contexts, is exactly that pattern. Node.js 22 does not have the defect and V8 14.1 (Node.js 25) fixed it.
+V8 13.x, which Node.js 24 ships, can crash the process when the same compiled code is instantiated in a second context: once a function has baseline (Sparkplug) code, a garbage collection that starts while a fresh closure of it is being entered reads a stale register (`SIGSEGV` in `ClearStaleLeftTrimmedPointerVisitor`). Running one script repeatedly, in fresh contexts, is exactly that pattern. Node.js 22 does not have the defect, V8 14.1 (Node.js 25) fixed it, and Node.js 24.22.0 took the fix over (nodejs/node commit fb0d0ca289).
+
+With Node.js 24.22.0 or later compiled code is shared, as on Node.js 22 and 26, and nothing of the rest of this section applies: if you run many short scripts on Node.js 24, update to it. Another program that embeds V8 13.x, and a build of Node.js that is not a release, count as affected.
 
 On an affected engine the enclave therefore never shares compiled sandbox code: every source it compiles for a sandbox is made unique, so nothing comes out of the engine's compilation cache. Nothing needs to be configured. Details and the crash measurements are in `src/sandbox-script.ts`.
 
@@ -1202,10 +1204,10 @@ A process started with `node --no-sparkplug` has no baseline code and cannot hit
 
 What a run costs, measured on a busy machine (arm64) with a small script that makes one tool call, the double VM and default options:
 
-| CPU time per run                        | Node.js 24.18.1 | 2.21.9 there |
-| --------------------------------------- | --------------- | ------------ |
-| The same script again                   | 20 ms           | 10 ms        |
-| A script the engine has not seen before | 20 ms           | 9 ms         |
+| CPU time per run                        | Node.js 24.18.1 | 2.21.9 there | Node.js 24.22.1 | 2.21.9 there |
+| --------------------------------------- | --------------- | ------------ | --------------- | ------------ |
+| The same script again                   | 20 ms           | 10 ms        | 8 ms            | 10 ms        |
+| A script the engine has not seen before | 20 ms           | 9 ms         | 14 ms           | 10 ms        |
 
 With 2.18.0 a script the engine had not seen took longer the more of them a process had run: the engine compares a new source with every source of the same length it still holds (V8 hashes a long string by its length alone), and the bootstraps of two scripts of one length used to differ only near their end. They now differ at their start, and on an affected engine they also differ in length.
 
