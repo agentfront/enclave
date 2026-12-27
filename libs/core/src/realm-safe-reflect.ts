@@ -1,3 +1,4 @@
+import { IS_CONSTRUCTOR_SOURCE } from './realm-from-async';
 import type { SecurityLevel } from './types';
 
 /**
@@ -14,7 +15,8 @@ export function realmReflectBlockedMethods(securityLevel: SecurityLevel): string
  * `createSafeReflect(blocked, argumentList)`: a frozen copy of the realm's own `Reflect` without the
  * methods named in `blocked` (comma-separated), whose `construct` refuses the realm's function
  * constructors. `apply` and `construct` read their list of arguments with `argumentList` (see
- * ./realm-memory). It captures the realm's intrinsics when it is evaluated.
+ * ./realm-memory). It captures the realm's intrinsics when it is evaluated, and the methods of `Reflect` when it is
+ * called: after the deadline check was put into them (see ./realm-checked-built-ins).
  */
 export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   'use strict';
@@ -22,15 +24,14 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
   var getOwnPropertyNames = Object.getOwnPropertyNames;
   var defineProperty = Object.defineProperty;
   var RealmReflect = Reflect;
-  var realmApply = Reflect.apply;
-  var realmConstruct = Reflect.construct;
-  var realmOwnKeys = Reflect.ownKeys;
   var RealmError = Error;
+  var ProxyCtor = Proxy;
   var FunctionCtor = Function;
   var AsyncFunctionCtor = (async function () {}).constructor;
   var GeneratorFunctionCtor = (function* () {}).constructor;
   var AsyncGeneratorFunctionCtor = (async function* () {}).constructor;
 
+  ${IS_CONSTRUCTOR_SOURCE}
   function securityError(message) {
     var error = new RealmError(message);
     defineProperty(error, 'name', { value: 'SecurityError', writable: true, configurable: true });
@@ -39,6 +40,9 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
 
   return function createSafeReflect(blocked, accounting) {
     var argumentList = accounting.argumentList;
+    var realmApply = RealmReflect.apply;
+    var realmConstruct = RealmReflect.construct;
+    var realmOwnKeys = RealmReflect.ownKeys;
     var safe = {};
     var names = getOwnPropertyNames(RealmReflect);
     for (var i = 0; i < names.length; i++) {
@@ -64,7 +68,9 @@ export const REALM_SAFE_REFLECT_SOURCE = `(function () {
       ) {
         throw securityError('Reflect.construct with function constructors is blocked');
       }
-      var list = typeof target === 'function' ? argumentList(args, 'Reflect.construct') : args;
+      // (The engine refuses what is no constructor before it reads the list)
+      var isMade = isConstructor(target) && (arguments.length < 3 || isConstructor(arguments[2]));
+      var list = isMade ? argumentList(args, 'Reflect.construct') : args;
       return arguments.length > 2 ? realmConstruct(target, list, arguments[2]) : realmConstruct(target, list);
     };
     return freeze(safe);

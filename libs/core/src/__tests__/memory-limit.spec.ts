@@ -578,14 +578,30 @@ describe('Memory Limit in Enclave', () => {
         }
       });
 
+      // (Jest has a `process` of its own, where what a script leaves rejected is not answered. So the call that is left has no answer)
       it('says how many host calls were still running', async () => {
-        let settle: (() => void) | undefined;
-        const vm = enclave({ toolHandler: () => new Promise((resolve) => (settle = () => resolve(1))) });
+        const called: string[] = [];
+        const vm = enclave({
+          toolHandler: async (name) => {
+            called.push(name);
+            return name === 'slow' ? new Promise(() => undefined) : 1;
+          },
+        });
         const pass = `${list} const work = async () => { await null; ${passIt} };`;
         try {
-          const waiting = await vm.run(`${pass} const slow = callTool('slow', {}); await work(); return await slow;`);
+          const waiting = await vm.run(
+            `${pass} const slow = callTool('slow', {}); await callTool('quick', {}); await work(); return await slow;`,
+          );
           expect(waiting.error).toMatchObject({ code: 'MEMORY_LIMIT_EXCEEDED', data: { pendingHostCalls: 1 } });
-          settle?.();
+
+          if (enabled) {
+            // A call starts when the script waits for the host. Here it ends before that, unless its promises are on the
+            // queue of the host (with an async hook in the process)
+            called.length = 0;
+            const early = await vm.run(`${pass} const slow = callTool('slow', {}); await work(); return await slow;`);
+            expect(early.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');
+            expect(early.error?.data?.['pendingHostCalls']).toBe(called.length > 0 ? called.length : undefined);
+          }
 
           const alone = await vm.run(`${pass} await work();`);
           expect(alone.error?.code).toBe('MEMORY_LIMIT_EXCEEDED');

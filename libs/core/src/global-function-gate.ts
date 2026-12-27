@@ -30,6 +30,7 @@ import { createSafeError } from './safe-error';
 import { globalFunctionLimitMessage } from './tool-bridge';
 import { GROWING_TEXT_METHODS } from './realm-memory';
 import { hasHostStackReserve, STACK_EXHAUSTED_MESSAGE } from './stack-reserve';
+import { refuseWhenOver } from './execution-deadline';
 
 const ReflectApply = Reflect.apply;
 const ReflectOwnKeys = Reflect.ownKeys;
@@ -455,7 +456,7 @@ const READ_ONLY_BUILTIN_METHODS: WeakSet<object> = (() => {
     'getDate getDay getFullYear getHours getMilliseconds getMinutes getMonth getSeconds getTime getTimezoneOffset ' +
       'getUTCDate getUTCDay getUTCFullYear getUTCHours getUTCMilliseconds getUTCMinutes getUTCMonth getUTCSeconds ' +
       'getYear toDateString toGMTString toISOString toJSON toLocaleDateString toLocaleString toLocaleTimeString ' +
-      'toString toTemporalInstant toTimeString toUTCString valueOf',
+      'toString toTimeString toUTCString valueOf',
     [toPrimitive],
   );
   add(RegExp.prototype, 'exec test toString', [
@@ -1012,11 +1013,14 @@ function refuseByPolicy(context: ExecutionContext): void {
  * host passed in `globals` or that came out of such a value (a script cannot write there), or one
  * whose prototype chain says so ({@link isMadeByHost}). Any other function is refused. The same goes for
  * the receiver: one that is not known to be the host's is left out.
+ *
+ * @param returned Called when such a function has returned, or thrown
  */
 export function createGlobalFunctionGate(
   context: ExecutionContext,
   realm: SandboxRealmBridge,
   unwrap?: UnwrapSandboxValue,
+  returned?: () => void,
 ): GlobalFunctionCallGate {
   const limits = resultLimits(context);
   const max = resolveMaxGlobalFunctionCalls(context.config);
@@ -1045,9 +1049,7 @@ export function createGlobalFunctionGate(
       if (holder === undefined || provided.has(holder)) provided.add(member);
     },
     call: (target, thisArg, args) => {
-      if (context.aborted) {
-        throw createSafeError('Execution aborted');
-      }
+      refuseWhenOver(context);
       if (typeof target !== 'function' || !isHostValue(target)) {
         throw createSafeError(NOT_PROVIDED_MESSAGE, 'TypeError');
       }
@@ -1059,6 +1061,7 @@ export function createGlobalFunctionGate(
 
       const receiver = isHostValue(thisArg) ? thisArg : undefined;
       const outcome = invokeGlobalFunction(target, receiver, args, limits, context, unwrap);
+      returned?.();
       if (outcome instanceof Promise) {
         return realm.adoptPromise(outcome.then(settle));
       }

@@ -10,6 +10,7 @@
 import * as vm from 'vm';
 import { types as utilTypes } from 'util';
 import { compileSandboxScript, ReusableSandboxScript } from '../sandbox-script';
+import { createScriptJobs, START_OF_MAIN } from '../script-jobs';
 import { REALM_REGEX_BACKSTOP_SOURCE } from '../realm-regex-backstop';
 import type { SandboxAdapter, ExecutionContext, ExecutionResult, SecurityLevel } from '../types';
 import { createSafeRuntime } from '../safe-runtime';
@@ -35,7 +36,7 @@ import { createHostToolBridge, encodeToolBridgeFailure, toolCallLimitMessage } f
 import { checkSerializedSize, sanitizeValue } from '../value-sanitizer';
 import { sanitizeStackTrace } from '../stack-trace';
 import { createGlobalFunctionGate, type SandboxRealmBridge } from '../global-function-gate';
-import { realmTickSource, type RealmDeadlineChecks } from '../deadline-guard';
+import { REALM_TICK_FN, realmTickSource, type RealmDeadlineChecks } from '../deadline-guard';
 import { guardSandboxRejections } from '../sandbox-rejections';
 import { createRealmAirlock, type RealmMembrane } from '../realm-airlock';
 import { numericLiteral } from '../enclave-options';
@@ -44,9 +45,10 @@ import { handedOverLimit } from '../handed-over';
 import { REALM_ACCOUNTING_SOURCE } from '../realm-memory';
 import { REALM_FOR_OF_SOURCE } from '../realm-for-of';
 import { realmJsonSource } from '../realm-json';
-import { JsonTooLargeError, stringifyWithin, textWithin, utf8LengthWithin } from '../bounded-json';
+import { JsonTooLargeError, MEMBERS_PER_TICK, stringifyWithin, textWithin, utf8LengthWithin } from '../bounded-json';
 import { realmSafeGlobalsSource } from '../realm-safe-globals';
 import { REALM_SAFE_REFLECT_SOURCE, realmReflectBlockedMethods } from '../realm-safe-reflect';
+import { prepareRealmChecks } from '../realm-checked-built-ins';
 import { REALM_PROTOTYPE_FREEZER_SOURCE } from '../realm-prototypes';
 import { ReadOfResult, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -62,6 +64,7 @@ import {
   thrownByHostConsole,
   type InstallSandboxConsole,
 } from '../sandbox-console';
+import { refuseWhenOver } from '../execution-deadline';
 
 /**
  * Patch code executed inside the sandbox realm to prevent leaking host stack traces via `error.stack`.
@@ -197,6 +200,7 @@ const CODE_GENERATION_VIOLATION_DETECTOR_CODE = `
     if (!Ctor || !__ag_Proxy || !__ag_Reflect || !__ag_Object) return;
     try {
       var proxy = new __ag_Proxy(Ctor, {
+        __proto__: null,
         apply: function(target, thisArg, args) {
           __ag_reportOnce(kind);
           return __ag_Reflect.apply(target, thisArg, args);
@@ -303,15 +307,24 @@ const SANDBOX_REALM_BRIDGE_SCRIPT = new ReusableSandboxScript(`
   var SandboxPromise = Promise;
   return Object.freeze({
     parseJson: function (json) { return parse(json); },
-    adoptPromise: function (hostPromise) {
-      return new SandboxPromise(function (resolve, reject) {
+    newPromise: function () {
+      var made = {};
+      made.promise = new SandboxPromise(function (resolve, reject) {
+        made.resolve = resolve;
         // A rejection reason is a host value like any other: 'own' replaces a host error
-        hostPromise.then(resolve, function (reason) { reject(own(reason)); });
+        made.reject = function (reason) { reject(own(reason)); };
       });
+      return made;
     }
   });
 })
 `);
+
+/** What SANDBOX_REALM_BRIDGE_SCRIPT makes: a promise of the realm, with what settles it */
+interface RealmBridgeParts {
+  parseJson(json: string): unknown;
+  newPromise(): { promise: unknown; resolve(value: unknown): void; reject(reason: unknown): void };
+}
 
 /** The sandbox realm's half of the membrane (see INNER_REALM_GUARD_SOURCE). */
 const REALM_GUARD_SCRIPT = new ReusableSandboxScript(INNER_REALM_GUARD_SOURCE, { filename: 'realm-membrane.js' });
@@ -336,7 +349,7 @@ const REALM_SYMBOL_REGISTRY_SCRIPT = new ReusableSandboxScript(INNER_REALM_SYMBO
  * - `accountWith(accounting)`: what `__safe_forOf` reads its source through from then on (see
  *   `oneByOne` in ../realm-memory).
  * - `createLoops(startLoop)`: `__safe_for`, `__safe_while` and `__safe_doWhile`, counted the same way.
- * - `createParallel(isAborted)`: `__safe_parallel`.
+ * - `createParallel(refuseWhenOver)`: `__safe_parallel`.
  * - `createReporter(report)`: the policy-violation reporter of STRICT and SECURE.
  * - `createSafeObject()`: the `Object` global, without the methods that redefine properties.
  *
@@ -361,6 +374,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
     var mathMin = Math.min;
     var mathMax = Math.max;
     var oneByOne = function (iterable) { return iterable; };
+    var caught = null;
     var createForOf = ${REALM_FOR_OF_SOURCE};
 
     function securityError(message) {
@@ -375,6 +389,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
       },
       accountWith: function (accounting) {
         oneByOne = accounting.oneByOne;
+        caught = accounting.caught;
       },
       createLoops: function (startLoop) {
         return freeze({
@@ -403,7 +418,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
           })
         });
       },
-      createParallel: function (isAborted) {
+      createParallel: function (refuseWhenOver) {
         var MAX_ITEMS = 100;
         var MAX_CONCURRENCY = 20;
         function messageOf(error) {
@@ -412,8 +427,12 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
           }
           return RealmString(error);
         }
-        return freeze(async function __safe_parallel(fns, options) {
-          if (isAborted()) throw new RealmError('Execution aborted');
+        return freeze(function __safe_parallel(fns, options) {
+          // Thrown, not a rejected promise: that would not end the built-in this is called from (see ../realm-checked-built-ins)
+          refuseWhenOver();
+          return runParallel(fns, options);
+        });
+        async function runParallel(fns, options) {
           if (!isArray(fns)) throw new RealmTypeError('__safe_parallel requires an array of functions');
           var count = fns.length;
           if (count === 0) return [];
@@ -436,7 +455,7 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
           var next = 0;
           async function runNext() {
             while (next < count) {
-              if (isAborted()) throw new RealmError('Execution aborted');
+              refuseWhenOver();
               var index = next++;
               try {
                 results[index] = await tasks[index]();
@@ -451,10 +470,13 @@ const REALM_RUNTIME_FACTORY_SCRIPT = new ReusableSandboxScript(
           if (failures.length > 0) {
             var text = failures[0];
             for (var f = 1; f < failures.length; f++) text += '\\n' + failures[f];
-            throw new RealmError(failures.length + ' of ' + count + ' parallel operations failed:\\n' + text);
+            var failure = new RealmError(failures.length + ' of ' + count + ' parallel operations failed:\\n' + text);
+            // (It ends in the promise of this function)
+            if (caught !== null) caught(failure);
+            throw failure;
           }
           return results;
-        });
+        }
       },
       createReporter: function (report) {
         return freeze(function (kind) {
@@ -513,7 +535,7 @@ interface RealmRuntimeFactories {
   createForOf(startLoop: () => () => void): unknown;
   accountWith(accounting: RealmAccounting): void;
   createLoops(startLoop: () => () => void): Record<string, unknown>;
-  createParallel(isAborted: () => boolean): unknown;
+  createParallel(refuseWhenOver: () => void): unknown;
   createReporter(report: (kind: string) => void): unknown;
   createSafeObject(): unknown;
 }
@@ -549,7 +571,7 @@ function createHandlerConsole(
     realmMembrane.wrap((level: unknown, message: unknown) => {
       checks.consoleCallStarts();
       sink(level, message);
-      checks.consoleCallReturned();
+      checks.callbackReturned();
     }, true),
     limits.maxConsoleCalls,
     limits.maxConsoleOutputBytes,
@@ -566,12 +588,14 @@ interface ConsoleStats {
 }
 
 /** An object as the console writes it: its JSON text, or where JSON cannot write it, its text as String writes it, both within `room`. */
-function formatObject(value: object, room: number): string {
+function formatObject(value: object, room: number, tick: () => void): string {
   try {
-    return stringifyWithin(value, room) ?? '';
+    return stringifyWithin(value, room, tick) ?? '';
   } catch (error) {
     if (error instanceof JsonTooLargeError) throw error;
-    return textWithin(value, room);
+    // (Throws again where the time is over)
+    tick();
+    return textWithin(value, room, tick);
   }
 }
 
@@ -614,7 +638,7 @@ function createSafeConsole(
           const room = config.maxConsoleOutputBytes - stats.totalBytes - outputBytes - separator.length;
           try {
             if (room <= 0) throw new JsonTooLargeError(0);
-            text = formatObject(arg, room);
+            text = formatObject(arg, room, checks.builtIn);
           } catch (error) {
             // An object past the room ends the line; the check below then refuses it
             if (error instanceof JsonTooLargeError) {
@@ -647,7 +671,7 @@ function createSafeConsole(
         throw thrownByHostConsole(thrown);
       } finally {
         // (Also when the console of the host throws: it has had the thread all the same)
-        checks.consoleCallReturned();
+        checks.callbackReturned();
       }
     };
 
@@ -738,6 +762,7 @@ const NODEJS_24_DANGEROUS_GLOBALS: Record<SecurityLevel, string[]> = {
     'gc', // Shouldn't be exposed at all
     'SharedArrayBuffer', // Spectre risk
     'Atomics', // Goes with SharedArrayBuffer
+    'FinalizationRegistry', // The collector calls its functions, at a time of its own
   ],
 };
 
@@ -766,15 +791,16 @@ function removeDangerousGlobals(context: vm.Context, securityLevel: SecurityLeve
   const names = [...new Set([...NODEJS_24_DANGEROUS_GLOBALS[securityLevel], 'Proxy'])];
   let notDeleted = names;
   try {
-    // Returns the names still present, comma-separated (a string, so no realm object crosses).
+    // Returns the names still present, comma-separated (a string, so no realm object crosses; and not by `join`, which
+    // is counted as the script's by now. With the V8 flag `--expose-gc` one name is always left).
     const remaining = compileSandboxScript(
       `(function (g, names) {
-        var left = [];
+        var left = '';
         for (var i = 0; i < names.length; i++) {
           try { delete g[names[i]]; } catch (e) {}
-          if (names[i] in g) left.push(names[i]);
+          if (names[i] in g) left += (left && ',') + names[i];
         }
-        return left.join(',');
+        return left;
       })(this, ${JSON.stringify(names)})`,
       { filename: 'sanitize.js' },
     ).runInContext(context) as unknown;
@@ -845,6 +871,7 @@ export class VmAdapter implements SandboxAdapter {
     let deadlineChecks: RealmDeadlineChecks | undefined;
     // The realm's accounting: charged once the script is over (see chargeAtEnd)
     let realmAccounting: unknown;
+    const jobs = createScriptJobs(config.timeout, executionContext);
 
     try {
       // Create sandbox context with safe globals only
@@ -857,7 +884,9 @@ export class VmAdapter implements SandboxAdapter {
       // raw host functions inside the sandbox: `constructor` was the host's Object.
       const baseSandbox = vm.createContext(Object.create(null) as Record<string, unknown>, {
         codeGeneration: { strings: false, wasm: false },
+        ...jobs.contextOptions,
       });
+      jobs.open(baseSandbox);
 
       // Before anything else runs in the realm: no stack traces for the errors made there.
       STACK_CAPTURE_OFF_SCRIPT.runInContext(baseSandbox);
@@ -871,10 +900,22 @@ export class VmAdapter implements SandboxAdapter {
       const realmMembrane = REALM_GUARD_SCRIPT.runInContext(baseSandbox) as RealmMembrane;
       const airlock = createRealmAirlock(realmMembrane);
       REALM_SYMBOL_REGISTRY_SCRIPT.runInContext(baseSandbox);
-      const realmBridge = (
-        SANDBOX_REALM_BRIDGE_SCRIPT.runInContext(baseSandbox) as (own: RealmMembrane['own']) => SandboxRealmBridge
+      const { parseJson, newPromise } = (
+        SANDBOX_REALM_BRIDGE_SCRIPT.runInContext(baseSandbox) as (own: RealmMembrane['own']) => RealmBridgeParts
       )(realmMembrane.own);
+      const realmBridge: SandboxRealmBridge = {
+        parseJson,
+        adoptPromise(hostPromise) {
+          const { promise, resolve, reject } = newPromise();
+          void hostPromise.then(
+            (value) => jobs.settle(() => resolve(value)),
+            (reason: unknown) => jobs.settle(() => reject(reason)),
+          );
+          return promise;
+        },
+      };
       const detachGlobalPrototype = DETACH_GLOBAL_PROTOTYPE_SCRIPT.runInContext(baseSandbox) as () => void;
+      const realmChecks = prepareRealmChecks(baseSandbox, jobs.hasAllChecks);
       const realmRuntime = REALM_RUNTIME_FACTORY_SCRIPT.runInContext(baseSandbox) as RealmRuntimeFactories;
       const createSafeReflect = REALM_SAFE_REFLECT_SCRIPT.runInContext(baseSandbox) as (
         blocked: string,
@@ -894,9 +935,7 @@ export class VmAdapter implements SandboxAdapter {
       const startLoop = realmMembrane.wrap(() => {
         let iterations = 0;
         return realmMembrane.wrap(() => {
-          if (executionContext.aborted) {
-            throw createSafeError('Execution aborted');
-          }
+          refuseWhenOver(executionContext);
           iterations++;
           stats.iterationCount++;
           if (iterations > config.maxIterations) {
@@ -912,9 +951,7 @@ export class VmAdapter implements SandboxAdapter {
       const realmHelpers: Record<string, unknown> = {
         __safe_forOf: realmRuntime.createForOf(startLoop),
         ...realmRuntime.createLoops(startLoop),
-        __safe_parallel: realmRuntime.createParallel(
-          realmMembrane.wrap(() => executionContext.aborted === true, false),
-        ),
+        __safe_parallel: realmRuntime.createParallel(realmMembrane.wrap(() => refuseWhenOver(executionContext), false)),
       };
       for (const [name, value] of Object.entries(realmHelpers)) {
         Object.defineProperty(baseSandbox, name, {
@@ -937,7 +974,10 @@ export class VmAdapter implements SandboxAdapter {
           read &&
           realmMembrane.wrap(() => {
             const value = read();
-            if (value === undefined) throw createSafeError(executionContext.aborted ? 'Execution aborted' : failure);
+            if (value === undefined) {
+              refuseWhenOver(executionContext);
+              throw createSafeError(failure);
+            }
             return value;
           }, false);
         (REALM_CLOCK_SCRIPT.runInContext(baseSandbox) as (clock: unknown, random: unknown) => void)(
@@ -957,7 +997,12 @@ export class VmAdapter implements SandboxAdapter {
 
       // Every call into a host function passed in `globals` goes through this gate
       // (abort check, maxGlobalFunctionCalls, result sanitization, safe errors).
-      const globalFunctionGate = createGlobalFunctionGate(executionContext, realmBridge, unwrapHostValue);
+      const globalFunctionGate = createGlobalFunctionGate(
+        executionContext,
+        realmBridge,
+        unwrapHostValue,
+        checks.callbackReturned,
+      );
 
       // The host side of the runtime: only the direct-mode tool call function and the value
       // globals. The sandbox realm has intrinsics of its own; it is given none of the host's.
@@ -971,6 +1016,8 @@ export class VmAdapter implements SandboxAdapter {
         ownedBySandbox: airlock.isRealmValue,
         heldBySandbox: airlock.isAirlockProxy,
         hostObjects: false,
+        checkDeadline: checks.builtIn,
+        settleForScript: jobs.settle,
       });
 
       // CRITICAL: Inject memory-safe prototype methods BEFORE sanitizeVmContext
@@ -1136,6 +1183,7 @@ export class VmAdapter implements SandboxAdapter {
       // helpers the transformed code calls around an array literal with spreads are defined.
       // Always: without a memory limit the helpers count nothing.
       const accountedLimit = memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0;
+      realmChecks.intoLists(checks.builtIn);
       const account = REALM_ACCOUNTING_SCRIPT.runInContext(baseSandbox) as (
         memoryLimit: number,
         handedMost: number,
@@ -1146,12 +1194,13 @@ export class VmAdapter implements SandboxAdapter {
         handedOverLimit(accountedLimit),
         executionContext.setsArrayConstructor === true,
       );
+      realmChecks.afterAccounting();
       connectRealmAccounting(memoryTracker, realmAccounting, checks.payNoted);
       airlock.chargeTo(realmAccounting as RealmAccounting);
       checks.payTo((realmAccounting as RealmAccounting).hand);
       realmRuntime.accountWith(realmAccounting as RealmAccounting);
 
-      compileSandboxScript(
+      const collections = compileSandboxScript(
         realmSafeGlobalsSource(memoryTracker && config.memoryLimit && config.memoryLimit > 0 ? config.memoryLimit : 0),
         { filename: 'safe-globals.js' },
       ).runInContext(baseSandbox);
@@ -1229,6 +1278,7 @@ export class VmAdapter implements SandboxAdapter {
         Object.defineProperty(baseSandbox, '__host_callToolBridge__', {
           value: {
             count: realmMembrane.wrap((): boolean => {
+              refuseWhenOver(executionContext);
               stats.toolCallCount++;
               if (stats.toolCallCount > config.maxToolCalls) {
                 executionContext.onRefusedCall?.({ code: 'MAX_TOOL_CALLS_EXCEEDED' });
@@ -1237,6 +1287,7 @@ export class VmAdapter implements SandboxAdapter {
               admitted++;
               return true;
             }, false),
+            check: checks.builtIn,
             stringify: bridgeJson.stringify,
             parse: bridgeJson.parse,
             start: realmMembrane.wrap(
@@ -1248,9 +1299,16 @@ export class VmAdapter implements SandboxAdapter {
                   return;
                 }
                 admitted--;
-                hostToolBridge(requestJson).then(resolve, (reason: unknown) => {
-                  reject(createSafeError(reason instanceof Error ? reason.message : 'Tool bridge failed'));
-                });
+                // (From a job of the host, not from here, a job of the script: see ../script-jobs)
+                void Promise.resolve(requestJson)
+                  .then(hostToolBridge)
+                  .then(
+                    (responseJson) => jobs.settle(() => resolve(responseJson)),
+                    (reason: unknown) => {
+                      const error = createSafeError(reason instanceof Error ? reason.message : 'Tool bridge failed');
+                      jobs.settle(() => reject(error));
+                    },
+                  );
               },
               false,
             ),
@@ -1391,9 +1449,11 @@ export class VmAdapter implements SandboxAdapter {
               var root = true;
               return stringify(value, function (key, member) {
                 if (++visits > limit) throw TOO_LARGE;
+                if (visits % ${MEMBERS_PER_TICK} === 0) tick();
                 // A String or Number object is written as what it converts to; converted here, the
                 // way JSON.stringify converts it and once, so the count is of what is written.
-                if (member !== null && typeof member === 'object') {
+                // (An array is neither)
+                if (member !== null && typeof member === 'object' && !isArray(member)) {
                   if (hasSlot(stringValueOf, member)) member = StringOf(member);
                   else if (hasSlot(numberValueOf, member)) member = +member;
                 }
@@ -1426,7 +1486,15 @@ export class VmAdapter implements SandboxAdapter {
               });
             }
 
-            return async function __safe_callTool(toolName, args, options) {
+            var tick = globalThis[${JSON.stringify(REALM_TICK_FN)}];
+            // Before a call that can take long, as long texts are measured, written and read (see RealmDeadlineChecks.builtIn)
+            var check = bridge && bridge.check;
+            return function __safe_callTool(toolName, args, options) {
+              // Thrown, not a rejected promise: that would not end the built-in this is called from (see ../realm-checked-built-ins)
+              check(true);
+              return callTool(toolName, args, options);
+            };
+            async function callTool(toolName, args, options) {
               if (typeof startCall !== 'function' || typeof countCall !== 'function') {
                 throw makeError('Tool bridge is not available', 'Error');
               }
@@ -1462,6 +1530,8 @@ export class VmAdapter implements SandboxAdapter {
               try {
                 sanitizedArgs = parse(stringifyWithin(args, maxBytes));
               } catch (e) {
+                // (Throws again where the time is over)
+                tick();
                 if (e === TOO_LARGE) {
                   throw makeError('Tool request exceeds maximum size (' + maxBytes + ' bytes)', 'RangeError');
                 }
@@ -1531,7 +1601,7 @@ export class VmAdapter implements SandboxAdapter {
               }
 
               throw makeError('Tool bridge returned invalid response', 'Error');
-            };
+            }
           })()
         `);
 
@@ -1566,20 +1636,6 @@ export class VmAdapter implements SandboxAdapter {
         }
       }
 
-      // The Reflect global of a level that has one: the realm's own namespace without the
-      // methods the level does not get. (STRICT has none; removeDangerousGlobals deletes it.)
-      // Installed after the tool bridge above: that script captures the realm's own
-      // Reflect.apply, which the namespace of SECURE does not have.
-      const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
-      if (blockedReflectMethods !== undefined) {
-        Object.defineProperty(baseSandbox, 'Reflect', {
-          value: createSafeReflect(blockedReflectMethods, realmAccounting as RealmAccounting),
-          writable: false,
-          configurable: false,
-          enumerable: true,
-        });
-      }
-
       // Add safe runtime functions to the isolated context as non-writable, non-configurable
       // Security: Prevents runtime override attacks on __safe_* functions
       // Note: 'Object' is installed last, by installSafeObject (with SafeObject)
@@ -1605,6 +1661,7 @@ export class VmAdapter implements SandboxAdapter {
       // SECURITY: what the script holds is never the secure proxy itself (a host Proxy with host
       // traps) but a proxy of its own realm in front of it (see ../realm-airlock), which also makes
       // every value from `globals` read-only, as in the double VM.
+      const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
       if (config.globals) {
         for (const [key, value] of Object.entries(config.globals)) {
           // Only proxy objects and functions, primitives are safe as-is
@@ -1622,6 +1679,8 @@ export class VmAdapter implements SandboxAdapter {
               : value;
           // Under its own name and under the name the transformer gives it
           for (const name of [key, `__safe_${key}`]) {
+            // (The `Reflect` of a level that has one is the realm's, installed below)
+            if (name === 'Reflect' && blockedReflectMethods !== undefined) continue;
             // (A built-in that is measured makes room for a value of the host, like the realm's own)
             const measured = name === key && Object.getOwnPropertyDescriptor(baseSandbox, name)?.configurable;
             if (name in baseSandbox && !measured) continue;
@@ -1712,6 +1771,19 @@ export class VmAdapter implements SandboxAdapter {
       // everything above, which may still have had something to put there, and not optional: a
       // failure ends the execution.
       CLOSE_OBJECT_PROTOTYPE_SCRIPT.runInContext(baseSandbox);
+      realmChecks.intoBuiltIns(checks.builtIn, collections, realmAccounting as RealmAccounting);
+      // The Reflect global of a level that has one: the realm's own namespace without the
+      // methods the level does not get. (STRICT has none; removeDangerousGlobals deletes it.)
+      // Installed after the scripts above: they capture the realm's own Reflect.apply, which the
+      // namespace of SECURE does not have, and the last of them puts the deadline check into the methods.
+      if (blockedReflectMethods !== undefined) {
+        Object.defineProperty(baseSandbox, 'Reflect', {
+          value: createSafeReflect(blockedReflectMethods, realmAccounting as RealmAccounting),
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      }
       // Where no AgentScript validator keeps a script off them, the built-in prototypes are frozen
       freezePrototypes?.();
 
@@ -1743,10 +1815,11 @@ export class VmAdapter implements SandboxAdapter {
       // sloppy mode a plain call binds `this` to the realm's global object), writes to read-only
       // properties throw instead of being dropped, and `arguments.callee` is unavailable.
       const wrappedCode =
-        '(async function () {\n"use strict";\n' +
+        START_OF_MAIN +
+        'async function () {\n"use strict";\n' +
         code +
         '\nreturn typeof __ag_main === "function" ? await __ag_main() : undefined;\n' +
-        '})();';
+        '});';
 
       // Compile script
       const script = compileSandboxScript(wrappedCode, {
@@ -1758,18 +1831,11 @@ export class VmAdapter implements SandboxAdapter {
 
       // Execute script with timeout
       // Note: codeGeneration is set in createContext(), not runInContext()
-      const start = (): unknown => {
-        if (executionContext.withoutVmTimeout) checks.scriptStarts();
-        const started: unknown = script.runInContext(baseSandbox, {
-          timeout: executionContext.withoutVmTimeout ? undefined : config.timeout,
-          breakOnSigint: true,
-        });
-        checks.startIsOver();
-        return started;
-      };
+      const start = (): Promise<{ readonly value: unknown }> =>
+        jobs.start((timeout) => script.runInContext(baseSandbox, { timeout, breakOnSigint: true }) as unknown, checks);
 
       // Wait for result. (A refusal of the second total ends the run where it happens: nothing of the host starts after it)
-      const value = await (memoryTracker
+      const { value } = await (memoryTracker
         ? memoryTracker.untilHandedOver(start, () => {
             executionContext.aborted = true;
           })
@@ -1821,11 +1887,13 @@ export class VmAdapter implements SandboxAdapter {
         // Use memory limit as serialization limit (or a reasonable cap)
         // This prevents the serialization size from exceeding what we'd allow in memory
         const maxSerializedBytes = Math.min(config.memoryLimit, 50 * 1024 * 1024); // Cap at 50MB
-        const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
-          mapsAsEntries: true,
-          unwrap: unwrapHostValue,
-          read: read.member,
-        });
+        const sizeCheck = jobs.read(value, () =>
+          checkSerializedSize(value, maxSerializedBytes, {
+            mapsAsEntries: true,
+            unwrap: unwrapHostValue,
+            read: read.member,
+          }),
+        );
 
         if (!sizeCheck.ok) {
           // Measuring reads the result too: a getter that was refused then is what the run fails with
@@ -1854,16 +1922,18 @@ export class VmAdapter implements SandboxAdapter {
       const propsDefaulted = config.maxSanitizeProperties ?? 100;
       const clampedDepth = Math.min(50, depthDefaulted);
       const clampedProperties = Math.min(1000, propsDefaulted);
-      const sanitizedValue = sanitizeValue(value, {
-        maxDepth: clampedDepth,
-        maxProperties: clampedProperties,
-        allowDates: true,
-        allowErrors: true,
-        // A value of the host that the script returns is read through its target.
-        unwrap: unwrapHostValue,
-        mapsAsEntries: true,
-        read: read.member,
-      });
+      const sanitizedValue = jobs.read(value, () =>
+        sanitizeValue(value, {
+          maxDepth: clampedDepth,
+          maxProperties: clampedProperties,
+          allowDates: true,
+          allowErrors: true,
+          // A value of the host that the script returns is read through its target.
+          unwrap: unwrapHostValue,
+          mapsAsEntries: true,
+          read: read.member,
+        }),
+      );
 
       const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
       if (memoryTracker) stats.memoryUsage = memoryTracker.getSnapshot().peakTrackedBytes;
@@ -1884,7 +1954,9 @@ export class VmAdapter implements SandboxAdapter {
     } catch (failure: unknown) {
       // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
       // value itself, which may be any object of the sandbox.
-      const { error, thrown, isMemoryLimit } = describeFailure(failure, memoryTracker, realmAccounting);
+      const { error, thrown, isMemoryLimit } = jobs.readFailure(failure, (reason) =>
+        describeFailure(reason, memoryTracker, realmAccounting),
+      );
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -1894,6 +1966,12 @@ export class VmAdapter implements SandboxAdapter {
       if (memoryTracker) {
         const memSnapshot = memoryTracker.getSnapshot();
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
+      }
+
+      // The run was ended by the host: see `ScriptJobs.refusal`
+      if (error !== undefined && error === jobs.refusal) {
+        const { name, message } = jobs.refusal;
+        return { success: false, error: { name, message, code: 'EXECUTION_ABORTED' }, stats };
       }
 
       // The memory limit: the host error itself, or the safe error that replaces it wherever it
@@ -1952,6 +2030,7 @@ export class VmAdapter implements SandboxAdapter {
       } catch {
         // The realm is gone
       }
+      jobs.close();
     }
   }
 

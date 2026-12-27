@@ -777,9 +777,19 @@ export interface ExecutionContext {
    * inside the call of `vm` that starts the script, and the script has deadline checks of its own
    * (see ./deadline-guard). The VM adapters then start it without the `timeout` of `vm`, which ends
    * all JavaScript in that call, a callback of the application included, without running its
-   * `finally` blocks. Absent or false: `vm` ends the script's start at the deadline.
+   * `finally` blocks. Absent or false: `vm` ends the script's start, a tenth of a second after the deadline.
    */
   withoutVmTimeout?: boolean;
+
+  /**
+   * Set where no code of the application (a console handler, a function or a getter from `globals`, a clock)
+   * can run synchronously inside the script, at any time of the run. What follows its first `await` then has the
+   * `timeout` of `vm` as well (see ./script-jobs). Absent or false: only the checks above end that part.
+   */
+  runsAlone?: boolean;
+
+  /** Set where the script has the deadline checks of ./deadline-guard in its own code. */
+  checksItself?: boolean;
 
   /**
    * Statistics tracker
@@ -795,6 +805,18 @@ export interface ExecutionContext {
    * Whether execution has been aborted
    */
   aborted: boolean;
+
+  /**
+   * When the time of the script is over, on the clock of `Date.now()`. An adapter whose scripts check the deadline
+   * themselves gives them this one, so that the script and the host never come to another answer.
+   */
+  readonly deadline?: number;
+
+  /** Called by such an adapter when the script starts: its time counts from here. Absent where the time runs already */
+  scriptStarts?: () => void;
+
+  /** Set by such an adapter: to be called where the script is refused something because `aborted` is set */
+  refusedForTime?: () => void;
 
   /**
    * Set by an adapter that keeps the second memory total (see `memoryLimit`): sets `aborted` where the script has passed

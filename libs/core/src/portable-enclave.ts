@@ -405,6 +405,7 @@ export class PortableEnclave {
         get aborted() {
           return closed || abortController.signal.aborted || Date.now() >= deadline;
         },
+        deadline,
         set aborted(value: boolean) {
           if (value) abortController.abort();
         },

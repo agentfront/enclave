@@ -31,6 +31,8 @@ import { createConsoleSink } from '../console-handler';
 import { hasHostStackReserve } from '../stack-reserve';
 import { assertPolicyListOptions } from '../enclave-options';
 import { compileSandboxScript, SandboxScript } from '../sandbox-script';
+import { prepareRealmChecks } from '../realm-checked-built-ins';
+import { createScriptJobs, type ScriptJobs } from '../script-jobs';
 import { chainedByScript, guardSandboxRejections, readByScript } from '../sandbox-rejections';
 import { ReadOfResult, THROWN_WITHOUT_MESSAGE } from '../thrown-value';
 import {
@@ -50,6 +52,7 @@ import type { DoubleVmConfig, SerializableParentValidationConfig, SerializableSu
 import { generateParentVmBootstrap } from './parent-vm-bootstrap';
 import { serializePatterns, DEFAULT_SUSPICIOUS_PATTERNS } from './suspicious-patterns';
 import { isCallRefused, refusedCallOf } from '../refused-call';
+import { refuseWhenOver } from '../execution-deadline';
 
 /**
  * The errors the direct tool path raises itself for a result it refuses, with the code a script
@@ -105,7 +108,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     const policyViolation: { type?: string } = {};
     // The inner realm's accounting: charged once the script is over (see chargeAtEnd)
     let realmAccounting: unknown;
-    let endOfRealm: (() => void) | undefined;
+    const jobs = createScriptJobs(config.timeout, executionContext);
 
     // A promise rejection the script leaves unhandled must not end the host process
     guardSandboxRejections();
@@ -133,11 +136,11 @@ export class DoubleVmWrapper implements SandboxAdapter {
         (type: string) => {
           if (!policyViolation.type) policyViolation.type = String(type);
         },
-        (accounting: unknown, payNoted: () => void, end: () => void) => {
+        (accounting: unknown, payNoted: () => void) => {
           realmAccounting = accounting;
-          endOfRealm = end;
           connectRealmAccounting(memoryTracker, accounting, payNoted);
         },
+        jobs,
       );
       this.parentContext = parentContext;
 
@@ -150,17 +153,17 @@ export class DoubleVmWrapper implements SandboxAdapter {
         filename: 'parent-vm.js',
       });
 
-      // Parent VM timeout = inner VM timeout + buffer
-      const parentTimeout = config.timeout + this.config.parentTimeoutBuffer;
-
-      const start = (): unknown =>
-        script.runInContext(parentContext, {
-          timeout: executionContext.withoutVmTimeout ? undefined : parentTimeout,
+      const start = (): Promise<{ readonly value: unknown }> => {
+        // Parent VM timeout = inner VM timeout + buffer
+        const innerTimeout = jobs.startTimeout();
+        return script.runInContext(parentContext, {
+          timeout: innerTimeout === undefined ? undefined : innerTimeout + this.config.parentTimeoutBuffer,
           breakOnSigint: true,
-        });
+        }) as Promise<{ readonly value: unknown }>;
+      };
 
       // Wait for result. (A refusal of the second total ends the run where it happens: nothing of the host starts after it)
-      const value = await (memoryTracker
+      const { value } = await (memoryTracker
         ? memoryTracker.untilHandedOver(start, () => {
             executionContext.aborted = true;
           })
@@ -212,10 +215,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
         // Use memory limit as serialization limit (or a reasonable cap)
         // This prevents the serialization size from exceeding what we'd allow in memory
         const maxSerializedBytes = Math.min(config.memoryLimit, 50 * 1024 * 1024); // Cap at 50MB
-        const sizeCheck = checkSerializedSize(value, maxSerializedBytes, {
-          mapsAsEntries: true,
-          read: read.member,
-        });
+        const sizeCheck = jobs.read(value, () =>
+          checkSerializedSize(value, maxSerializedBytes, { mapsAsEntries: true, read: read.member }),
+        );
 
         if (!sizeCheck.ok) {
           // Measuring reads the result too: a getter that was refused then is what the run fails with
@@ -237,14 +239,16 @@ export class DoubleVmWrapper implements SandboxAdapter {
 
       // Sanitize the return value to convert Error objects to { name, message } format
       // This prevents Error objects from serializing to {} and provides useful error info
-      const sanitizedValue = sanitizeValue(value, {
-        maxDepth: config.maxSanitizeDepth,
-        maxProperties: config.maxSanitizeProperties,
-        allowDates: true,
-        allowErrors: true,
-        mapsAsEntries: true,
-        read: read.member,
-      });
+      const sanitizedValue = jobs.read(value, () =>
+        sanitizeValue(value, {
+          maxDepth: config.maxSanitizeDepth,
+          maxProperties: config.maxSanitizeProperties,
+          allowDates: true,
+          allowErrors: true,
+          mapsAsEntries: true,
+          read: read.member,
+        }),
+      );
 
       const readRefusal = chargeAfterRead(memoryTracker, realmAccounting, refusalsBeforeRead);
       if (memoryTracker) stats.memoryUsage = memoryTracker.getSnapshot().peakTrackedBytes;
@@ -265,7 +269,9 @@ export class DoubleVmWrapper implements SandboxAdapter {
     } catch (failure: unknown) {
       // What the script threw, as text (see ../thrown-value): nothing below reads the thrown
       // value itself, which may be any object of the sandbox.
-      const { error, thrown, isMemoryLimit } = describeFailure(failure, memoryTracker, realmAccounting);
+      const { error, thrown, isMemoryLimit } = jobs.readFailure(failure, (reason) =>
+        describeFailure(reason, memoryTracker, realmAccounting),
+      );
 
       // Update stats
       stats.duration = Date.now() - startTime;
@@ -276,6 +282,12 @@ export class DoubleVmWrapper implements SandboxAdapter {
       if (memoryTracker) {
         memSnapshot = memoryTracker.getSnapshot();
         stats.memoryUsage = memSnapshot.peakTrackedBytes;
+      }
+
+      // The run was ended by the host: see `ScriptJobs.refusal`
+      if (error !== undefined && error === jobs.refusal) {
+        const { name, message } = jobs.refusal;
+        return { success: false, error: { name, message, code: 'EXECUTION_ABORTED' }, stats };
       }
 
       // The memory limit: the host's own error, or the payload that stands for it inside the
@@ -324,8 +336,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
         stats,
       };
     } finally {
-      // The execution is over, whichever way, and the result is read: nothing the script left behind runs on from here
-      endOfRealm?.();
+      jobs.close();
     }
   }
 
@@ -342,7 +353,8 @@ export class DoubleVmWrapper implements SandboxAdapter {
     executionContext: ExecutionContext,
     memoryTracker: MemoryTracker | undefined,
     reportViolation: (type: string) => void,
-    receiveRealmAccounting: (accounting: unknown, payNoted: () => void, end: () => void) => void,
+    receiveRealmAccounting: (accounting: unknown, payNoted: () => void) => void,
+    jobs: ScriptJobs,
   ): vm.Context {
     const { stats, config } = executionContext;
 
@@ -401,6 +413,20 @@ export class DoubleVmWrapper implements SandboxAdapter {
       value: (fn: unknown, receiver: unknown) => growingBuiltinMethod(fn, receiver)?.name ?? isBuiltinMethod(fn),
       writable: false,
       configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // What runs the promise jobs of the script (see ../script-jobs)
+    Object.defineProperty(parentContext, '__host_scriptJobs__', {
+      value: jobs,
+      writable: false,
+      configurable: true, // Allow deletion after capture for defense-in-depth
+    });
+
+    // What puts the deadline check into the built-ins of the inner realm
+    Object.defineProperty(parentContext, '__host_prepareRealmChecks__', {
+      value: (realm: vm.Context) => prepareRealmChecks(realm, jobs.hasAllChecks),
+      writable: false,
+      configurable: true,
     });
 
     // What such a method made, on its way to the script
@@ -644,9 +670,7 @@ export class DoubleVmWrapper implements SandboxAdapter {
     return async (toolName: string, args: Record<string, unknown>): Promise<unknown> => {
       // Double check abort status
       // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-      if (executionContext.aborted) {
-        throw createSafeError('Execution aborted');
-      }
+      refuseWhenOver(executionContext);
 
       // Check for tool handler
       if (!toolHandler) {
@@ -805,7 +829,6 @@ export class DoubleVmWrapper implements SandboxAdapter {
     return generateParentVmBootstrap({
       userCode: code,
       innerTimeout: config.timeout,
-      withoutVmTimeout: executionContext.withoutVmTimeout === true,
       maxIterations: config.maxIterations,
       maxToolCalls: config.maxToolCalls,
       sanitizeStackTraces: config.sanitizeStackTraces ?? true,
