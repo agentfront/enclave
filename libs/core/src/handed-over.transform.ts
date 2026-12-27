@@ -34,6 +34,8 @@
  *   it goes on then, with the error of that call, `try { __ag_caught(error); } catch (other) { error = other; }`.
  *   What a parameter of an async function evaluates is in an arrow function that does the same: `async (a = b.c) => a`
  *   becomes `async (a = (() => { try { return b.c; } catch … })()) => a`.
+ * - A call of an async function counts more until it has ended: `__ag_begins()` at the start of its body, and `__ag_ends()`
+ *   in a `finally`.
  * - The match `exec` of a pattern answers with is measured where it is called, `__ag_matched(pattern.exec(text))`. (With
  *   `bigInts` it is `pattern.exec(__ag_asked(text))`: a match keeps the text it was found in, which is new for a BigInt.) A
  *   program that has patterns and reads the method in another way has `__ag_measureExec()` at its start instead: from
@@ -70,6 +72,8 @@ const RUNTIME = {
   __ag_started: '__safe_started',
   __ag_arguments: '__safe_arguments',
   __ag_caught: '__safe_caught',
+  __ag_begins: '__safe_begins',
+  __ag_ends: '__safe_ends',
   __ag_matched: '__safe_matched',
   __ag_asked: '__safe_asked',
   __ag_made: '__safe_made',
@@ -222,10 +226,16 @@ function fitsBlock(body: any): boolean {
  * @param ast The program, changed in place
  * @param options.bigInts Whether a value of the program can be a BigInt
  * @param options.patterns Whether it is taken to have patterns, whatever is written in it
+ * @param options.calls Whether its functions are counted where they start (see ./deadline-guard)
  */
 export function measureHandedOver(
   ast: acorn.Node,
-  { bigInts, named: namesThem = bigInts, patterns = false }: { bigInts: boolean; named?: boolean; patterns?: boolean },
+  {
+    bigInts,
+    named: namesThem = bigInts,
+    patterns = false,
+    calls = false,
+  }: { bigInts: boolean; named?: boolean; patterns?: boolean; calls?: boolean },
 ): void {
   const program = ast as any;
   const used = new Set<RuntimeName>();
@@ -358,15 +368,15 @@ export function measureHandedOver(
       finalizer: null,
     };
   };
-  /** The body of a function that has an error measured which leaves `body`, a block or an expression */
-  const measureLeaving = (body: any): any => {
+  /** The body of a function that has an error measured which leaves `body`, a block or an expression. `counted`: until it ends */
+  const measureLeaving = (body: any, counted = false): any => {
     const error = newPart();
     const leaves = block(measureError(error), { type: 'ThrowStatement', argument: error });
-    return block({
+    return block(...(counted ? [statement(call('__ag_begins'))] : []), {
       type: 'TryStatement',
       block: body.type === 'BlockStatement' ? body : block(answer(body)),
       handler: { type: 'CatchClause', param: error, body: leaves },
-      finalizer: null,
+      finalizer: counted ? block(statement(call('__ag_ends'))) : null,
     });
   };
   /** An error that leaves an async function arrives through its promise, where nothing of the runtime sees it */
@@ -379,7 +389,8 @@ export function measureHandedOver(
       const lines = node.body.body;
       node.body = block(...lines.filter(isFunction).map(asVariable), ...lines.filter((line: any) => !isFunction(line)));
     }
-    node.body = measureLeaving(node.body);
+    // (A generator pays in its parameters, for good)
+    node.body = measureLeaving(node.body, calls && !node.generator);
     node.expression = false;
   };
   /** So does one of what its parameters evaluate: an arrow function takes that, and has the `this` and the `arguments` it had */

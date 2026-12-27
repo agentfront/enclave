@@ -48,6 +48,7 @@ import {
   type ExecutionStats,
   type SandboxAdapter,
 } from '../../types';
+import { atDeadline, isRunOver } from '../../execution-deadline';
 
 // ============================================================================
 // SECURITY: Capture parentPort then remove dangerous globals
@@ -227,11 +228,15 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
 
   // The same deadline rule as an in-process execution: a timer sets the flag, and the flag also
   // reads the clock, because a timer cannot fire while the script keeps the thread busy.
-  const deadline = startTime + config.timeout;
-  const timeoutId = setTimeout(() => {
-    execution.aborted = true;
-    execution.abortController.abort();
-  }, config.timeout);
+  const deadline = msg.deadline ?? startTime + config.timeout;
+  const endsAt = performance.now() + deadline - startTime;
+  const stopTimer = atDeadline(
+    () => ({ deadline, endsAt }),
+    () => {
+      execution.aborted = true;
+      execution.abortController.abort();
+    },
+  );
 
   let adapter: SandboxAdapter | undefined;
   let refusedCall: RefusedCall | undefined;
@@ -247,7 +252,13 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
       set aborted(value: boolean) {
         execution.aborted = value;
       },
-      hostToolBridge: (requestJson) => relayToolRequest(execution, requestJson),
+      deadline,
+      hostToolBridge: async (requestJson) => {
+        const reply = await relayToolRequest(execution, requestJson);
+        // (Here the deadline fails a call that is still running, and no result arrives late)
+        isRunOver(context);
+        return reply;
+      },
       consoleHandler: config.hasConsoleHandler
         ? (level, text) => {
             // What a script prints after its execution has ended reaches nobody
@@ -311,7 +322,7 @@ async function handleExecute(msg: ExecuteMessage): Promise<void> {
       // Nothing more can be reported; the host's watchdog ends the execution.
     }
   } finally {
-    clearTimeout(timeoutId);
+    stopTimer();
     // The result has been sent. A callback the script left behind stops at its next check
     // instead of running on until the deadline, in a worker that may be given the next script.
     execution.aborted = true;

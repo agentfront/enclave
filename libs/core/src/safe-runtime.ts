@@ -20,6 +20,7 @@ import { ReferenceConfig, isReferenceId } from './sidecar/reference-config';
 import { createSecureProxy, markCopiesArguments, wrapGlobalsWithSecureProxy, SecureProxyOptions } from './secure-proxy';
 import { MemoryTracker } from './memory-tracker';
 import { createTrackedString, createTrackedArray } from './memory-proxy';
+import { refuseWhenOver } from './execution-deadline';
 
 /**
  * Options for safe runtime creation
@@ -76,6 +77,12 @@ export interface SafeRuntimeOptions {
    * host's `Math`). With `false` the result holds `__safe_callTool` and the value globals only.
    */
   hostObjects?: boolean;
+
+  /** The deadline check of the script's realm (see `RealmDeadlineChecks.builtIn`), made while a tool call is prepared */
+  checkDeadline?: (isLong?: boolean) => void;
+
+  /** Settles a promise that the script waits for, and has the script go on (see `ScriptJobs.settle` in ./script-jobs) */
+  settleForScript?: (settle: () => void) => void;
 }
 
 /**
@@ -109,6 +116,8 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
   const memoryTracker = options?.memoryTracker;
   const resolver = sidecar && referenceConfig ? new ReferenceResolver(sidecar, referenceConfig) : undefined;
   const maxPayloadBytes = config.toolBridge?.maxPayloadBytes ?? 5 * 1024 * 1024;
+  const checkDeadline = options?.checkDeadline;
+  const settleForScript = options?.settleForScript ?? ((settle: () => void) => settle());
 
   /** An error of the host with a code, reported to the script as a failure of the tool. */
   const codedError = (message: string, code: string): Error => Object.assign(new Error(message), { code });
@@ -140,7 +149,17 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     args: Record<string, unknown>,
     options?: CallToolOptions,
   ): Promise<unknown> {
-    return heldByScript(callToolForScript(toolName, args, options));
+    // (Thrown, not a rejected promise: that would not end the built-in this is called from)
+    checkDeadline?.(true);
+    const result = callToolForScript(toolName, args, options);
+    return heldByScript(
+      new Promise((resolve, reject) => {
+        result.then(
+          (value) => settleForScript(() => resolve(value)),
+          (reason: unknown) => settleForScript(() => reject(reason)),
+        );
+      }),
+    );
   }
 
   async function callToolForScript(
@@ -150,9 +169,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
   ): Promise<unknown> {
     // Check if aborted
     // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-    if (context.aborted) {
-      throw createSafeError('Execution aborted');
-    }
+    refuseWhenOver(context);
 
     // Count the call before anything is done with it: one that is refused below counts as well
     stats.toolCallCount++;
@@ -185,8 +202,10 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     // as the JSON request it would be, and written within the limit.
     let requestJson: string | undefined;
     try {
-      requestJson = stringifyWithin({ v: 1, tool: toolName, args }, maxPayloadBytes);
+      requestJson = stringifyWithin({ v: 1, tool: toolName, args }, maxPayloadBytes, checkDeadline);
     } catch (error: unknown) {
+      // (Throws again where the time is over)
+      checkDeadline?.();
       if (error instanceof JsonTooLargeError) {
         throw createSafeError(`Tool request exceeds maximum size (${maxPayloadBytes} bytes)`, 'RangeError');
       }
@@ -231,9 +250,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     }
 
     // (Reading the arguments runs getters of the script)
-    if (context.aborted) {
-      throw createSafeError('Execution aborted');
-    }
+    refuseWhenOver(context);
 
     // Execute the tool call
     try {
@@ -348,9 +365,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     for (const item of iterable) {
       // Check if aborted
       // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-      if (context.aborted) {
-        throw createSafeError('Execution aborted');
-      }
+      refuseWhenOver(context);
 
       // Increment iteration count
       iterations++;
@@ -382,9 +397,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     while (test()) {
       // Check if aborted
       // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-      if (context.aborted) {
-        throw createSafeError('Execution aborted');
-      }
+      refuseWhenOver(context);
 
       // Increment iteration count
       iterations++;
@@ -416,9 +429,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     while (test()) {
       // Check if aborted
       // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-      if (context.aborted) {
-        throw createSafeError('Execution aborted');
-      }
+      refuseWhenOver(context);
 
       // Increment iteration count
       iterations++;
@@ -599,9 +610,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
   ): Promise<T[]> {
     // Check if aborted
     // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-    if (context.aborted) {
-      throw createSafeError('Execution aborted');
-    }
+    refuseWhenOver(context);
 
     // Validate inputs
     if (!Array.isArray(fns)) {
@@ -641,9 +650,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     async function runNext(): Promise<void> {
       while (currentIndex < fns.length) {
         // Check if aborted before starting new work
-        if (context.aborted) {
-          throw createSafeError('Execution aborted');
-        }
+        refuseWhenOver(context);
 
         const index = currentIndex++;
         const fn = fns[index];
@@ -694,9 +701,7 @@ export function createSafeRuntime(context: ExecutionContext, options?: SafeRunti
     do {
       // Check if aborted
       // SECURITY: Use createSafeError to prevent prototype chain escape attacks
-      if (context.aborted) {
-        throw createSafeError('Execution aborted');
-      }
+      refuseWhenOver(context);
 
       // Increment iteration count
       iterations++;

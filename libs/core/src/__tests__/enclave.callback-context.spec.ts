@@ -37,6 +37,20 @@ describe.each(VMS)('host callbacks in the %s', (_vm, vmOptions) => {
     }
   }
 
+  // (First in this file: on Node.js 22 the first store that is used changes how the process keeps track of what is async)
+  it('go on with a script whose tool uses a store of its own, and call each tool once', async () => {
+    const calls: string[] = [];
+    const toolHandler = (name: string): Promise<number> => {
+      calls.push(name);
+      return new AsyncLocalStorage<string>().run(name, async () => calls.length);
+    };
+    const enclave = new Enclave({ ...vmOptions, toolHandler });
+    const result = await enclave.run("return [await callTool('a', {}), await callTool('b', {})];");
+    enclave.dispose();
+    expect(result).toMatchObject({ success: true, value: [1, 2] });
+    expect(calls).toEqual(['a', 'b']);
+  });
+
   it("read the caller's store before and after the first await", async () => {
     const seen: string[] = [];
     const look = (where: string) => seen.push(`${where}: ${request.getStore()}`);

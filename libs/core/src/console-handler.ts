@@ -4,7 +4,7 @@
  * @packageDocumentation
  */
 
-import { utf8LengthWithin } from './bounded-json';
+import { MEMBERS_PER_TICK, utf8LengthWithin } from './bounded-json';
 import { hasHostStackReserve } from './stack-reserve';
 
 /** A console method a script can call. */
@@ -56,9 +56,9 @@ export function createConsoleSink(
   };
 }
 
-/** Source of a factory of `textWithin(value, limit)` (see ./bounded-json) for a realm, given its own built-ins and a value to throw. */
+/** Source of a factory of `textWithin(value, limit)` (see ./bounded-json) for a realm, given its own built-ins, a value to throw and its deadline check. */
 export const TEXT_WITHIN_SOURCE = `
-(function (isArray, toText, WeakSetCtor, objectCreate, tooLarge) {
+(function (isArray, toText, WeakSetCtor, objectCreate, tooLarge, tick) {
   'use strict';
   var apply = Reflect.apply;
   var weakHas = WeakSetCtor.prototype.has;
@@ -96,6 +96,7 @@ export const TEXT_WITHIN_SOURCE = `
         continue;
       }
       if (++visits > limit + 1) throw tooLarge;
+      if (tick && visits % ${MEMBERS_PER_TICK} === 0) tick();
       next[top] = index + 1;
       if (index > 0) {
         text += ',';
@@ -207,7 +208,7 @@ export const CONSOLE_FACTORY_SOURCE = `
   var TOO_LARGE = {};
   // More members to visit than the limit has characters: the object is written as text instead
   var TOO_MANY = {};
-  var textWithin = ${TEXT_WITHIN_SOURCE}(isArray, toText, WeakSet, Object.create, TOO_LARGE);
+  var textWithin = ${TEXT_WITHIN_SOURCE}(isArray, toText, WeakSet, Object.create, TOO_LARGE, tick);
   var utf8Length = ${UTF8_LENGTH_SOURCE}(charCodeAt);
   function stringifyWithin(value, limit) {
     var length = 0;
@@ -215,9 +216,10 @@ export const CONSOLE_FACTORY_SOURCE = `
     var root = true;
     return stringify(value, function (key, member) {
       if (++visits > limit) throw TOO_MANY;
+      if (tick && visits % ${MEMBERS_PER_TICK} === 0) tick();
       // A String or Number object is written as what it converts to; converted here, the way
-      // JSON.stringify converts it and once, so the count is of what is written.
-      if (member !== null && typeof member === 'object') {
+      // JSON.stringify converts it and once, so the count is of what is written. (An array is neither)
+      if (member !== null && typeof member === 'object' && !isArray(member)) {
         if (hasSlot(stringValueOf, member)) member = toText(member);
         else if (hasSlot(numberValueOf, member)) member = +member;
       }
@@ -261,6 +263,8 @@ export const CONSOLE_FACTORY_SOURCE = `
         return json === undefined ? '' : json;
       } catch (e) {
         if (e === TOO_LARGE) throw e;
+        // (Throws again where the time is over)
+        if (tick) tick();
         return textWithin(value, room);
       }
     }

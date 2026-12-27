@@ -36,6 +36,7 @@
  * The x64 builtin saves the register in the same unconditional way; only arm64 was measured.
  * Node.js 22 (V8 12.4) does not have the code in question, and V8 14.1 (Node.js 25) fixed it: the
  * prologue now saves the register only when the calling convention includes it.
+ * Node.js 24.22.0 has that fix in its V8 13.6: nodejs/node commit fb0d0ca289 (pull request 65753).
  *
  * ## The workaround
  *
@@ -82,13 +83,23 @@
 import * as vm from 'vm';
 
 /**
- * Whether a V8 version can crash when compiled sandbox code is shared between realms (see the
- * module documentation): V8 13.x, which is every Node.js 24 release.
+ * Whether an engine can crash when compiled sandbox code is shared between realms (see the module
+ * documentation): V8 13.x, except in Node.js 24.22.0 and later.
+ *
+ * The exception takes a release of Node.js with the V8 it is built with (`13.6.233.17-node.58`). Any
+ * other program that embeds V8 13.x counts as affected, whatever version of Node.js it names, and so
+ * does a version text that says anything more than the release.
  *
  * @param v8Version `process.versions.v8`, or undefined where there is no Node.js `process`
+ * @param nodeVersion `process.versions.node`, or undefined where nothing gives it
  */
-export function isSharedScriptCodeUnsafe(v8Version: string | undefined): boolean {
-  return typeof v8Version === 'string' && /^13\./.test(v8Version);
+export function isSharedScriptCodeUnsafe(v8Version: string | undefined, nodeVersion?: string): boolean {
+  if (typeof v8Version !== 'string' || !/^13\./.test(v8Version)) return false;
+  if (typeof nodeVersion !== 'string' || !/-node\.\d+$/.test(v8Version)) return true;
+  const release = /^(\d+)\.(\d+)\.\d+$/.exec(nodeVersion);
+  if (release === null) return true;
+  const major = Number(release[1]);
+  return major < 24 || (major === 24 && Number(release[2]) < 22);
 }
 
 /**
@@ -230,7 +241,8 @@ export function createSandboxScriptApi(uniqueSources: boolean, Script: typeof vm
 export const SHARED_SCRIPT_CODE_IS_UNSAFE: boolean = (() => {
   try {
     if (typeof process === 'undefined') return false;
-    return isSharedScriptCodeUnsafe(process.versions?.v8) && !isBaselineCompilerOff(process.execArgv);
+    const { v8, node } = process.versions ?? {};
+    return isSharedScriptCodeUnsafe(v8, node) && !isBaselineCompilerOff(process.execArgv);
   } catch {
     return false;
   }

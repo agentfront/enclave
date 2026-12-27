@@ -70,6 +70,12 @@ export const PRICES = {
   other: 100,
   /** `new`, a call of an async function, an item of `Promise.all`, a caught error */
   made: 200,
+  /** A promise, for good: something can keep it after it has settled */
+  promise: 48,
+  /** A call of an async function until it has ended, beside its promise (together they are `made`) */
+  running: 152,
+  /** A call of `then` until the promise has settled, beside its own: what waits, and the two functions of the runtime */
+  waiting: 448,
   /** An object of a class of the program, without its fields but for the first {@link FREE_MEMBERS} */
   instance: 56,
   /** A proxy of the double VM's membrane */
