@@ -25,7 +25,7 @@
  * @packageDocumentation
  */
 
-import { REALM_FROM_ASYNC_SOURCE } from './realm-from-async';
+import { IS_CONSTRUCTOR_SOURCE, REALM_FROM_ASYNC_SOURCE } from './realm-from-async';
 
 /** No stack has room for so many arguments */
 const MOST_ARGUMENTS = 10_000_000;
@@ -263,15 +263,7 @@ export const REALM_LONG_LISTS_SOURCE = `(function (tick, isProxy, unwatched) {
     }
     return Kind === undefined ? listOf(length) : new Kind(length);
   }
-  function isConstructor(value) {
-    if (typeof value !== 'function') return false;
-    try {
-      new (new ProxyCtor(value, { __proto__: null, construct: function () { return {}; } }))();
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
+  ${IS_CONSTRUCTOR_SOURCE}
   /** Throws what the engine throws for a callback that is none */
   function needsFunction(name, value) {
     if (typeof value !== 'function') apply(engine[name], [], [value]);
@@ -757,21 +749,24 @@ export const REALM_LONG_LISTS_SOURCE = `(function (tick, isProxy, unwatched) {
     var walk = walks[name];
     engine[name] = arrayProto[name];
     replace(arrayProto, name, function (original) {
-      // One list can have a getter that changes another: the engine gets the first one, and copies of the others
+      // One list can have a getter that changes another. So each is copied in its turn, before the next one is looked at,
+      // and the engine gets the copies
       if (name === 'concat') {
         return { concat() {
           if (this === null || this === undefined) return apply(original, this, arguments);
           if (!isPlainList(this)) return apply(walk, this, arguments);
+          var first = this;
           var given = [];
           for (var i = 0; i < arguments.length; i++) {
             var item = arguments[i];
             if (isObject(item)) {
-              if (!isPlainList(item)) return apply(walk, this, arguments);
+              if (first === this) first = apply(engine.slice, this, []);
+              if (!isPlainList(item)) return apply(walk, apply(original, first, given), apply(engine.slice, arguments, [i]));
               item = apply(engine.slice, item, []);
             }
             put(given, i, item);
           }
-          return apply(original, this, given);
+          return apply(original, first, given);
         } }.concat;
       }
       // What a list holds can be a long list, and so can what a callback answers with
@@ -929,6 +924,14 @@ export const REALM_LONG_LISTS_SOURCE = `(function (tick, isProxy, unwatched) {
   function takesList(holder, name, place, read) {
     replace(holder, name, function (original) {
       return { [name]() { return apply(original, this, withList(arguments, place, read)); } }[name];
+    });
+  }
+  // The same for what calls something with the list. The engine refuses what cannot be called before it reads the list
+  function callsWithList(holder, name, place, read, canCall) {
+    replace(holder, name, function (original) {
+      return { [name]() {
+        return apply(original, this, canCall(this, arguments) ? withList(arguments, place, read) : arguments);
+      } }[name];
     });
   }
   /** Arguments with another list at one place; the same ones where the engine can have what is there */
@@ -1184,7 +1187,10 @@ export const REALM_LONG_LISTS_SOURCE = `(function (tick, isProxy, unwatched) {
         if (Kind !== PromiseCtor && !isConstructor(Kind)) return apply(original, Kind, [source]);
         // (What has no iterator is refused there)
         if (source === null || source === undefined || (!isObject(source) && typeof source[iteratorSymbol] !== 'function')) return apply(original, Kind, [source]);
-        if (isPlainItems(source) && source.length <= ${SHORT_LIST}) return apply(original, Kind, [shortList(source)]);
+        // (The \`resolve\` of a class is read before the iterator, and a getter there can change the list: that is for below)
+        if (Kind === PromiseCtor && describe(Kind, 'resolve')?.value !== undefined && isPlainItems(source) && source.length <= ${SHORT_LIST}) {
+          return apply(original, Kind, [shortList(source)]);
+        }
         var settle;
         var refuse;
         var answer = new Kind(function (resolve, reject) {
@@ -1277,8 +1283,10 @@ export const REALM_LONG_LISTS_SOURCE = `(function (tick, isProxy, unwatched) {
       if (length > ${MOST_ARGUMENTS}) throw new RangeErrorCtor('Invalid array length');
     }
     function argumentList(given) { return isPlainItems(given) && given.length <= FEW ? given : listed(given, check); }
-    takesList(realmReflect, 'apply', 2, argumentList);
-    takesList(realmReflect, 'construct', 1, argumentList);
-    takesList(functionProto, 'apply', 1, argumentList);
+    callsWithList(realmReflect, 'apply', 2, argumentList, function (self, given) { return typeof given[0] === 'function'; });
+    callsWithList(realmReflect, 'construct', 1, argumentList, function (self, given) {
+      return isConstructor(given[0]) && (given.length < 3 || isConstructor(given[2]));
+    });
+    callsWithList(functionProto, 'apply', 1, argumentList, function (self) { return typeof self === 'function'; });
   };
 })`;

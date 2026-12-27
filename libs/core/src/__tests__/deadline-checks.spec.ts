@@ -17,7 +17,8 @@ import { LAST_STEPS_MS } from '../execution-deadline';
 const TIMEOUT = 800;
 const TIMED_OUT = `Script execution timed out after ${TIMEOUT}ms`;
 
-function realm() {
+/** A realm with the checks of a script that has not started */
+function realmBefore() {
   const clock = { time: 1_000_000, readings: 0 };
   const context = vm.createContext({
     readClock: () => {
@@ -41,13 +42,19 @@ function realm() {
     }
     return count;
   };
-  return { clock, checks, passes };
+  return { clock, checks, check, passes };
+}
+
+/** The checks of a script that has started */
+function realm() {
+  const made = realmBefore();
+  made.checks.scriptStarts();
+  return made;
 }
 
 /** The checks of a script that has started without a watchdog */
 function realmAlone() {
   const made = realm();
-  made.checks.scriptStarts();
   made.checks.goOnAlone();
   return made;
 }
@@ -108,7 +115,7 @@ describe('deadline checks without a watchdog', () => {
   });
 
   it('counts the time from the start of the script, not from the setup of its realm', () => {
-    const { clock, checks, passes } = realm();
+    const { clock, checks, passes } = realmBefore();
     clock.time += 2 * TIMEOUT;
     checks.scriptStarts();
     checks.goOnAlone();
@@ -117,6 +124,44 @@ describe('deadline checks without a watchdog', () => {
 });
 
 describe('deadline checks of every other script', () => {
+  it('refuse nothing before the script starts, however long the setup of its realm takes', () => {
+    const { clock, checks, passes } = realmBefore();
+    clock.time += 2 * TIMEOUT;
+    expect(passes(1000, 0)).toBe(1000);
+    expect(() => checks.builtIn(true)).not.toThrow();
+    expect(() => checks.builtIn()).not.toThrow();
+    checks.scriptStarts();
+    expect(passes(1000, 0)).toBe(1000);
+  });
+
+  it('let the result be read when what the script left behind has used up its checks', () => {
+    const { clock, checks, check, passes } = realm();
+    checks.end();
+    const settles = () => {
+      for (let i = 0; ; i++) {
+        try {
+          check();
+        } catch (error) {
+          expect(error).toBe('Script execution has ended');
+          return i;
+        }
+      }
+    };
+    expect(settles()).toBeGreaterThan(0);
+
+    // A getter of the result has the time that is left
+    checks.goesOn();
+    expect(passes(1000, 0)).toBe(1000);
+    expect(() => checks.builtIn(true)).not.toThrow();
+    checks.end();
+    expect(settles()).toBe(0);
+
+    // And no more than that
+    checks.goesOn();
+    clock.time += TIMEOUT;
+    expect(passes(1000, 0)).toBeLessThan(TICKS_PER_CLOCK_CHECK);
+  });
+
   it('read the clock at every 256th check', () => {
     const { clock, passes } = realm();
     clock.time += TIMEOUT;

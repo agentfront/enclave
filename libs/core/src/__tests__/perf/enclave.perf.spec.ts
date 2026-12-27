@@ -386,9 +386,10 @@ describe('Enclave Performance', () => {
       console.log(
         `\nOne \`+\` (${name}): ${plus.toFixed(0)}ns, one call ${lowest['call'].toFixed(0)}ns (${ratio.toFixed(2)}x)`,
       );
-      recordMetric(`operators_plus_${key}`, `operators_plus_${key}_ratio`, ratio, 'x', 2);
+      const most = 1.8;
+      recordMetric(`operators_plus_${key}`, `operators_plus_${key}_ratio`, ratio, 'x', most);
 
-      expect(ratio).toBeLessThan(1.8);
+      expect(ratio).toBeLessThanOrEqual(most);
     });
   });
 

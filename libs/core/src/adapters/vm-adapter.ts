@@ -1661,6 +1661,7 @@ export class VmAdapter implements SandboxAdapter {
       // SECURITY: what the script holds is never the secure proxy itself (a host Proxy with host
       // traps) but a proxy of its own realm in front of it (see ../realm-airlock), which also makes
       // every value from `globals` read-only, as in the double VM.
+      const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
       if (config.globals) {
         for (const [key, value] of Object.entries(config.globals)) {
           // Only proxy objects and functions, primitives are safe as-is
@@ -1678,6 +1679,8 @@ export class VmAdapter implements SandboxAdapter {
               : value;
           // Under its own name and under the name the transformer gives it
           for (const name of [key, `__safe_${key}`]) {
+            // (The `Reflect` of a level that has one is the realm's, installed below)
+            if (name === 'Reflect' && blockedReflectMethods !== undefined) continue;
             // (A built-in that is measured makes room for a value of the host, like the realm's own)
             const measured = name === key && Object.getOwnPropertyDescriptor(baseSandbox, name)?.configurable;
             if (name in baseSandbox && !measured) continue;
@@ -1773,7 +1776,6 @@ export class VmAdapter implements SandboxAdapter {
       // methods the level does not get. (STRICT has none; removeDangerousGlobals deletes it.)
       // Installed after the scripts above: they capture the realm's own Reflect.apply, which the
       // namespace of SECURE does not have, and the last of them puts the deadline check into the methods.
-      const blockedReflectMethods = realmReflectBlockedMethods(this.securityLevel);
       if (blockedReflectMethods !== undefined) {
         Object.defineProperty(baseSandbox, 'Reflect', {
           value: createSafeReflect(blockedReflectMethods, realmAccounting as RealmAccounting),

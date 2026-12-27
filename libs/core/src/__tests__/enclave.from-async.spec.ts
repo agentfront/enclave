@@ -21,6 +21,17 @@ describe.each(VMS)('Array.fromAsync, %s', (_vm, vm) => {
     }
   };
 
+  it('counts each item once toward `memoryLimit`', async () => {
+    // (A list of this length takes about three quarters of the limit)
+    const script = `
+      const items = function* () { for (let i = 0; i < 100000; i++) { yield i; } };
+      const made = await Array.fromAsync(items());
+      return [made.length, made[99999]];
+    `;
+    const limits = { memoryLimit: 1024 * 1024, maxIterations: 1e6, timeout: 20_000 };
+    expect(await run(script, limits)).toEqual([100000, 99999]);
+  });
+
   describe.each([1_000_000, 0])('memoryLimit %s', (memoryLimit) => {
     it.each<[string, string, unknown]>([
       ['a list', '[1, 2, 3]', [1, 2, 3]],

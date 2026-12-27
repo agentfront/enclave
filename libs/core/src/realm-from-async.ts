@@ -9,6 +9,17 @@
  * @packageDocumentation
  */
 
+/** Source of a function for a script's realm, where `ProxyCtor` is the engine's `Proxy`. Nothing of the value is read, and it is not called */
+export const IS_CONSTRUCTOR_SOURCE = `function isConstructor(value) {
+    if (typeof value !== 'function') return false;
+    try {
+      new (new ProxyCtor(value, { __proto__: null, construct: function () { return {}; } }))();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }`;
+
 /**
  * Source of a function evaluated in a pristine realm: `(tick, accounting)`, with the deadline check, and what counts where
  * there is a memory limit (`null` where there is none). It returns the method.
@@ -17,12 +28,14 @@
  *   without an iterator states. What these refuse ends the call, and is not an answer of the method.
  * - `accounting.item(value, count)` is called for each item, `count` with this one, before the script's function has it.
  * - `accounting.caught(error)` is given each error the method answers with.
+ * - `accounting.define` is the engine's `Reflect.defineProperty`: the one of the realm counts what it adds to a list, and an
+ *   item is counted already.
  */
 export const REALM_FROM_ASYNC_SOURCE = `(function (tick, accounting) {
   'use strict';
   // (Every name that a function in here uses later is taken now: a script can delete or replace it)
   var apply = Reflect.apply;
-  var define = Reflect.defineProperty;
+  var define = accounting !== null ? accounting.define : Reflect.defineProperty;
   var ArrayCtor = Array;
   var listFrom = Array.from;
   var ObjectCtor = Object;
@@ -39,16 +52,7 @@ export const REALM_FROM_ASYNC_SOURCE = `(function (tick, accounting) {
     var length = +object.length;
     return length > 0 ? (length > MOST ? MOST : length - (length % 1)) : 0;
   }
-  // (Nothing of the value is read, and it is not called)
-  function isConstructor(value) {
-    if (typeof value !== 'function') return false;
-    try {
-      new (new ProxyCtor(value, { __proto__: null, construct: function () { return {}; } }))();
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
+  ${IS_CONSTRUCTOR_SOURCE}
   function put(object, key, value) {
     if (!define(object, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true })) {
       throw new TypeErrorCtor('Cannot define property ' + key + ', object is not extensible');

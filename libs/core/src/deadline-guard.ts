@@ -595,8 +595,9 @@ export function realmTickSource(timeoutMs: number): string {
 (function (timeoutMs) {
   'use strict';
   var now = Date.now;
-  // No positive timeout means no deadline.
-  var deadline = timeoutMs > 0 ? now() + timeoutMs : Infinity;
+  // None until the script starts: what the runtime does with the built-ins before that is not the script's time. And no
+  // positive timeout means no deadline.
+  var deadline = Infinity;
   var expired = false;
   // The checks since the clock was read, and how many of them make the next reading
   var count = 0;
@@ -617,6 +618,8 @@ export function realmTickSource(timeoutMs: number): string {
   // checks to settle in.
   var ended = false;
   var graceLeft = ${TICKS_AFTER_END};
+  // Whether that is why the checks refuse. It is not the end of the time there is for reading the result
+  var isGraceOver = false;
   var hand = null;
   // What the script made by its syntax since it paid the last time
   // (Not \`{ __proto__: null }\`: the engine keeps such an object as a dictionary, and every check reads this one)
@@ -651,6 +654,7 @@ export function realmTickSource(timeoutMs: number): string {
     if (refusal !== undefined) {
       // From here on every check refuses, also that of a pass that makes nothing
       expired = true;
+      isGraceOver = false;
       message = refusal;
       return;
     }
@@ -666,6 +670,7 @@ export function realmTickSource(timeoutMs: number): string {
     if (!expired) {
       if (ended) {
         if (graceLeft-- > 0) return;
+        isGraceOver = true;
       } else {
         count = 0;
         readNext = false;
@@ -709,12 +714,14 @@ export function realmTickSource(timeoutMs: number): string {
     end: function () {
       if (!expired && !ended) {
         ended = true;
+        expired = isGraceOver;
         message = ${JSON.stringify(EXECUTION_ENDED_MESSAGE)};
       }
     },
     goesOn: function () {
       if (!ended) return;
       ended = false;
+      if (isGraceOver) expired = false;
       message = timeoutMessage;
     },
     payTo: function (accounting) {

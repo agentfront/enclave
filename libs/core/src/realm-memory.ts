@@ -188,6 +188,7 @@ export const REALM_ACCOUNTING_SOURCE = `
   var apply = Reflect.apply;
   var isArray = Array.isArray;
   var defineProperty = Object.defineProperty;
+  var defineItem = Reflect.defineProperty;
   var objectCreate = Object.create;
   var ObjectCtor = Object;
   var construct = Reflect.construct;
@@ -1506,7 +1507,8 @@ export const REALM_ACCOUNTING_SOURCE = `
           charge(1);
           fresh(value);
         },
-        caught: caught
+        caught: caught,
+        define: defineItem
       });
       return function fromAsync() {
         return apply(method, this === guardedArray ? ArrayCtor : this, arguments);

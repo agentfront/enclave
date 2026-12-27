@@ -827,9 +827,10 @@ export class WorkerPoolAdapter implements SandboxAdapter {
         end(error);
       };
 
-      // Set up watchdog timeout (VM timeout + buffer)
+      // The worker ends five seconds after the deadline, which counts the wait for it as well.
       // Kept within what a timer holds: a longer delay would fire at once
-      const watchdogTimeout = Math.min(context.config.timeout + 5000, MAX_TIMEOUT_MS);
+      const timeLeft = context.deadline === undefined ? context.config.timeout : context.deadline - Date.now();
+      const watchdogTimeout = Math.min(Math.max(timeLeft, 0) + 5000, MAX_TIMEOUT_MS);
       const watchdogId: ReturnType<typeof setTimeout> = setTimeout(() => {
         this._forcedTerminations++;
         slot.terminate(false).catch((error) => {

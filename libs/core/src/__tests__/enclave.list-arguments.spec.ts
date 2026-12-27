@@ -138,6 +138,28 @@ const PLAIN: Record<string, string> = {
   })()`,
 };
 
+/** What is read when one part can change another, and what is refused before anything is read */
+const LIST = `noted({ length: 1, 0: 'a' })`;
+const ORDER: Record<string, string> = {
+  'concat of a list with a getter that changes the one before it': `(() => {
+    const first = [1];
+    const second = [2];
+    Reflect.defineProperty(second, 0, { get() { say('get 0'); first[0] = 9; return 2; }, configurable: true });
+    return first.concat(second, [3]);
+  })()`,
+  'concat of a list with a getter that changes the one after it': `(() => {
+    const first = [1];
+    const last = [3];
+    Reflect.defineProperty(first, 0, { get() { say('get 0'); last[0] = 9; return 1; }, configurable: true });
+    return [0].concat(first, last);
+  })()`,
+  'Reflect.apply of no function': `Reflect.apply({}, null, ${LIST})`,
+  'apply of no function': `Function.prototype.apply.call({}, null, ${LIST})`,
+  'Reflect.construct of no constructor': `Reflect.construct(() => 1, ${LIST})`,
+  'Reflect.construct for no constructor': `Reflect.construct(Array, ${LIST}, () => 1)`,
+  'Reflect.construct': `Reflect.construct(Array, ${LIST}, Map) instanceof Map`,
+};
+
 const PROGRAMS = [
   ...Object.entries(USES).flatMap(([use, code]) =>
     Object.entries(LISTS).map(([list, made]) => [`${use}, ${list}`, `const list = ${made};`, code]),
@@ -148,7 +170,7 @@ const PROGRAMS = [
   ...Object.entries(ITERATIONS).flatMap(([use, code]) =>
     Object.entries(SOURCES).map(([source, made]) => [`${use}, ${source}`, `const source = ${made};`, code]),
   ),
-  ...Object.entries({ ...LARGE, ...PLAIN }).map(([what, code]) => [what, '', code]),
+  ...Object.entries({ ...LARGE, ...PLAIN, ...ORDER }).map(([what, code]) => [what, '', code]),
 ];
 
 describe.each([

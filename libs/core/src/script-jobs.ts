@@ -109,9 +109,18 @@ export interface ScriptJobs {
 // Captured at load: what runs here runs after scripts have run
 const HostPromise = Promise;
 const now = performance.now.bind(performance);
-// After all jobs of the host that are ready: they may settle more for the script
-const whenJobsAreDone: (callback: () => void) => void =
-  typeof process === 'object' && typeof process.nextTick === 'function' ? process.nextTick : queueMicrotask;
+
+/**
+ * What a run does once all promise jobs that are ready are done, `undefined` from its end on.
+ *
+ * Node.js calls nothing given to `nextTick` while promise jobs keep coming, as in a loop that awaits one run after the
+ * other. So what waits there holds only this object: with a function of the run it would keep the realm of a run that is
+ * over in memory.
+ */
+interface AfterJobs {
+  work: (() => void) | undefined;
+}
+const doAfterJobs = (after: AfterJobs): void => after.work?.();
 
 /**
  * Reads the answer of a script, in its realm. `then` would make a promise with the constructor it finds, which the
@@ -176,6 +185,7 @@ export function createScriptJobs(
   let ready: Array<() => void> = [];
   let over: (reason: unknown) => void = () => undefined;
   let checks: ChecksOfRun | undefined;
+  const afterJobs: AfterJobs = { work: undefined };
   let refusal: ExecutionAbortedError | undefined;
   // (The same text as from the checks and from `vm`)
   const message = `Script execution timed out after ${timeoutMs}ms`;
@@ -240,6 +250,8 @@ export function createScriptJobs(
     }
   };
 
+  if (hasQueue) afterJobs.work = goOn;
+
   const jobs: ScriptJobs = {
     contextOptions: hasQueue ? { microtaskMode: 'afterEvaluate' } : {},
     hasAllChecks,
@@ -257,6 +269,7 @@ export function createScriptJobs(
     },
     start(evaluate, ofRealm) {
       checks = ofRealm;
+      if (!hasQueue) afterJobs.work = ofRealm.stepsAreDone;
       run.refusedForTime = ofRealm.refusedForTime;
       return new HostPromise((resolve, reject) => {
         over = reject;
@@ -306,7 +319,8 @@ export function createScriptJobs(
     },
     settle(settle) {
       if (hasQueue) {
-        if (ready.push(settle) === 1) whenJobsAreDone(goOn);
+        // (The jobs of the host that are ready may settle more for the script)
+        if (ready.push(settle) === 1) nextTick(doAfterJobs, afterJobs);
         return;
       }
       if (checks?.resultArrives() === false) {
@@ -314,7 +328,7 @@ export function createScriptJobs(
         return;
       }
       // (Runs when the promise jobs that are ready now are done, those of the script among them)
-      if (checks !== undefined) nextTick(checks.stepsAreDone);
+      nextTick(doAfterJobs, afterJobs);
       settle();
     },
     read<T>(value: unknown, work: () => T): T {
@@ -343,6 +357,7 @@ export function createScriptJobs(
     },
     close() {
       isOver = true;
+      afterJobs.work = undefined;
       if (!isLeft) return;
       // A job that waits in the queue would keep the whole realm in memory. What the script still does ends at its next
       // check, as the run is over, and if all of it takes too long the engine drops what is left.
