@@ -36,6 +36,8 @@ All changes since 2.21.0, from the patch releases 2.21.1 to 2.21.10.
 - **Validating a script that reads many keys from a very large table takes longer.** Measured with a table of 60,000 words, a script of 500 KB: 0.2 s of CPU time where the keys are read from the table or a copy, as before, and up to 3 s instead of 0.2 s where they are read from texts and objects that are made of it. The time grows with the script, and the pre-scanner's limit on its size (100 KB with the AgentScript preset) comes first.
 - **A counted loop needs no braces around it.** `transformAgentScript` accepts a `for`, `while` or `do...while` loop that is the whole body of an `if`, an `else` or another loop, one in a `case` of a `switch`, and one with a label. Its counter is declared right before it, in a block of its own where it needs one.
 
+## [2.21.0] - 2026-11-24
+
 ### Security
 
 GHSA-jqf3-vx4j-7p22 and what is like it. The report named two spellings of a computed key the validator did not read, and 2.20.0 closed those two. The class behind them is closed here; the invariants are ATK-PCHAIN, ATK-REFL, ATK-TSTR and ATK-VBOUND in `SECURITY-TESTS.md`.
