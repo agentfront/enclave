@@ -3,7 +3,7 @@ title: 'Security Model'
 description: '6-layer defense-in-depth architecture for secure code execution'
 ---
 
-Enclave uses a defense-in-depth approach with 6 independent security layers. Each layer provides protection even if other layers are bypassed.
+Enclave uses a defense-in-depth approach with 6 security layers that work together. A problem that one layer misses can be caught by another, but the layers are not independent: keep validation and the transform on for every script you do not trust.
 
 ## The 6 Layers
 
