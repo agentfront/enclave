@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.21.10] - 2026-12-27
+
+All changes since 2.21.0, from the patch releases 2.21.1 to 2.21.10.
+
 ### Added
 
 - **`transformLargeResults(ast)`** hands the operations that can make far more than they are given to the runtime: the lists spread into a call, the source of a rest element in a declaration or an assignment statement, and `*`, `**`, `<<`, `>>` where both operands can be a BigInt. `@enclave-vm/core` uses it when `memoryLimit` is set.
@@ -24,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The step budget of a computed key.** With the STRICT, SECURE or STANDARD preset used alone, a key that takes many steps to follow reaches the budget earlier and is reported as `STATIC_KEY_UNRESOLVED`: a constant table of about 3,000 entries that is read more than about a thousand times, or a key that is joined in a loop from seven or more different constants. The AgentScript preset, which `Enclave` uses by default, accepts both.
+- **An empty `allowedToolNames`** (`StaticCallTargetRule`, the AgentScript preset) allows no tool. It used to allow every tool. Leave the option out to allow every tool.
+- **The step budget of a computed key counts the elements that are read.** With the STRICT, SECURE or STANDARD preset used alone, a key that takes many steps to follow reaches the budget earlier and is reported as `STATIC_KEY_UNRESOLVED`: a constant table of about 3,000 entries that is read more than about a thousand times, or a key that is joined in a loop from seven or more different constants. The AgentScript preset, which `Enclave` uses by default, accepts both.
 - **Computed keys and the methods that change a list.** With the STRICT, SECURE or STANDARD preset used alone, a key that is read from what `with`, `splice`, `toSpliced`, `copyWithin` or `fill` with a start position gives for a list of constants, or `flat` for one with an empty slot, is computed and checked by its name, like one read from what `slice` or `concat` gives. That holds for `slice` and `at` too where a position is not written as a number (`'1'`, `null`), and for lists with an empty slot. Of a list that is too long to be computed, every element counts as a possible key after these methods too, and after a callback whose parameters are patterns or a built-in function such as `Object.assign` or `structuredClone`. Hundreds of calls of `splice`, `with`, `toSpliced` or `copyWithin` on a list of thousands of entries, at a position known only at run time, reach the step budget (`STATIC_KEY_UNRESOLVED`), as with `slice`; before, these four did not count toward it.
 - **`guardComputedMemberKeys`**: the injected helper hands a number on as it is, without making a text of it, unless one of `blockedKeys` is the text of a number. The value read is the same.
 - **`+=` that is rewritten to a function** (`transformConcatenation`, `guardComputedMemberKeys`): the object and the key of its target are evaluated once, and the key is guarded once, for its read and its write.
